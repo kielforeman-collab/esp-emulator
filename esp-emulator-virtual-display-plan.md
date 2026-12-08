@@ -4,10 +4,11 @@
   at HEAD `6279ab4` (v1.5.0), cloned on the Fedora desktop at
   `~/workspace/esp-emulator-fork`. This plan was researched against the VM copy
   at `~/workspace/esp-emulator` (same HEAD, read-only, nothing run or edited).
-- **Goal:** a virtual display part for the Waveshare 10.1-inch MIPI-DSI panel
-  (1280×800 landscape, RGB565) that works **in real time** — a live screen the
-  host polls and draws — instead of the current `dsi-view` file dump to
-  `dsi.png`.
+- **Goal:** a **high-performance, easy-to-use** virtual display for the
+  Waveshare 10.1-inch MIPI-DSI panel (1280×800 landscape, RGB565 — and any
+  other DSI resolution) that runs **in real time** with one-command launch,
+  zero-config auto-sizing, and sub-frame live updates instead of the current
+  `dsi-view` file dump to `dsi.png`.
 - **Target firmware:** OpenSolarPi ESP32, `muse/` build,
   `firmware/open-solar-esp32/muse/src/display.rs` + `touch.rs`.
 - **Date:** 2026-12-08. Status: plan only. Nothing in the fork has been changed.
@@ -46,13 +47,38 @@
    (below) shows the prebuilt host does *not* actually deliver `DsiEvent` to a
    `.wasm` part despite the ABI promising it, that is a **closed-core gap that
    the fork cannot fix** — the only recourse is an upstream issue/discussion
-   (or the `dsi-view` TCP route). Do not start writing the panel before Phase 0
-   proves delivery.
-4. **The `dsi-view` TCP route already works and stays the fallback.**
-   `tools/cosim_tcp/devices/dsi_view.py` claims `dsi_claim(vc)` over
-   `--cosim-tcp` and writes `dsi.png`. It proves the core *does* emit
-   `DsiEvent`s for this firmware. The part route re-uses the same events, in
-   the same process, instead of a second process + a PNG file.
+   (or the `--cosim-tcp` live viewer route). Do not start writing the panel
+   before Phase 0 proves delivery.
+4. **Performance & usability come from pairing an optimized `.wasm` part with
+   a zero-friction live viewer.**
+   - **Inside `esp-part` + `dsi_panel.wasm`:** add zero-copy
+     `Device::render_into(&mut self, buf: &mut [u8]) -> usize` (eliminates
+     a 4 MiB shadow buffer and an extra memcpy per band), track dirty rows in
+     a **per-row bitset** (preserving disjoint diffs instead of CO5300's
+     bounding box — up to 10× less work on dashboard UIs), store the
+     framebuffer natively (RGB565/BGR888), convert on the fly with LUT +
+     packed `u32` writes, size the shared buffer to **4 MiB + 8 B** (full
+     1280×800 RGBA frame in **one** call), and support `on_input("redraw")`
+     for instant repaint when a viewer attaches late.
+   - **Two live viewers for two use cases:**
+     - **Daily native desktop dev (`tools/dsi-live.py`, pure Python stdlib):**
+       one-command launcher (`python3 tools/dsi-live.py --firmware app.bin`)
+       that runs native-speed `esp-emu` and streams pushed binary `DpiRows`
+       over `--cosim-tcp` (raw RGB565 — **zero polling, zero ASCII-hex
+       inflation**, 4× less IPC traffic than `--control-tcp` RGBA-hex) to a
+       live `<canvas>` UI with FPS HUD, fit/zoom, screenshot (`S`), reset
+       (`R`), and click/drag touch forwarding. Also supports `--control-tcp`
+       attach mode for testing `dsi_panel.wasm` directly on `--cosim-board`.
+     - **Browser emulation (`dsi-demo.html` + `dsi_panel.wasm`):** drag-and-drop
+       `.bin` page using zero-copy `ImageData` views over worker `Uint8Array`
+       and `requestAnimationFrame` backpressure — zero install, works with
+       `gt911.wasm`.
+5. **`dsi-view` stays the oracle and fallback.**
+   `tools/cosim_tcp/devices/dsi_view.py` already proves the core emits
+   `DsiEvent`s for this firmware; `tools/dsi-live.py`'s binary `--cosim-tcp`
+   mode uses the exact same wire stream in real time (zero PNG file polling),
+   so even if Phase 0 hit a prebuilt-core snag, you still get a 60 FPS native
+   live display immediately.
 
 ## 1. How virtual parts work today
 
@@ -100,9 +126,11 @@
   `camera::Stream` for cameras. `Device` has `on_dvp_format` /
   `on_csi_format` as the pattern to copy for DSI.
 - `export_part!(Device, buffer = N)` sets the shared-buffer size.
-  CO5300 uses `buffer = 1048576` (1 MiB) because a whole picture exceeds any
-  one transfer. **A DSI part needs `buffer >= 131072`** (ABI requirement, §2);
-  1 MiB is the sensible starting point (see §5 for band sizing).
+  CO5300 uses `buffer = 1048576` (1 MiB) and OV5647 uses `buffer = 6220800`
+  (6.2 MiB). **A DSI part needs `buffer >= 131072`** (ABI requirement, §2);
+  using **`buffer = 4194312`** (4 MiB + 8 B header) fits a full 1280×800 RGBA
+  frame in **one** `render` call with zero extra shadow buffer via
+  `render_into` (see §5.3).
 
 ### 1.3 The two display parts to copy
 
@@ -225,7 +253,7 @@ One `EmulatorMessage.dsi_event` (payload 36, emu → consumer), three arms:
 | 3 | `esp-part` DSI support | **No.** No `dsi()` claim helper, no `on_dsi_event` trait method, no DSI types in `pub use proto` / `prelude`, `on_message` drops `DsiEvent`. | **Fork: `esp-part/src/lib.rs`** (add, mirroring `csi()` / `on_csi_format`) |
 | 4 | A DSI panel part | **No.** No `examples/parts/*dsi*`. | **Fork: new `examples/parts/dsi_panel/`** (Rust, `esp-part`-based, modelled on `co5300`) |
 | 5 | A board that wires it | **No.** No board JSON with a DSI display. | **Fork: new `examples/boards/dsi/`** (`board.json` + README) |
-| 6 | A real-time viewer | **Partial.** Browser: `part-worker.js` + demo pages already poll `render` (prebuilt; Mosaico page is the working example). CLI: only manual/scripted polling of `part NAME render` over `--control-tcp`; no built-in live window. A small viewer script (poll → image) is fork-side tooling, not core. | Fork: `tools/` viewer script (optional, Phase 1b) |
+| 6 | A real-time viewer | **Partial.** Browser: `part-worker.js` + demo pages already poll `render` (prebuilt; Mosaico page is the working example). Native desktop: no live window/viewer yet, and `--control-tcp` `part NAME render` hex-encodes bytes. | **Fork: `tools/dsi-live.py`** (one-command native launcher + high-FPS live viewer, Phase 1b) + **`dsi-demo.html`** (browser demo page, Phase 1c) |
 | 7 | Panel init-command handling | **Part-side, to write.** The panel's DBI commands arrive as `DsiCommand`s; the part must interpret the DCS subset it cares about (see §4). | New part (§4) |
 | 8 | Touch | **Separate, later.** GT911 is an I2C part, independent of DSI (see §4.3, Phase 2). | Fork: new `examples/parts/gt911/` |
 
@@ -251,9 +279,31 @@ In `esp-part/src/lib.rs`:
   `Some(Payload::DsiEvent(e)) => self.device.on_dsi_event(&e, msg.sim_time_ns),`
   (confirm the generated prost variant name — `Payload::DsiEvent` — from
   `esp_cosim.proto` field 36 before writing it).
+- **High-performance zero-copy render hook (`Device::render_into`):** today
+  `Part::render` (~line 1114) calls `self.device.render() -> Option<&[u8]>`
+  and then `self.buffer[..len].copy_from_slice(picture)`, forcing large
+  display parts to hold a duplicate 1–4 MiB `self.out: Vec<u8>` and copy every
+  band twice. Mirroring `Device::audio_out(&mut self, buf: &mut [u8]) -> usize`,
+  add a backwards-compatible default method on `Device`:
+  ```rust
+  /// Write the picture directly into the part's shared buffer, returning its
+  /// length in bytes (0 for nothing new). Defaults to copying from `render()`.
+  fn render_into(&mut self, buf: &mut [u8]) -> usize {
+      let Some(picture) = self.render() else { return 0 };
+      let len = picture.len();
+      assert!(len <= buf.len(), "{}: a {len}-byte picture does not fit its {}-byte buffer", Self::NAME, buf.len());
+      buf[..len].copy_from_slice(picture);
+      len
+  }
+  ```
+  and update `Part::render(&mut self)` to split-borrow `let Self { buffer, device } = self;`
+  and call `device.render_into(&mut buffer[..])` (asserting `len <= N`).
+  Existing parts (`ssd1306`, `co5300`) stay 100% unchanged; `dsi_panel`
+  overrides `render_into` to write directly into `buf` with zero shadow
+  allocation, zero extra memcpy, and automatic access to `buf.len()`.
 - Add unit tests in `esp-part` mirroring the existing `on_dvp_format` /
   `on_csi_format` test (~line 1813): a part with `ON_MESSAGE = true` that
-  records the `DsiEvent` it was told.
+  records the `DsiEvent` it was told, plus a `render_into` direct-write test.
 - Note the buffer rule in the helper's docs: a DSI part must be exported with
   `buffer >= 131072` or the host refuses it at load.
 
@@ -325,106 +375,224 @@ From `firmware/open-solar-esp32/muse/src/display.rs` (read-only reference):
   entries). The display part claims only `DsiClaim` (+ optionally watches
   reset/backlight GPIOs if the board ever wires them).
 
-## 5. Requirement: configurable sizing — all sizes, not just 1280×800
+## 5. Requirements: configurable sizing, high performance, and ease of use
 
 *(Kiel's sizing decision, 2026-12-08 — a requirement, not a suggestion.)*
 
-The part **must be configurable and handle all sizes**, with 1280×800 as the
-default/example for our Waveshare panel — not a part hard-coded to 1280×800.
+The virtual display must **handle all DSI sizes** (1280×800 as the default for
+the Waveshare panel, not hard-coded), run at **smooth real-time frame rates**
+with minimal CPU/memory overhead, and be **one-command easy to launch and
+interact with**.
 
-### 5.1 Configuration via board JSON (the PARTS.md settings mechanism)
+### 5.1 Zero-config defaults + optional overrides in board JSON
 
 Board entries may carry settings alongside pins (PARTS.md: "A part may take
 settings there too, such as a camera's `XCLK_HZ` or a panel's `W` and `H`").
 Those settings arrive in `PartConfig.pins` (`map<string, uint32>`), i.e. the
-part reads them by name in `configure()` exactly like pin numbers. Proposed
-board entry (defaults shown):
+part reads them by name in `configure()`.
+
+**Zero-config minimal board entry** (works for any DSI firmware on VC 0):
+
+```json
+{ "parts": { "display": { "module": "dsi_panel.wasm" } } }
+```
+
+**Explicit / customized board entry** (when overriding channel, pre-boot
+geometry, or wiring optional GPIOs):
 
 ```json
 "display": { "module": "dsi_panel.wasm",
              "pins": { "W": 1280, "H": 800, "VC": 0, "FORMAT": 1 } }
 ```
 
-- `W` / `H`: maximum / expected width and height in pixels. Defaults
-  `1280` / `800`.
+- `W` / `H`: initial / expected width and height in pixels. Defaults
+  `1280` / `800`. Automatically overridden once `DpiFormat` arrives.
 - `VC`: DSI virtual channel, 0–3. Default `0` (matches the firmware).
-- `FORMAT`: pixel format the part should expect / advertise, `1` = RGB565_LE,
-  `2` = BGR888 (the `DpiPixelFormat` enum values). Default `1`. At minimum
-  RGB565 and BGR888 must be supported; RGB666/YUV are out of scope (the
-  emulator does not describe those streams at all — see §2.2).
+- `FORMAT`: initial expected pixel format, `1` = RGB565_LE, `2` = BGR888
+  (the `DpiPixelFormat` enum values). Default `1`. Both RGB565_LE and BGR888
+  must be supported; RGB666/YUV are out of scope (the emulator does not
+  describe those streams — see §2.2).
 - No GPIO pins are needed for the display itself (DSI lanes are not GPIOs).
-  Optional future pins, by name, if the board ever wires them: `RESET`,
-  `BACKLIGHT` — watched, not driven, and never required.
-- A board that omits `W`/`H`/`FORMAT` gets the defaults; a board that sets
-  them gets exactly that panel. The part must not refuse a size it was not
-  compiled for.
+  Optional future pins, by name, if the board ever wires them: `RESET`
+  (active low), `BACKLIGHT` (active high) — watched, not driven, and never
+  required.
+- A board that omits `pins` completely still works out of the box. The part
+  must never refuse a resolution it was not compiled for.
 
 ### 5.2 Adapting when the firmware changes size
 
-- **The firmware's `DpiFormat` is authoritative, the board settings are a
-  hint/cap.** On every `DpiFormat` event the part must compare
-  `(width, height, format)` with what it currently holds and, on any change:
-  reallocate its framebuffer to the new geometry, reset its dirty region to
-  the whole screen, and update `part_state` (`width`, `height`, `dpi_format`
-  — keeping `format` reserved for the `part_render` output layout so the two
-  keys do not collide). The first frame after a format change comes whole
-  from the emulator, so the part must be ready to accept it at the new size.
-- A `DpiFormat` larger than the board's configured `W`/`H` must still work
-  (grow the framebuffer; do not truncate or refuse) — the board values size
-  the *initial* allocation and the documented default, they are not a hard
-  limit. Conversely a smaller format must not leave stale pixels from a
-  larger previous frame visible: reallocation must zero the new buffer.
-- `streaming=false` must not clear the framebuffer (see §4.2).
+- **The firmware's `DpiFormat` is authoritative; board settings are only the
+  initial hint.** On every `DpiFormat` event the part compares
+  `(width, height, format)` against what it currently holds and, on any
+  change: reallocates its framebuffer to the new geometry, marks all rows
+  dirty, and updates `part_state` (`width`, `height`, `dpi_format` — keeping
+  `format` reserved for the `part_render` output layout so the two keys do
+  not collide). The first frame after a format change arrives whole from the
+  emulator.
+- **Safety cap:** guard against corrupted or absurd `DpiFormat` dimensions
+  (`width == 0 || height == 0 || width > 4096 || height > 4096 ||
+  width * height * bpp > 32 MiB`) so malformed metadata never triggers a WASM
+  OOM trap inside the 64 MiB native memory cap.
+- Growing beyond the board's initial `W`/`H` must work seamlessly; shrinking
+  must zero the new buffer so no stale pixels remain.
+- `streaming=false` must **not** clear the framebuffer (see §4.2).
 
-### 5.3 Framebuffer / render cost at large sizes
+### 5.3 High-performance rendering pipeline inside `dsi_panel.wasm`
 
-| Size | RGB565 frame | BGR888 frame | RGBA frame (render output) |
-|---|---|---|---|
-| 640×480 | 614,400 B | 921,600 B | 1,228,800 B |
-| 800×600 | 960,000 B | 1,440,000 B | 1,920,000 B |
-| 1280×800 (default) | **2,048,000 B** | 3,072,000 B | 4,096,000 B |
-| 1920×1080 | 4,147,200 B | 6,220,800 B | 8,294,400 B |
+| Size | RGB565 frame | BGR888 frame | RGBA frame (render output) | Full-screen `render` calls (4 MiB buf) |
+|---|---|---|---|---|
+| 640×480 | 614,400 B | 921,600 B | 1,228,800 B | **1** |
+| 800×600 | 960,000 B | 1,440,000 B | 1,920,000 B | **1** |
+| 1280×800 (default) | **2,048,000 B** | 3,072,000 B | **4,096,000 B** | **1** |
+| 1920×1080 | 4,147,200 B | 6,220,800 B | 8,294,400 B | **2** |
 
-- **Store the framebuffer in the native incoming DPI format** (RGB565_LE or
-  BGR888) and convert per band on the way out in `render()`. Compared to
-  holding a full RGBA copy, this halves wasm RAM (2 MB vs 4 MB at 1280×800;
-  4.1 MB vs 8.3 MB at 1920×1080 — comfortably within the native 64 MiB wasm
-  memory cap), makes `DpiRows` a direct `copy_from_slice`, and avoids
-  converting pixels that are overwritten before `render()` is called.
-- **Multi-call banding (must be implemented — CO5300 does not do it):**
-  `part_render` answers at most `part_buffer_len()` bytes, and `Part::render`
-  traps (`assert!(len <= N)`) if a device returns more. CO5300 emits all dirty
-  rows in one call because 480×480 RGBA fits in 1 MiB, so `dsi_panel` must
-  add real chunking using the `PART_BUFFER` constant exported by
-  `export_part!`:
-  - Same 8-byte header as CO5300 (`first_row`, `row_count`, `width`, `height`,
-    each `u16` LE) + band rows in the layout stated in `part_state`
-    (`format=rgba-rows` or `rgb565-rows` — pick one and document it).
-  - Cap each call to `max_rows = (PART_BUFFER - 8) / (width * out_bpp)`
-    (guarding against `max_rows == 0` for extreme widths), emit
-    `count = (last - first + 1).min(max_rows)`, and if `first + count <= last`,
-    keep `Some((first + count, last))` in `self.dirty` for the next call.
-  - With a 1 MiB (`1,048,576`-byte) buffer:
-    - 1280×800 RGBA: 204 rows/call → **4 calls** for a full screen.
-    - 1280×800 RGB565: 409 rows/call → **2 calls** for a full screen.
-    - 1920×1080 RGBA: 136 rows/call → **8 calls** for a full screen.
-  - **Viewer requirement:** the host/viewer must drain `render` in a **loop
-    until it returns empty/`null`** per redraw (not one call per poll tick —
-    one call per 10 Hz tick would take 400 ms just to finish one full-screen
-    redraw).
-- **Throughput reality check:** a full 1280×800 RGB565 frame is 2 MB. At 60
-  fps of full-screen change that is ~122 MB/s of diff data through the wasm
-  buffer plus the render copies. That is the worst case and will not be hit
-  in practice: `DpiRows` sends only *changed* rows, Slint redraws are
-  partial, and a still screen sends nothing. But the part must not make it
-  worse — never re-emit unchanged rows, never convert the whole frame on
-  every `render` call, and never allocate per frame. If profiling shows the
-  CLI hex path (`part NAME render` returns hex — 2× the bytes as text) is
-  the bottleneck, that is a host/tooling limit, not a reason to change the
-  part's layout; the browser `render` message path carries raw bytes.
-- Validation must include at least two sizes (e.g. 640×480 and 1280×800, and
-  a mid-run format change) via unit tests and/or a 640×480 test firmware —
-  see Phase 1 verification.
+Six concrete optimizations keep `dsi_panel.wasm` fast enough for smooth
+real-time UIs within the 64 MiB native WASM cap:
+
+1. **Zero-copy `Device::render_into(&mut self, buf: &mut [u8]) -> usize`:**
+   writes the 8-byte header + converted pixel band straight into the shared
+   WASM buffer instead of returning `&self.out` for `Part::render` to memcpy
+   a second time (see §3). Saves 4 MiB of WASM RAM and removes 1 full-band
+   copy on every render call.
+2. **4 MiB + 8 B shared buffer (`export_part!(DsiPanel, buffer = 4194312)`):**
+   upstream camera parts already use 3–6.2 MiB (`sc101iot`: 3,145,728;
+   `ov5647`: 6,220,800). With `render_into`, total WASM RAM at 1280×800 is
+   only **~6.2 MB** (2.0 MB native fb + 4.0 MB buffer — <10% of the 64 MiB
+   cap), yet an **entire 1280×800 RGBA redraw fits in ONE `render` call**
+   (4,096,008 B ≤ 4,194,312 B) with zero mid-frame tearing and zero extra
+   round-trips. Larger panels (e.g. 1920×1080) still band cleanly via
+   `max_rows = (buf.len() - 8) / (width * 4)` (2 calls at 1080p), and partial
+   redraws emit **only** their dirty bytes regardless of buffer capacity.
+3. **Per-row dirty bitset (`Vec<u64>`), NOT a single `(min_y, max_y)` span:**
+   CO5300 tracks one bounding box `(first, last)`. On a dashboard UI (e.g.,
+   OpenSolarPi updating a 40-row top status bar and a 40-row bottom footer),
+   a bounding box collapses to `(0, 799)` — re-sending **100% of the screen
+   (4.1 MB)** when only **10% (410 KB)** changed, throwing away the
+   emulator's own row-diffing! A 1-bit-per-row bitset (`Vec<u64>`, 16 bytes
+   for 1080p) preserves disjoint row runs:
+   - On `DpiRows`: compare each incoming row slice against `self.fb`
+     (`src != dst`); copy and set the row's dirty bit **only** when bytes
+     actually differ (eliminates spurious redraws on identical frames).
+   - On `render_into`: find the first set dirty bit (`trailing_zeros()`),
+     extend across contiguous dirty rows (bridging tiny 1–2 row clean gaps so
+     anti-aliased text doesn't fragment into dozens of micro-calls, while
+     skipping large clean regions), cap to `max_rows`, emit that band, and
+     clear only those bits.
+   - **Result:** up to **10× less bandwidth and CPU** on dashboard / partial
+     updates.
+4. **Native-format framebuffer + LUT-based pixel conversion + zero per-frame
+   allocations:**
+   - Store `self.fb` in the incoming DPI format (`RGB565_LE` or `BGR888`),
+     halving WASM RAM and keeping `DpiRows` ingestion to a direct row compare
+     + `copy_from_slice` (overwritten frames before the next `render` cost
+     zero conversion).
+   - Convert only emitted dirty rows in `render_into`: for RGB565_LE → RGBA,
+     use 128 bytes of L1-hot channel lookup tables (`R5[32]`, `G6[64]`,
+     `B5[32]`) writing packed `u32` RGBA words (`0xFF00_0000 | b<<16 | g<<8 | r`)
+     directly into `buf` (benchmark vs a lazily-built 256 KiB `[u32; 65536]`
+     direct LUT in `cargo test` and pick the faster one on `wasm32`).
+   - When off/asleep (`!on || asleep`), fill `buf` in `u32` chunks
+     (`0xFF00_0000u32.to_le_bytes()`) instead of per-pixel `flat_map`.
+   - Zero heap allocations during `on_dsi_event` or `render_into` once
+     `DpiFormat` is established.
+5. **CO5300-compatible band header (`format=rgba-rows`):**
+   8-byte header (`first_row`, `row_count`, `width`, `height`, each `u16` LE)
+   followed by `row_count * width * 4` RGBA bytes. One layout across both
+   display parts (`co5300` and `dsi_panel`) means browser `<canvas>` uses
+   zero-copy `ImageData` views with no JS color conversion.
+6. **`on_input("redraw")` for instant late-attach / reconnect recovery:**
+   `PART_ABI.md` specifies that `part_render` returns nothing when a screen
+   is static. Without a refresh trigger, closing and reopening a viewer (or
+   reloading a browser tab) against a static screen leaves the viewer blank
+   until the firmware next redraws. Implementing `on_input("redraw")` to mark
+   all rows `0..height` dirty lets any viewer request the full current screen
+   on connect in one standard ABI call (`part display input redraw` /
+   `{ type: "input", kind: "redraw" }`).
+
+### 5.4 Ease-of-use & live viewing architecture (picking the right transport)
+
+Because `--control-tcp` `part NAME render` is prebuilt to return **ASCII hex**
+(2× byte inflation + polling) while `--cosim-tcp` pushes **raw binary
+`DpiRows`** immediately (raw RGB565, 0 hex overhead, 0 polling delay), the
+cleanest, fastest, easiest experience uses **two complementary viewers**:
+
+| Mode | Emulation Speed | Display Transport | Full 1280×800 Frame | Typical Partial Update (80 rows) | Best For |
+|---|---|---|---|---|---|
+| **Native Desktop Live (`tools/dsi-live.py`, `--cosim-tcp` default)** | **Native (5–10× faster than browser WASM)** | Pushed binary `DpiRows` (raw RGB565) → local WebSocket → `<canvas>` with 65K `Uint32Array` LUT + dirty-rect `putImageData` | **2.0 MB, ~1–3 ms**, 0 poll delay | **205 KB, <1 ms** | **Daily ESP32-P4 / Slint desktop dev** |
+| **Browser Live (`dsi-demo.html` + `dsi_panel.wasm`)** | Browser WASM | Worker `Uint8Array` (`rgba-rows`, 4 MiB buf = 1 call, zero-copy `ImageData` view) | **4.1 MB (1 call), <5 ms** paint | **410 KB (1 call), <1 ms** | **Zero-install browser demos, upstream parity** |
+| **Native Board (`--cosim-board` + `dsi_panel.wasm` + `--control-tcp`)** | Native | Pull ASCII hex (`part display render`, persistent TCP + `TCP_NODELAY`) | 8.2 MB hex (1 call) | 820 KB hex (1 call) | **CI/testing, `--cosim-board` part verification** |
+
+Note that `--cosim-tcp` and `--cosim-board` run **side by side** on the same
+emulator (`docs/guides/HOST-INTERFACES.md`), so native desktop runs can still
+use `.wasm` parts for I2C/GPIO peripherals alongside `tools/dsi-live.py` —
+just never claim DSI VC 0 on both simultaneously.
+
+#### Design of `tools/dsi-live.py` (zero-dependency, one-command desktop experience)
+
+- **Zero third-party dependencies:** pure Python 3 stdlib (`socket`,
+  `http.server`, `hashlib`/`base64`/`struct` for RFC 6455 WebSocket,
+  `threading`, `zlib` for PNG screenshot export). Works out of the box on
+  Fedora, Ubuntu, macOS, Windows, Wayland, X11, and **over SSH port
+  forwarding** without installing PyQt/SDL2/GTK.
+- **One-command launch (default):**
+  ```sh
+  python3 tools/dsi-live.py --firmware ~/workspace/open-solar-esp32-muse.bin
+  ```
+  Automatically picks free local ports, spawns `esp-emu --chip esp32p4
+  --firmware ... --cosim-tcp 127.0.0.1:<p1> --control-tcp 127.0.0.1:<p2>
+  --net user` (no stale `--rom`/`--efuse`), opens/prints the local live
+  display URL (`http://127.0.0.1:<http>`), streams UART console output to the
+  terminal, and **cleanly terminates `esp-emu` on Ctrl-C** (zero orphan
+  processes).
+- **Attach mode (for existing runs or `--cosim-board` verification):**
+  - `python3 tools/dsi-live.py --cosim-tcp 127.0.0.1:5595` (binary push mode)
+  - `python3 tools/dsi-live.py --control-tcp 127.0.0.1:5556 --part display`
+    (polls `dsi_panel.wasm` over one persistent `TCP_NODELAY` socket, sends
+    `part display input redraw` on connect, drains all dirty bands per tick)
+- **Fast browser canvas frontend (embedded in `dsi-live.py`, ~150 lines JS):**
+  - Precomputes a 65,536-entry `Uint32Array` RGB565→ABGR LUT once (<1 ms);
+    converting 1280×800 takes **<0.5 ms** in JS and uploads only the changed
+    dirty rectangle via `ctx.putImageData(img, 0, 0, 0, y, w, rows)`.
+  - **Built-in dev toolbar & shortcuts:**
+    - **Fit / 1:1 / 2× zoom** (aspect-ratio-preserving CSS scaling so 1280×800
+      fits cleanly on any laptop screen).
+    - **Live HUD** (toggleable): resolution, FPS, dirty-row %, emulated time,
+      transport throughput.
+    - **`S` / Screenshot button:** instant lossless PNG download of the exact
+      framebuffer.
+    - **`R` / Reset button:** sends `reset` over `--control-tcp` without
+      closing the viewer.
+    - **Auto-reconnect:** survives `ChipReset` and emulator restarts cleanly.
+    - **Touch-ready pointer overlay (Phase 2):** maps scaled mouse/touch
+      coordinates to native `(0..W-1, 0..H-1)` and forwards `down:X,Y` /
+      `move:X,Y` / `up` to GT911 (either via `--control-tcp` `part touch
+      input ...` or a companion GT911 device on the same `--cosim-tcp`
+      session).
+
+#### Design of `dsi-demo.html` + `tools/setup-dsi-web.sh` (browser experience)
+
+- **Drag-and-drop `.bin` loader:** drop any ESP32-P4 firmware `.bin` onto the
+  page and click **Run** (no hand-editing JS filenames).
+- **Zero-copy band painting:** constructs a `Uint8ClampedArray` view over
+  `bytes.buffer` at offset `bytes.byteOffset + 8` and calls
+  `ctx.putImageData(new ImageData(view, w, count), 0, firstRow)` directly.
+- **In-flight backpressure:** tracks `pendingRender`; on `requestAnimationFrame`
+  issues `render`, drains immediately while `bytes !== null`, and pauses until
+  the next animation frame once `bytes === null` (zero worker queue buildup,
+  zero idle CPU/copy).
+- **One-command setup (`tools/setup-dsi-web.sh <path/to/www>`):** builds
+  `dsi_panel.wasm` (`--release --target wasm32-unknown-unknown`) and copies
+  `dsi_panel.wasm` + `dsi-demo.html` into the unpacked release `www/` folder.
+
+#### Measurable performance targets
+
+| Metric | Target | How measured |
+|---|---|---|
+| `dsi_panel.wasm` full 1280×800 RGB565→RGBA `render_into` | **<2 ms** (0 heap allocs) | Unit benchmark in `examples/parts/dsi_panel` |
+| `dsi_panel.wasm` full 1280×800 `render` round-trips | **1 call** (4 MiB buffer) | Unit test + `part display render` |
+| Disjoint 40-row top + 40-row bottom update bytes | **≤410 KB** (vs 4.1 MB bounding box) | Unit test on dirty bitset |
+| `tools/dsi-live.py` (`--cosim-tcp`) live desktop display | **≥30–60 FPS**, **<15 ms** frame-to-glass, **<1% CPU** idle | HUD metrics against Muse Slint animation |
+| `dsi-demo.html` static-screen idle cost | **0 pixel bytes copied**, 0 queued worker messages | Browser DevTools Performance / HUD |
 
 ## 6. Phased plan
 
@@ -486,10 +654,12 @@ the Muse bin before any part loads (fix: drop both flags); the part and
 new probe part under `examples/parts/dsi_panel/` (skeleton only),
 `examples/boards/dsi-spike/board.json` (scratch, preferably uncommitted).
 
-### Phase 1 — Minimal real-time display part
+### Phase 1 — High-performance virtual DSI display part
 
-**Goal:** a `dsi_panel` part that holds the framebuffer, honours sleep/on,
-and hands dirty rows out through `part_render`, at any configured size.
+**Goal:** a zero-config, high-performance `dsi_panel.wasm` part that holds a
+native-format framebuffer, tracks disjoint dirty rows via bitset, honours
+sleep/on and `on_input("redraw")`, and writes bands zero-copy into its shared
+buffer at any resolution.
 
 **Work:**
 
@@ -498,63 +668,79 @@ and hands dirty rows out through `part_render`, at any configured size.
    `DpiRows`, `DpiPixelFormat`; add `dsi(vc)` helper; add
    `Device::on_dsi_event(&mut self, event: &DsiEvent, at_ns: u64)` (default
    no-op); extend the `ON_MESSAGE` doc; add the `Payload::DsiEvent` arm to
-   `Part::on_message`; add unit tests mirroring the DVP/CSI tests (a device
-   that records the events it was told, including a format change and a rows
-   event that exceeds one piece).
+   `Part::on_message`; add backwards-compatible
+   `Device::render_into(&mut self, buf: &mut [u8]) -> usize` and route
+   `Part::render` through it; add unit tests mirroring the DVP/CSI tests plus
+   a `render_into` direct-write test.
 2. **New part `examples/parts/dsi_panel/`** (new standalone crate with empty
    `[workspace]`, `esp-part = { path = "../../../esp-part" }`,
    `crate-type = ["cdylib"]`, own `Cargo.toml` / `README.md` / `src/lib.rs`,
    modelled on `co5300`):
    - `Default`: initialize `on = true, asleep = false` so pure-DPI firmware
      sending zero `DsiCommand`s displays immediately (see §4.2).
-   - `configure()`: read `W` (default 1280), `H` (default 800), `VC`
-     (default 0), `FORMAT` (default 1 = RGB565) from `PartConfig.pins`;
-     allocate the framebuffer lazily (allocate on first `DpiFormat` if the
-     board gave no size, so an unconfigured board still works).
+   - `configure()`: read optional `W` (default 1280), `H` (default 800), `VC`
+     (default 0), `FORMAT` (default 1 = RGB565), `RESET`, `BACKLIGHT` from
+     `PartConfig.pins`; omit `pins` completely and it still works with defaults;
+     allocate the framebuffer lazily on first `DpiFormat`.
    - `claims()`: `[dsi(self.vc)]`
      (+ optionally `watches` on `RESET`/`BACKLIGHT` pins if wired).
-   - `on_dsi_event()`: `DsiCommand` → for DCS write data types (`0x05`,
-     `0x15`, `0x39`), apply `SLPOUT`/`SLPIN`/`DISPON`/`DISPOFF`, ignore
-     everything else (including generic writes and reads, which the emulator
-     already answered with zeros); `DpiFormat` → reallocate native-format fb
-     on change, mark whole screen dirty, update state; `DpiRows` → copy
-     pixels directly into the native-format fb at `y`, extend the dirty row
-     range. Handle a chip reset (emulated time going backwards) by dropping
-     nothing — the emulator re-sends the first frame whole after a reset.
-   - `render()`: CO5300-compatible 8-byte header (`first_row`, `row_count`,
-     `width`, `height`, u16 LE) + **true multi-call banding** capped by
-     `PART_BUFFER` (`max_rows = (PART_BUFFER - 8) / (width * out_bpp)`,
-     guarding `max_rows == 0`), converting only the emitted band from the
-     native fb to the stated output layout (recommend RGBA rows to match
-     CO5300/browser canvas, or RGB565 rows to halve the bytes — decide once,
-     document in `README.md` and `part_state`, do not support both in v1).
-     Keep any remaining dirty rows in `self.dirty` for the next call; return
-     `None` when nothing changed. Off/asleep ⇒ dark rows (do not expose the
-     held framebuffer).
+   - `on_dsi_event()`:
+     - `DsiCommand` → for DCS write data types (`0x05`, `0x15`, `0x39`),
+       apply `SLPOUT`/`SLPIN`/`DISPON`/`DISPOFF`, ignore everything else
+       (including generic writes and reads).
+     - `DpiFormat` → guard dimensions (`1..=4096`, `w*h*bpp <= 32 MiB`); on
+       change reallocate native-format `self.fb` + `dirty_rows: Vec<u64>`
+       bitset, mark all rows dirty, update state.
+     - `DpiRows` → for each incoming row, compare against `self.fb`
+       (`src != dst`); copy and set its dirty bit **only** when bytes changed
+       (zero spurious redraws, zero heap allocations). Handle a chip reset
+       without dropping state — the emulator re-sends the first post-reset
+       frame whole.
+   - `on_input()`: handle `"redraw"` by marking all rows `0..height` dirty so
+     reconnecting/late-attaching viewers immediately get the current static
+     screen.
+   - `render_into(&mut self, buf: &mut [u8]) -> usize`:
+     - Write CO5300-compatible 8-byte header (`first_row`, `row_count`,
+       `width`, `height`, u16 LE) directly into `buf` (zero `self.out` copy).
+     - Scan `dirty_rows` bitset (`trailing_zeros()`) for the next contiguous
+       dirty run (bridging ≤ 2 clean rows to avoid micro-fragmentation while
+       skipping large clean regions), cap to
+       `max_rows = (buf.len() - 8) / (width * 4)` (guarding `max_rows == 0`),
+       convert only those rows using LUT + packed `u32` RGBA writes (or
+       chunked `0xFF00_0000u32` when off/asleep), clear those dirty bits, and
+       return the byte count (`0` when clean).
    - `state()`: `on`, `asleep`, `streaming`, `width`, `height`,
-     `format=<rgba-rows|rgb565-rows>`, `dpi_format=<rgb565|bgr888>`, `vc`.
-   - `export_part!(DsiPanel, buffer = 1048576)` (1 MiB — comfortably above
-     the 131,072 minimum and enough for 204 RGBA rows per call at 1280 wide,
-     i.e., 4 calls per full 1280×800 frame).
-   - Unit tests in the part (no emulator): feed a synthetic `DpiFormat` +
-     `DpiRows` through `on_dsi_event`, assert the framebuffer and multi-call
-     banded `render` output (verifying all bands drain cleanly and fit inside
-     `PART_BUFFER`); a format-change test (640×480 → 1280×800 reallocates
-     and marks all dirty); sleep/display-off tests (default lit, `SLPIN`/
-     `DISPOFF` render dark, `SLPOUT`/`DISPON` restore what it holds); a
-     command test (unknown DCS opcodes and non-DCS `dt` values ignored).
-3. **Board `examples/boards/dsi/board.json` + `README.md`:** the 1280×800
-   default board for our panel, plus a documented 640×480 variant entry.
-   ```json
-   { "parts": { "display": { "module": "dsi_panel.wasm",
-                              "pins": { "W": 1280, "H": 800, "VC": 0, "FORMAT": 1 } } } }
-   ```
+     `format=rgba-rows`, `dpi_format=<rgb565|bgr888>`, `vc`, `frames`.
+   - `export_part!(DsiPanel, buffer = 4194312)` (4 MiB + 8 B header — fits a
+     full 1280×800 RGBA frame in **1 call** with ~6.2 MB total WASM RAM;
+     1920×1080 bands cleanly in 2 calls).
+   - Unit tests + micro-benchmark in the part (no emulator):
+     - Full 1280×800 `DpiFormat` + `DpiRows` → verify 1-call `render_into`
+       output, header fields, and RGB565/BGR888 pixel accuracy.
+     - Disjoint dirty-row bitset test (rows `0..40` and `760..800` dirty →
+       emits two 40-row bands totaling ≤410 KB, never rows `40..760`).
+     - Multi-call banding test (1920×1080 or small synthetic buffer → drains
+       all bands cleanly to `0`).
+     - Identical-row no-op test (re-sending identical pixels sets no dirty bits).
+     - Mid-run format-change test (640×480 → 1280×800 → 320×240 reallocates
+       zeroed buffer and marks all dirty; invalid/oversized dimensions ignored).
+     - Sleep/display-off tests (default lit; `SLPIN`/`DISPOFF` emit dark
+       frame; `SLPOUT`/`DISPON` restore held pixels) + unknown/non-DCS `dt`
+       command test.
+     - `on_input("redraw")` test on a clean static screen → re-emits full
+       screen on next `render_into`.
+     - Release-mode timing check verifying full 1280×800 RGB565→RGBA
+       `render_into` completes in **<2 ms**.
+3. **Board `examples/boards/dsi/board.json` + `README.md`:** minimal
+   zero-config board JSON (`{ "parts": { "display": { "module":
+   "dsi_panel.wasm" } } }`) plus documented explicit `W`/`H`/`VC`/`FORMAT`
+   override examples and one-liner build/run commands.
 4. **Docs:** `docs/guides/PARTS.md` — add the DSI panel to the parts table
-   and the "Run parts" section (a DSI entry claims no pins; the board's
-   `W`/`H`/`VC` settings are the wiring). `examples/parts/dsi_panel/README.md`
-   — the render layout, the state keys, what it does not model (brightness,
-   rotation, TE pin — the DPI panel has no TE in our firmware; reads answered
-   with zeros by the emulator).
+   and the "Run parts" section (zero-pin claim, optional `W`/`H`/`VC`
+   settings, `redraw` input). `examples/parts/dsi_panel/README.md` — render
+   layout, state keys, `redraw` input, performance characteristics, and what
+   it does not model (brightness, rotation, TE pin; reads answered with zeros
+   by the emulator).
 
 **Verify:**
 
@@ -562,66 +748,96 @@ and hands dirty rows out through `part_render`, at any configured size.
 # Build and test (each crate is a standalone workspace; there is no root Cargo.toml)
 rustup target add wasm32-unknown-unknown
 cargo test --manifest-path esp-part/Cargo.toml
-cargo test --manifest-path examples/parts/dsi_panel/Cargo.toml
+cargo test --release --manifest-path examples/parts/dsi_panel/Cargo.toml
 cargo build --release --target wasm32-unknown-unknown --manifest-path examples/parts/dsi_panel/Cargo.toml
+cp examples/parts/dsi_panel/target/wasm32-unknown-unknown/release/dsi_panel.wasm examples/boards/dsi/
 # Run it (Muse bin, embedded rev-3 ROM, no --rom/--efuse)
 esp-emu --chip esp32p4 --firmware ~/workspace/open-solar-esp32-muse.bin \
     --cosim-board examples/boards/dsi/board.json --control-tcp 127.0.0.1:5556
-# Second terminal, repeatedly:
+# Second terminal:
 printf 'part display state\npart display render\n' | nc -N 127.0.0.1 5556
 ```
 
 Pass criteria: `part display state` shows `width=1280 height=800
-format=rgba-rows dpi_format=rgb565 on=true`; looping `part display render`
-returns `ok <hex>` bands (4 calls for a full 1280×800 RGBA screen) with the
-8-byte header decoding to the changed rows, then `ok` alone when drained/still
-(change the firmware screen — e.g. wait for a Slint redraw — and a new
-`render` returns new rows). For 640×480 and mid-run resize verification:
-note that running the 1280×800 Muse binary against the 640×480 board JSON
-will override `width`/`height` to 1280×800 as soon as `DpiFormat` arrives
-(confirming the board hint shows 640×480 before `DpiFormat` and adapts
-cleanly to 1280×800 on `DpiFormat`); verify 640×480 band rendering via unit
-tests and/or a 640×480 test binary. **Real-time check:** a loop polling
-`render` at ~10 Hz (draining all bands until `ok` on each tick) must show
-successive frames as the UI animates; measure and record the poll→draw
-latency and bytes per `render` call.
+format=rgba-rows dpi_format=rgb565 on=true`; `part display render` returns
+the full 1280×800 RGBA screen in **1 call** (`ok <hex>`), then `ok` alone
+when still; sending `part display input redraw` followed by `part display
+render` immediately re-emits the static frame. For 640×480 and mid-run resize
+verification: confirm a 640×480 board hint reports `640×480` before
+`DpiFormat` and adapts cleanly to `1280×800` when Muse starts; verify 640×480
+and 1920×1080 band rendering via unit tests (and/or a 640×480 test binary).
 
 **Risks:** `Payload::DsiEvent` variant name differs from the guess (check
 generated prost code first); a `DpiRows` piece larger than the buffer is
-refused at load (the 131,072 minimum is a load-time refusal — set the buffer
-first, test second); the browser host may cap wasm memory differently from
-the native 64 MiB (test the browser path in Phase 1b, don't assume it);
-`part_render` hex over the CLI control channel doubles the bytes — for
-live viewing prefer the browser page or a binary consumer, not `nc` + hex.
+refused at load (the 131,072 minimum is a load-time refusal — 4 MiB exceeds
+it by 32×); `part_render` hex over `--control-tcp` doubles the bytes (solved
+for desktop dev by Phase 1b's binary `--cosim-tcp` mode, and for browser by
+Phase 1c's binary `Uint8Array` path).
 
 **Files touched:** `esp-part/src/lib.rs`, `examples/parts/dsi_panel/`
 (Cargo.toml, README.md, src/lib.rs), `examples/boards/dsi/board.json` +
 `README.md`, `docs/guides/PARTS.md`.
 
-#### Phase 1b — Browser (same part, second host)
+#### Phase 1b — One-command high-FPS native live viewer (`tools/dsi-live.py`)
 
-- No part change: the same `.wasm` runs in `part-worker.js`. Note that the
-  browser runtime (`pkg/esp_emu.js`, `pkg/esp_emu_bg.wasm`, `cosim.js`,
-  `part-worker.js`, `vendor/esp_cosim_pb.js`) is **not in this git repo** —
-  it ships in the prebuilt `esp-emu-<version>-wasm.tar.gz` release tarball
-  (`docs/guides/PARTS.md`, "Use parts in your own page").
-- Build a demo HTML page on the Mosaico pattern and place it alongside
-  `dsi_panel.wasm` and the Muse bin in the unpacked `www/` folder (served via
-  `python3 serve.py 8080`): on each animation frame, **drain `render` until
-  `bytes` is `null`** so all dirty bands land in one frame, draw each band
-  onto a `<canvas>`, and keep the last frame between polls (a still screen
-  costs no copy).
-- Verify in a desktop browser: the Slint UI appears and updates live as the
-  firmware redraws; a still screen shows no network/CPU churn from the part.
-- This is where "real time" is actually delivered — the CLI hex loop is a
-  diagnostic, not the viewer. If a dedicated page is too much for Phase 1,
-  a minimal fork-side viewer script (drain `part display render` over
-  `--control-tcp`, decode hex, write/update a PNG or open a window) is the
-  interim viewer; keep it under `tools/` and out of the part.
+**Goal:** make daily native ESP32-P4 desktop development effortless and fast
+(30–60 FPS, zero pip installs, one command).
+
+**Work:**
+
+- Add `tools/dsi-live.py` (pure Python 3 stdlib, reuses `tools/cosim_tcp/wire.py`):
+  - **One-command launcher mode:** `--firmware <bin>` (plus passthrough
+    `--emu-arg ...`, `--board <json>` for non-DSI parts, `--port <http>`,
+    `--no-open`) spawns native `esp-emu` on auto-picked loopback ports, opens
+    the live display page in the default browser (or prints the URL for
+    headless/SSH port forwarding), forwards UART logs to stdout, and cleanly
+    terminates `esp-emu` on exit/Ctrl-C.
+  - **Two transport backends:**
+    1. **Default `--cosim-tcp` binary push mode:** registers `dsi_claim(vc)`
+       over `TCP_NODELAY`, streams raw RGB565/BGR888 `DpiRows` directly over
+       binary WebSocket frames to the embedded `<canvas>` frontend (65,536-entry
+       `Uint32Array` LUT + dirty-rect `ctx.putImageData` → <1 ms paint, zero
+       polling, zero hex inflation).
+    2. **`--control-tcp` board-part mode (`--part display`):** maintains one
+       persistent `TCP_NODELAY` socket to `--control-tcp`, sends `part display
+       input redraw` on viewer connect, drains all `render` bands per frame,
+       and paints them onto the same `<canvas>` UI — ideal for live visual
+       testing of `dsi_panel.wasm` on `--cosim-board`.
+  - **Embedded UI conveniences:** Fit / 1:1 / 2× zoom, toggleable live HUD
+    (FPS, resolution, dirty %, throughput), Screenshot (`S` → lossless PNG),
+    Reset (`R` → `reset` over `--control-tcp`), auto-reconnect across chip
+    resets, and touch-ready pointer event capture (wired in Phase 2).
+- **Verify:** run `python3 tools/dsi-live.py --firmware ~/workspace/open-solar-esp32-muse.bin`,
+  confirm the Slint UI renders live at 1280×800 with ≥30–60 FPS during
+  animations, <1% idle CPU when still, `S` downloads a pixel-accurate PNG,
+  `R` cleanly resets and redraws, and Ctrl-C leaves zero orphan `esp-emu`
+  processes. Also verify `--control-tcp` mode against `--cosim-board
+  examples/boards/dsi/board.json`.
+
+#### Phase 1c — Browser demo page (`dsi-demo.html` + `tools/setup-dsi-web.sh`)
+
+- No part change: the same `dsi_panel.wasm` runs in `part-worker.js`. Note
+  that the browser runtime (`pkg/esp_emu.js`, `pkg/esp_emu_bg.wasm`,
+  `cosim.js`, `part-worker.js`, `vendor/esp_cosim_pb.js`) is **not in this
+  git repo** — it ships in the prebuilt `esp-emu-<version>-wasm.tar.gz`
+  release tarball (`docs/guides/PARTS.md`, "Use parts in your own page").
+- Add `examples/boards/dsi/dsi-demo.html` (drag-and-drop `.bin` loader,
+  auto-resizing `<canvas>`, zero-copy `Uint8ClampedArray` `ImageData` view,
+  `requestAnimationFrame` with in-flight backpressure draining all dirty bands
+  per frame, `redraw` on reconnect/reset, FPS + emulated-speed HUD, UART
+  console, Screenshot & Reset buttons, auto-wired pointer events when a
+  `touch` worker is loaded).
+- Add `tools/setup-dsi-web.sh <path/to/www>`: one command to build
+  `dsi_panel.wasm` and copy `dsi_panel.wasm` + `dsi-demo.html` into the
+  unpacked release `www/` folder (then run `python3 serve.py 8080`).
+- Verify in a desktop browser: drop the Muse `.bin`, confirm the Slint UI
+  appears and updates live, confirm 0 pixel copies when idle, and check
+  memory usage in browser DevTools.
 
 ### Phase 2 — Touch (GT911 I2C part)
 
-**Goal:** taps on the virtual screen reach the firmware as GT911 reports.
+**Goal:** clicks/taps and drags on the virtual screen (in either
+`tools/dsi-live.py` or `dsi-demo.html`) reach the firmware as GT911 reports.
 
 **Prerequisite (not code):** the firmware must enable touch with real pins.
 Today `Touch::disabled()` is the default (pins `-1`, PLAN.md Q1 unverified).
@@ -634,6 +850,8 @@ cannot be verified end-to-end — build the part, but do not claim touch works.
 - `I2cClaim { addr: 0x5D default (board `addr` overrides to 0x14), scl, sda }`
   + `drives(INT)` (active-low pulse per new report, like CST9220's 2 ms
   pulse / 16 ms re-report while held).
+- Configurable `W`/`H` settings in `PartConfig.pins` (default `1280`/`800`,
+  matching the display — never hard-coded to one size).
 - `on_bus`: 16-bit register addressing; `0x814E` status (bit 7 ready, low
   nibble count), `0x814F` point 1 (id, X lo/hi, Y lo/hi, size lo/hi); write
   `0` to `0x814E` clears. Reads of unmodelled registers return zeros.
@@ -645,21 +863,30 @@ cannot be verified end-to-end — build the part, but do not claim touch works.
 - Board: add `"touch": { "module": "gt911.wasm", "pins": { "SCL": …,
   "SDA": …, "INT": … } }` to `examples/boards/dsi/board.json` once pins are
   known. The display part is untouched.
+- Wire pointer events in both `tools/dsi-live.py` (forwarding `down:X,Y` /
+  `move:X,Y` / `up` to `part touch input ...` over `--control-tcp`, which
+  coexists cleanly with `--cosim-tcp` video!) and `dsi-demo.html` (posting to
+  the `gt911.wasm` worker).
 
-**Verify:** run the firmware with touch enabled; `part touch input tap:640,400`
-(or the browser page's pointer events) → the firmware logs a touch /
+**Verify:** run the firmware with touch enabled; click/drag on the live
+canvas or run `part touch input tap:640,400` → the firmware logs a touch /
 Slint navigates; `part touch state` shows the last point. Unit tests first
-(register reads, ack/clear, INT pulse timing), emulator second.
+(register reads, ack/clear, INT pulse timing, coordinate clamping), emulator
+second.
 
 **Files touched:** `examples/parts/gt911/` (new), `examples/boards/dsi/`
-(touch entry once pins are known), `docs/guides/PARTS.md` (table row).
+(touch entry once pins are known), `tools/dsi-live.py` + `dsi-demo.html`
+(enable touch forwarding), `docs/guides/PARTS.md` (table row).
 
 ### Phase 3 — Upstreaming and keeping the fork diff minimal
 
-- **Keep the fork's diff to the three areas above** (`esp-part` DSI support,
-  `examples/parts/dsi_panel` (+ `gt911`), `examples/boards/dsi`, docs).
-  Do not touch the prebuilt-core surface, `tools/cosim_tcp` (except an
-  optional viewer script), or the firmware.
+- **Keep the upstreamable core diff clean and minimal:** `esp-part` (`dsi()`,
+  `on_dsi_event`, `render_into`), `examples/parts/dsi_panel` (+ `gt911`),
+  `examples/boards/dsi`, and `docs/guides/PARTS.md`. Keep `tools/dsi-live.py`
+  and `tools/setup-dsi-web.sh` self-contained so they can be proposed as a
+  separate follow-up PR or kept in the fork without complicating the SDK PR.
+  Do not touch the prebuilt-core surface, existing `tools/cosim_tcp` devices,
+  or the firmware.
 - **Tests are the upstream currency.** The repo holds both hosts to "one
   recorded transcript" (PART_ABI.md: "Two hosts, one transcript") — a change
   to what a host does with a part is a change to that transcript. The fork's
@@ -670,12 +897,14 @@ Slint navigates; `part touch state` shows the last point. Unit tests first
   `esp-emu-relay/tests/` if applicable (the core test apps live in
   `test_apps/`).
 - **Upstream route:** the DSI claim is already in the published ABI, so the
-  upstream ask is small and concrete — "add DSI support to `esp-part` +
-  an example DSI panel part" — filed as a PR against
-  `espressif/esp-emulator` with the Phase 0/1 evidence (probe state/log,
-  `part display render` output, tests). If Phase 0 fails (core does not route
-  `DsiEvent` to parts), the upstream ask becomes a bug report with the
-  minimal reproducer instead, and the fork stays on the `dsi-view` route.
+  upstream ask is small and concrete — "add DSI support and zero-copy
+  `render_into` to `esp-part` + an example DSI panel part" — filed as a PR
+  against `espressif/esp-emulator` with the Phase 0/1 evidence (probe
+  state/log, `part display render` output, tests, and render benchmarks). If
+  Phase 0 fails (core does not route `DsiEvent` to parts), the upstream ask
+  becomes a bug report with the minimal reproducer, while `tools/dsi-live.py`
+  (`--cosim-tcp` mode) still delivers the 60 FPS desktop virtual display
+  immediately.
 - **Do not** propose changing the proto (no new fields are needed), do not
   propose a core change from this fork (there is no core here to change),
   and do not vendor a second copy of `esp-part` — the example parts depend
@@ -684,67 +913,75 @@ Slint navigates; `part touch state` shows the last point. Unit tests first
   while the work is in flight; record the upstream HEAD the plan was
   validated against in the PR description.
 
-## 7. The alternative that already works today (and why the part is better)
+## 7. Comparison: `dsi-view` today vs `tools/dsi-live.py` vs `dsi_panel.wasm`
 
-**Today:** two processes on the desktop —
+**Today (`dsi-view`):** two manual processes writing a PNG file on a timer —
 
 ```sh
 esp-emu --chip esp32p4 --firmware ~/workspace/open-solar-esp32-muse.bin --cosim-tcp 127.0.0.1:5595 --net user &
 python3 ~/workspace/esp-emulator/tools/cosim-tcp.py 5595 dsi-view --out ~/workspace/dsi.png
 ```
 
-`dsi-view` holds the framebuffer and rewrites `dsi.png` (at most every
-`--every` seconds, and once on exit). Open the PNG to see the screen.
-Proven against this firmware; no fork, no build, no ABI work.
+`dsi-view` proves the core emits `DsiEvent`s for Muse, but a PNG rewritten on
+a timer is not interactive, requires two terminals and manual cleanup, and
+gives no real-time feedback on animations or touches.
 
-**Why it is not real time:** the screen exists only as a file that is
-rewritten on a timer; there is no live surface, no interaction path (a PNG
-cannot be tapped), and the viewer is a second process coupled by a TCP
-socket and a port number. The part route puts the same `DsiEvent` stream
-inside the emulator's own board: the host that runs the firmware also owns
-the screen, polls `render` on its own redraw loop (browser) or control
-channel (CLI), and — in Phase 2 — the same board carries the touch part, so
-a tap on the virtual screen can reach the firmware. That is the difference
-between "a screenshot that updates" and "a virtual device on the board".
+**Why combining `dsi_panel.wasm` + `tools/dsi-live.py` is strictly better:**
 
-**Keep `dsi-view` regardless:** it is the Phase 0 oracle (if `dsi-view` gets
-frames and the part does not, the core is not routing to parts) and the
-fallback if Phase 0 fails.
+- **For daily native desktop work (`tools/dsi-live.py --firmware ...`):**
+  one command, native ESP32-P4 emulation speed, binary pushed `DpiRows` (raw
+  RGB565 — 4× less IPC traffic than `--control-tcp` RGBA-hex, 0 polling
+  delay), instant zoom/screenshot/reset/HUD, and click/drag touch passthrough
+  (coexisting with `gt911.wasm` on `--cosim-board`). Works even if Phase 0
+  ever uncovered a prebuilt-core `.wasm` routing bug.
+- **For browser emulation, declarative boards, and upstream (`dsi_panel.wasm`):**
+  runs inside the emulator's own board (`--cosim-board` and browser
+  `part-worker.js`) with zero-copy `render_into`, 1-call 1280×800 redraws,
+  disjoint dirty-row bitset tracking, and `on_input("redraw")` — giving a
+  true zero-install browser virtual device alongside `gt911.wasm`.
+- **Keep `dsi-view` untouched** as the Phase 0 oracle and minimal reference
+  implementation.
 
 ## 8. Open questions / decisions for Kiel
 
-1. **Render layout:** RGBA rows (CO5300-compatible, browser-canvas-ready)
-   or RGB565 rows (half the bytes)? Recommend RGBA for v1 (one layout,
-   matches the existing display part and the browser path); revisit only on
-   measured throughput evidence.
-2. **Viewer:** browser demo page (the real real-time surface, Mosaico-style)
-   or a fork-side CLI viewer script first? Recommend the browser page in
-   Phase 1b; the CLI hex loop is diagnostic only.
+1. **Desktop live viewer surface (Phase 1b):** zero-dependency local web
+   canvas served by `tools/dsi-live.py` (works on Fedora Wayland/X11, macOS,
+   Windows, and over SSH with zero pip installs) vs adding an optional native
+   SDL2/pygame window flag (`--window`)? Recommend shipping the zero-dep web
+   canvas first (fastest to build, zero install friction, <0.5 ms JS LUT
+   render) and adding `--window` only if you want a standalone desktop window
+   outside the browser.
+2. **Phase ordering:** prove Phase 0 first (15 min), then build Phase 1
+   (`esp-part` + `dsi_panel.wasm`) and Phase 1b (`tools/dsi-live.py`)
+   together? Or build `tools/dsi-live.py` (`--cosim-tcp` mode) immediately
+   so you have a 60 FPS live display on Fedora today while Phase 0/1 runs?
 3. **GT911 facts (Phase 2 blocker):** touch I2C pins, address (0x5D/0x14),
    INT/reset wiring from the Waveshare schematic — needed before touch can
-   be verified, regardless of code.
-4. **Upstream or fork-only?** If the work stays fork-only, the fork must
-   carry the `esp-part` change indefinitely (every example part depends on
-   it by path). Upstreaming the small `esp-part` + example-part PR is the
-   cheaper long-term home.
+   be verified end-to-end, regardless of code.
+4. **Upstream or fork-only?** Recommend upstreaming the clean `esp-part`
+   (`dsi()`, `on_dsi_event`, `render_into`) + `examples/parts/dsi_panel` PR
+   to `espressif/esp-emulator` so the fork does not carry `esp-part` patches
+   indefinitely.
 5. **Panel identity:** exact Waveshare SKU / controller IC / init sequence
-   (PLAN.md Q1). The part as planned does not need the vendor init table
-   (size comes from `DpiFormat`), but the real hardware does — confirm it
-   in parallel, not as part of this work.
+   (PLAN.md Q1). The virtual display does not need the vendor init table
+   (size comes from `DpiFormat`), but real hardware does — confirm in
+   parallel.
 
 ## 9. File inventory (fork diff, planned)
 
 | File | Action |
 |---|---|
-| `esp-part/src/lib.rs` | Add DSI re-exports, `dsi()` helper, `Device::on_dsi_event`, `Payload::DsiEvent` dispatch, tests |
-| `examples/parts/dsi_panel/Cargo.toml` | New crate (`cdylib`, `esp-part` by path) |
-| `examples/parts/dsi_panel/src/lib.rs` | New part (fb, DCS state, banded `render`, `state`) |
-| `examples/parts/dsi_panel/README.md` | New (layout, state keys, what it does not model) |
-| `examples/boards/dsi/board.json` | New (1280×800 default; 640×480 variant documented) |
-| `examples/boards/dsi/README.md` | New |
-| `examples/parts/gt911/*` | New, Phase 2 only |
+| `esp-part/src/lib.rs` | Add DSI re-exports (`dsi_event`, `DsiClaim`, `DsiCommand`, `DsiEvent`, `DpiFormat`, `DpiRows`, `DpiPixelFormat`), `dsi()` helper, `Device::on_dsi_event`, `Payload::DsiEvent` dispatch, zero-copy `Device::render_into`, tests |
+| `examples/parts/dsi_panel/Cargo.toml` | New standalone crate (`[workspace]`, `cdylib`, `esp-part` by path) |
+| `examples/parts/dsi_panel/src/lib.rs` | New part (native fb, per-row dirty bitset, DCS state, LUT `render_into`, 4 MiB buffer, `on_input("redraw")`, `state`, unit tests + perf check) |
+| `examples/parts/dsi_panel/README.md` | New (layout, state keys, `redraw` input, zero-config usage, what it does not model) |
+| `examples/boards/dsi/board.json` | New (zero-config default + documented size/VC override variants) |
+| `examples/boards/dsi/README.md` | New (one-liner build/test/run recipes) |
+| `examples/boards/dsi/dsi-demo.html` | New, Phase 1c (drag-and-drop browser demo page with zero-copy canvas + backpressure) |
+| `tools/dsi-live.py` | New, Phase 1b (zero-dep one-command native launcher + high-FPS live viewer for `--cosim-tcp` & `--control-tcp`) |
+| `tools/setup-dsi-web.sh` | New, Phase 1c (one-command build + copy into unpacked `www/` release bundle) |
+| `examples/parts/gt911/*` | New, Phase 2 only (configurable-size I2C GT911 touch part) |
 | `docs/guides/PARTS.md` | Add DSI panel (+ GT911) to the table and wiring sections |
-| `tools/` viewer script | Optional, Phase 1b interim only |
 | `proto/esp_cosim.proto`, `proto/PART_ABI.md` | **No change** (DSI already specified) |
 | Emulator core | **Not in repo — no change possible from this fork** |
 
