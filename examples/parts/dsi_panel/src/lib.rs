@@ -199,6 +199,16 @@ impl DsiPanel {
     }
 
     fn mark_all_dirty(&mut self) {
+        // No DpiFormat yet: the dirty bitset is still empty, so there is
+        // nothing to mark. The browser demo sends "redraw" the moment the
+        // part attaches, before the firmware boots — indexing the empty
+        // bitset here panicked, which in wasm is the "unreachable" trap
+        // that killed the part and left the canvas blank for the run.
+        // (is_dirty / clear_dirty only run from render_into, which returns
+        // early while the framebuffer — and the bitset — is unallocated.)
+        if self.dirty.is_empty() {
+            return;
+        }
         for row in 0..self.height as usize {
             self.dirty[row / 64] |= 1u64 << (row % 64);
         }
@@ -780,6 +790,42 @@ mod tests {
         let n = p.render_into(&mut buf);
         assert_eq!(n, 8 + 1280 * 800 * 4);
         assert_eq!(&buf[8..12], &[0, 0, 0xFF, 0xFF], "last frame kept");
+    }
+
+    #[test]
+    fn redraw_before_format_is_safe() {
+        // The browser demo sends "redraw" the moment the part attaches,
+        // before the firmware has booted and sent its first DpiFormat.
+        // That used to panic: mark_all_dirty indexed the still-empty
+        // dirty bitset and the wasm instance trapped ("unreachable"),
+        // leaving the canvas blank for the whole run.
+        let mut p = configured();
+        p.on_input("redraw");
+        p.on_input("redraw");
+        feed_solid_rgb565(&mut p, 1280, 800, 0x07E0, 1);
+        let mut buf = vec![0u8; 4194312];
+        let n = p.render_into(&mut buf);
+        assert_eq!(n, 8 + 1280 * 800 * 4);
+        assert_eq!(&buf[8..12], &[0, 0xFF, 0, 0xFF]);
+    }
+
+    #[test]
+    fn command_before_format_is_safe() {
+        // A DCS command arriving before the first DpiFormat took the same
+        // path through mark_all_dirty and trapped the same way.
+        let mut p = configured();
+        p.on_dsi_event(
+            &DsiEvent {
+                what: Some(dsi_event::What::Command(DsiCommand { dt: 0x05, data: vec![DISPOFF] })),
+            },
+            0,
+        );
+        assert!(!p.on);
+        feed_solid_rgb565(&mut p, 1280, 800, 0xF800, 1);
+        let mut buf = vec![0u8; 4194312];
+        let n = p.render_into(&mut buf);
+        assert_eq!(n, 8 + 1280 * 800 * 4);
+        assert_eq!(&buf[8..12], &[0, 0, 0, 0xFF], "display off renders black");
     }
 
     /// Release-mode timing: a full 1280x800 RGB565->RGBA `render_into`

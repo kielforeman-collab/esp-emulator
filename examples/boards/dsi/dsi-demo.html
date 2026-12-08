@@ -80,6 +80,7 @@ let W = 1280, H = 800;
 let fwBytes = null;        // the firmware, as dropped or fetched
 let emu = null, pump = null, worker = null, touchWorker = null; // set when TOUCH_PINS is set
 let inFlight = false, running = false, wasmReady = false;
+let touchState = null; // last GT911 state polled from the touch worker
 let bands = 0, bytesIn = 0, partFrames = 0;
 let winBands = 0, winBytes = 0, winFrames = 0;
 
@@ -149,6 +150,7 @@ async function startEmulation(bytes) {
     touchWorker = new Worker("./part-worker.js", { type: "module" });
     touchWorker.onmessage = (e) => {
       if (e.data.type === "error") log("touch part error: " + e.data.text);
+      else if (e.data.type === "state") touchState = e.data.values || null;
     };
     const touchChan = new MessageChannel();
     parts.touch = { port: touchChan.port1, worker: touchWorker };
@@ -210,8 +212,11 @@ shotBtn.onclick = () => {
 // throughput. The part's state is polled once a second.
 setInterval(() => {
   if (worker) worker.postMessage({ type: "state" });
+  if (touchWorker) touchWorker.postMessage({ type: "state" });
+  const touch = touchState && touchState.touched === "true"
+    ? "touch: " + touchState.x + "," + touchState.y : "touch: \u2014";
   hudEl.textContent = bands + " bands  " + winFrames + " emu fps  " +
-    (winBytes / 1024).toFixed(0) + " KB/s";
+    (winBytes / 1024).toFixed(0) + " KB/s  " + touch;
   winBands = winBytes = winFrames = 0;
 }, 1000);
 
