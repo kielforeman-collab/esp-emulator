@@ -841,9 +841,22 @@ Phase 1c's binary `Uint8Array` path).
 
 **Prerequisite (not code):** the firmware must enable touch with real pins.
 Today `Touch::disabled()` is the default (pins `-1`, PLAN.md Q1 unverified).
-Until Kiel confirms the Waveshare board's touch I2C pins, GT911 address
-(0x5D vs 0x14) and INT/reset wiring from the schematic/listing, Phase 2
-cannot be verified end-to-end — build the part, but do not claim touch works.
+
+*Status Dec 8, 2026 (Phase 2):* the pins are now sourced from Waveshare's
+own BSPs and board docs, not guessed — every Waveshare ESP32-P4 board puts
+the GT911 on the shared internal I2C bus, SDA=GPIO7 / SCL=GPIO8, address
+0x5D default (0x14 alternate, selected by the INT level at reset), and does
+**not** route GT911 INT/RST, so the driver polls. Sources:
+`waveshareteam/ESP32-P4-NANO-WIFI6-DB` BSP README (GT911 on GPIO7/8,
+`bsp_touch_new()` tries 0x5D then 0x14), `docs.waveshare.com`
+ESP32-P4-NANO-WIFI6-DB peripheral table, `espp` ESP32-P4-ETH BSP
+(internal I2C SDA=GPIO7/SCL=GPIO8, GT911 polled, INT/RST not routed).
+The board entry wires exactly that (no INT). Still hardware-unverified:
+the exact board SKU (ESP32-P4-POE-ETH-KIT-B/-NH candidates) and therefore
+the 0x5D-vs-0x14 strapping on Kiel's unit — the test firmware below
+enables touch at 0x5D on GPIO7/8 and is a test-only build, never the
+shipped firmware. If the real unit straps 0x14, the firmware must probe
+both addresses the way Waveshare's `bsp_touch_new()` does.
 
 **Work:** new part `examples/parts/gt911/`, modelled on `cst9220`:
 
