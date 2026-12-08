@@ -125,8 +125,10 @@ model to ours):
   `51` brightness. Pixels land in an RGBA framebuffer; `render` hands out
   **only the dirty rows**, with an 8-byte header (first row, row count,
   width, height — each u16 LE) followed by those rows as RGBA, top to bottom.
-  Off/asleep ⇒ dark, whatever the memory holds. A whole picture with its
-  header is "more than any one transfer of pixels the driver sends".
+  Off/asleep ⇒ dark, whatever the memory holds. Note: CO5300 emits all dirty
+  rows in **one** call (`self.dirty.take()`) because its full 480×480 RGBA
+  frame + header (921,608 B) fits inside its 1 MiB buffer — it does **not**
+  implement multi-call banding, which `dsi_panel` must add itself (see §5.3).
 - `poll` pulses the TE pin (1 ms high at each 60 Hz refresh, sent as a run of
   8 refreshes, 20 ms ahead) while TE is on.
 - Unit tests in the same file drive it through `on_bus`/`render`/`poll`
@@ -232,7 +234,9 @@ One `EmulatorMessage.dsi_event` (payload 36, emu → consumer), three arms:
 In `esp-part/src/lib.rs`:
 
 - `pub use proto::{...}` (line ~49) and `pub mod prelude` (~line 58) do not
-  re-export `DsiClaim`, `DsiEvent`, `DpiFormat`, `DpiRows`, `DpiPixelFormat`.
+  re-export `dsi_event`, `DsiClaim`, `DsiCommand`, `DsiEvent`, `DpiFormat`,
+  `DpiRows`, `DpiPixelFormat` (`dsi_event` is needed to match
+  `dsi_event::What::{Command, Format, Rows}`).
 - No helper next to `csi()` (~line 165):
   ```rust
   /// The claim to be the MIPI-DSI panel on virtual channel `vc`.
@@ -278,14 +282,19 @@ From `firmware/open-solar-esp32/muse/src/display.rs` (read-only reference):
 - Then `panel_reset` → `panel_init` → `panel_disp_on_off(panel, true)`, and
   per redraw `esp_lcd_panel_draw_bitmap(panel, 0, 0, 1280, 800, fb)` — a
   **full-frame** push from a ~2 MB RGB565 framebuffer in PSRAM.
-- **No vendor init sequence.** The DPI panel config carries no init-command
-  table, and `RESET_GPIO` / `BACKLIGHT_GPIO` are both `-1` (skipped). So the
-  `DsiCommand`s the part will see are essentially the generic DPI-panel
-  ones (`SLPOUT 0x11`, `DISPON 0x29`, and whatever `esp_lcd`'s DPI driver
-  emits on reset/init) — **not** a Waveshare vendor sequence. The part must
-  therefore:
-  - handle `SLPOUT`/`SLPIN` (0x11/0x10) and `DISPON`/`DISPOFF` (0x29/0x28)
-    as sleep/on state, like CO5300 does;
+- **No vendor init sequence (and no DBI DCS commands).** In ESP-IDF,
+  `esp_lcd_new_panel_dpi` creates a pure DPI video-stream panel with no DBI
+  `esp_lcd_panel_io_handle_t`; its `init`/`disp_on_off` controls the DPI
+  bridge/clock and does **not** emit DCS `SLPOUT (0x11)` or `DISPON (0x29)`
+  packets (those only come from a vendor DBI wrapper driver). `RESET_GPIO`
+  and `BACKLIGHT_GPIO` are also `-1` (skipped). The part must therefore:
+  - **default to `on = true, asleep = false`** (unlike CO5300, which defaults
+    to off/asleep), so a pure-DPI firmware that sends zero `DsiCommand`s
+    displays immediately once `DpiFormat`/`DpiRows` arrive;
+  - still honor `SLPIN`/`SLPOUT` (`0x10`/`0x11`) and `DISPOFF`/`DISPON`
+    (`0x28`/`0x29`) when a firmware *does* send them over DBI — filtering
+    `DsiCommand.dt` to DCS write types (`0x05`, `0x15`, `0x39`) so generic
+    writes or read requests are not misread as DCS opcodes;
   - ignore any other command it does not model (accept and change nothing),
     rather than failing on an unknown opcode;
   - **not** depend on receiving a vendor init table to know the panel size —
@@ -356,9 +365,10 @@ board entry (defaults shown):
   hint/cap.** On every `DpiFormat` event the part must compare
   `(width, height, format)` with what it currently holds and, on any change:
   reallocate its framebuffer to the new geometry, reset its dirty region to
-  the whole screen, and update `part_state` (`width`, `height`, `format`).
-  The first frame after a format change comes whole from the emulator, so
-  the part must be ready to accept it at the new size.
+  the whole screen, and update `part_state` (`width`, `height`, `dpi_format`
+  — keeping `format` reserved for the `part_render` output layout so the two
+  keys do not collide). The first frame after a format change comes whole
+  from the emulator, so the part must be ready to accept it at the new size.
 - A `DpiFormat` larger than the board's configured `W`/`H` must still work
   (grow the framebuffer; do not truncate or refuse) — the board values size
   the *initial* allocation and the documented default, they are not a hard
@@ -375,19 +385,33 @@ board entry (defaults shown):
 | 1280×800 (default) | **2,048,000 B** | 3,072,000 B | 4,096,000 B |
 | 1920×1080 | 4,147,200 B | 6,220,800 B | 8,294,400 B |
 
-- The part holds **one** framebuffer in its own memory (wasm memory, native
-  cap 64 MiB — a 1920×1080 RGBA fb plus a 1 MiB out-buffer still fits, but
-  there is no headroom for two full RGBA copies; keep exactly one fb and
-  convert on the way out, or store RGB565 natively and convert per band).
-- `part_render` answers at most `part_buffer_len()` bytes, so a full frame
-  can never be one answer at 1280×800. Copy CO5300's banding: an 8-byte
-  header (first row, row count, width, height, u16 LE) + only the dirty rows,
-  in the layout the part states in `part_state` (`format=rgba-rows` or
-  `rgb565-rows` — pick one and document it; RGBA matches CO5300 and browser
-  canvas, RGB565 halves the bytes). With a 1 MiB buffer, one `render` call
-  carries ~204 RGBA rows or ~409 RGB565 rows at 1280 wide; a full-screen
-  redraw takes 4–7 `render` calls. The host must keep calling until it gets
-  `0` ("nothing new").
+- **Store the framebuffer in the native incoming DPI format** (RGB565_LE or
+  BGR888) and convert per band on the way out in `render()`. Compared to
+  holding a full RGBA copy, this halves wasm RAM (2 MB vs 4 MB at 1280×800;
+  4.1 MB vs 8.3 MB at 1920×1080 — comfortably within the native 64 MiB wasm
+  memory cap), makes `DpiRows` a direct `copy_from_slice`, and avoids
+  converting pixels that are overwritten before `render()` is called.
+- **Multi-call banding (must be implemented — CO5300 does not do it):**
+  `part_render` answers at most `part_buffer_len()` bytes, and `Part::render`
+  traps (`assert!(len <= N)`) if a device returns more. CO5300 emits all dirty
+  rows in one call because 480×480 RGBA fits in 1 MiB, so `dsi_panel` must
+  add real chunking using the `PART_BUFFER` constant exported by
+  `export_part!`:
+  - Same 8-byte header as CO5300 (`first_row`, `row_count`, `width`, `height`,
+    each `u16` LE) + band rows in the layout stated in `part_state`
+    (`format=rgba-rows` or `rgb565-rows` — pick one and document it).
+  - Cap each call to `max_rows = (PART_BUFFER - 8) / (width * out_bpp)`
+    (guarding against `max_rows == 0` for extreme widths), emit
+    `count = (last - first + 1).min(max_rows)`, and if `first + count <= last`,
+    keep `Some((first + count, last))` in `self.dirty` for the next call.
+  - With a 1 MiB (`1,048,576`-byte) buffer:
+    - 1280×800 RGBA: 204 rows/call → **4 calls** for a full screen.
+    - 1280×800 RGB565: 409 rows/call → **2 calls** for a full screen.
+    - 1920×1080 RGBA: 136 rows/call → **8 calls** for a full screen.
+  - **Viewer requirement:** the host/viewer must drain `render` in a **loop
+    until it returns empty/`null`** per redraw (not one call per poll tick —
+    one call per 10 Hz tick would take 400 ms just to finish one full-screen
+    redraw).
 - **Throughput reality check:** a full 1280×800 RGB565 frame is 2 MB. At 60
   fps of full-screen change that is ~122 MB/s of diff data through the wasm
   buffer plus the render copies. That is the worst case and will not be hit
@@ -399,8 +423,8 @@ board entry (defaults shown):
   the bottleneck, that is a host/tooling limit, not a reason to change the
   part's layout; the browser `render` message path carries raw bytes.
 - Validation must include at least two sizes (e.g. 640×480 and 1280×800, and
-  a mid-run format change if a test firmware can produce one) — see Phase 1
-  verification.
+  a mid-run format change) via unit tests and/or a 640×480 test firmware —
+  see Phase 1 verification.
 
 ## 6. Phased plan
 
@@ -416,10 +440,13 @@ prebuilt host deliver `DsiEvent` to a part that claims `DsiClaim`?
    either (a) a minimal hand-written `.wasm` module implementing the ABI
    exports directly (`part_configure` / `part_register` returning a `Register`
    with `claim::What::Dsi(DsiClaim { virtual_channel: 0 })`, `part_on_message`
-   logging the decoded `EmulatorMessage`, buffer 131,072+), or (b) a temporary
-   local patch to `esp-part` adding just the claim + dispatch (the Phase 1
-   change, done early, behind no API promise). Prefer (b) — it is the real
-   code path, and the probe then *is* the Phase 1 scaffolding.
+   recording decoded `EmulatorMessage` counters into `part_state`, buffer
+   131,072+), or (b) a temporary local patch to `esp-part` adding just the
+   claim + dispatch (the Phase 1 change, done early, behind no API promise).
+   Prefer (b) — it is the real code path, and the probe then *is* the Phase 1
+   scaffolding. Note: a `.wasm` part has no console (`println!` prints
+   nowhere), so expose arrival counters/fields (`formats`, `rows`, `commands`,
+   `width`, `height`, `dpi_format`) through `part_state()`.
 2. Board file `examples/boards/dsi-spike/board.json` (or a scratch board
    outside the repo — do not commit scratch boards):
    ```json
@@ -429,24 +456,26 @@ prebuilt host deliver `DsiEvent` to a part that claims `DsiClaim`?
    frames for — with the embedded rev-3 ROM (no `--rom`/`--efuse`; the Muse
    bin is rev 3.1 and the rev-0 ROM refuses it — see the 2026-12-08 log:
    "image built for silicon v3.1..v3.99 but the loaded ROM serves
-   v0.0..v1.99"):
+   v0.0..v1.99"), optionally adding `--cosim-log events.jsonl` to record
+   every message crossing the boundary:
    ```sh
    esp-emu --chip esp32p4 --firmware ~/workspace/open-solar-esp32-muse.bin \
-       --cosim-board board.json --control-tcp 127.0.0.1:5556
+       --cosim-board board.json --control-tcp 127.0.0.1:5556 \
+       --cosim-log events.jsonl
    ```
-   Then in a second terminal: `part display state` (should show the part's
-   state, proving registration) and watch the emulator log / probe output for
-   `DpiFormat` + `DpiRows` arrivals. A `part display render` call should
-   return *something* (even a dark frame) once the first frame lands.
+   Then in a second terminal: query `part display state` (shows registration
+   and the `DpiFormat` / `DpiRows` arrival counters) and call
+   `part display render`, which should return *something* once the first
+   frame lands.
 
-**Verify (pass criteria):** the probe logs a `DpiFormat { streaming: true,
-width: 1280, height: 800, format: RGB565_LE }` and at least one `DpiRows`
-frame, and `part display render` returns non-empty bytes. If the part
-registers but **no** `DsiEvent` ever arrives while `dsi-view` on the same
-firmware *does* get frames, **stop**: the prebuilt host does not route DSI
-to parts, the fork cannot fix it, and the correct move is an upstream issue
-with a minimal reproducer (probe part + board + firmware) — do not keep
-building the panel. Fall back to §7.
+**Verify (pass criteria):** `part display state` (and/or `events.jsonl`)
+shows a `DpiFormat { streaming: true, width: 1280, height: 800, format:
+RGB565_LE }` and at least one `DpiRows` frame, and `part display render`
+returns non-empty bytes. If the part registers but **no** `DsiEvent` ever
+arrives while `dsi-view` on the same firmware *does* get frames, **stop**:
+the prebuilt host does not route DSI to parts, the fork cannot fix it, and
+the correct move is an upstream issue with a minimal reproducer (probe part
++ board + firmware) — do not keep building the panel. Fall back to §7.
 
 **Risks:** the probe may be refused at load for a too-small buffer (fix:
 `buffer >= 131072`); a stale `--rom`/`--efuse` from earlier runs will refuse
@@ -465,43 +494,55 @@ and hands dirty rows out through `part_render`, at any configured size.
 **Work:**
 
 1. **`esp-part/src/lib.rs`** — finish the Phase 0 scaffolding properly:
-   re-export `DsiClaim`, `DsiEvent`, `DpiFormat`, `DpiRows`, `DpiPixelFormat`;
-   add `dsi(vc)` helper; add `Device::on_dsi_event(&mut self, event:
-   &DsiEvent, at_ns: u64)` (default no-op); extend the `ON_MESSAGE` doc;
-   add the `Payload::DsiEvent` arm to `Part::on_message`; add unit tests
-   mirroring the DVP/CSI tests (a device that records the events it was told,
-   including a format change and a rows event that exceeds one piece).
-2. **New part `examples/parts/dsi_panel/`** (new crate, `esp-part = { path =
-   "../../../esp-part" }`, `crate-type = ["cdylib"]`, own `Cargo.toml` /
-   `README.md` / `src/lib.rs`, modelled on `co5300`):
+   re-export `dsi_event`, `DsiClaim`, `DsiCommand`, `DsiEvent`, `DpiFormat`,
+   `DpiRows`, `DpiPixelFormat`; add `dsi(vc)` helper; add
+   `Device::on_dsi_event(&mut self, event: &DsiEvent, at_ns: u64)` (default
+   no-op); extend the `ON_MESSAGE` doc; add the `Payload::DsiEvent` arm to
+   `Part::on_message`; add unit tests mirroring the DVP/CSI tests (a device
+   that records the events it was told, including a format change and a rows
+   event that exceeds one piece).
+2. **New part `examples/parts/dsi_panel/`** (new standalone crate with empty
+   `[workspace]`, `esp-part = { path = "../../../esp-part" }`,
+   `crate-type = ["cdylib"]`, own `Cargo.toml` / `README.md` / `src/lib.rs`,
+   modelled on `co5300`):
+   - `Default`: initialize `on = true, asleep = false` so pure-DPI firmware
+     sending zero `DsiCommand`s displays immediately (see §4.2).
    - `configure()`: read `W` (default 1280), `H` (default 800), `VC`
      (default 0), `FORMAT` (default 1 = RGB565) from `PartConfig.pins`;
      allocate the framebuffer lazily (allocate on first `DpiFormat` if the
      board gave no size, so an unconfigured board still works).
-   - `claims()`: `[Claim { what: Some(claim::What::Dsi(DsiClaim { virtual_channel: vc })) }]`
+   - `claims()`: `[dsi(self.vc)]`
      (+ optionally `watches` on `RESET`/`BACKLIGHT` pins if wired).
-   - `on_dsi_event()`: `DsiCommand` → apply `SLPOUT`/`SLPIN`/`DISPON`/
-     `DISPOFF`, ignore everything else (including reads, which the emulator
-     already answered with zeros); `DpiFormat` → reallocate on change, mark
-     whole screen dirty, update state; `DpiRows` → copy pixels into the fb
-     at `y`, extend the dirty row range. Handle a chip reset (emulated time
-     going backwards) by dropping nothing — the emulator re-sends the first
-     frame whole after a reset.
-   - `render()`: CO5300-style — 8-byte header (first row, row count, width,
-     height, u16 LE) + dirty rows only, in the stated layout (recommend
-     RGBA rows to match CO5300/browser canvas, or RGB565 rows to halve the
-     bytes — decide once, document in `README.md` and `part_state`, do not
-     support both in v1). `None` when nothing changed. Off/asleep ⇒ dark
-     rows (do not expose the held framebuffer).
+   - `on_dsi_event()`: `DsiCommand` → for DCS write data types (`0x05`,
+     `0x15`, `0x39`), apply `SLPOUT`/`SLPIN`/`DISPON`/`DISPOFF`, ignore
+     everything else (including generic writes and reads, which the emulator
+     already answered with zeros); `DpiFormat` → reallocate native-format fb
+     on change, mark whole screen dirty, update state; `DpiRows` → copy
+     pixels directly into the native-format fb at `y`, extend the dirty row
+     range. Handle a chip reset (emulated time going backwards) by dropping
+     nothing — the emulator re-sends the first frame whole after a reset.
+   - `render()`: CO5300-compatible 8-byte header (`first_row`, `row_count`,
+     `width`, `height`, u16 LE) + **true multi-call banding** capped by
+     `PART_BUFFER` (`max_rows = (PART_BUFFER - 8) / (width * out_bpp)`,
+     guarding `max_rows == 0`), converting only the emitted band from the
+     native fb to the stated output layout (recommend RGBA rows to match
+     CO5300/browser canvas, or RGB565 rows to halve the bytes — decide once,
+     document in `README.md` and `part_state`, do not support both in v1).
+     Keep any remaining dirty rows in `self.dirty` for the next call; return
+     `None` when nothing changed. Off/asleep ⇒ dark rows (do not expose the
+     held framebuffer).
    - `state()`: `on`, `asleep`, `streaming`, `width`, `height`,
-     `format=<rgba-rows|rgb565-rows>`, `vc`.
+     `format=<rgba-rows|rgb565-rows>`, `dpi_format=<rgb565|bgr888>`, `vc`.
    - `export_part!(DsiPanel, buffer = 1048576)` (1 MiB — comfortably above
-     the 131,072 minimum and enough for ~204 RGBA rows per call at 1280 wide).
+     the 131,072 minimum and enough for 204 RGBA rows per call at 1280 wide,
+     i.e., 4 calls per full 1280×800 frame).
    - Unit tests in the part (no emulator): feed a synthetic `DpiFormat` +
-     `DpiRows` through `on_dsi_event`, assert the framebuffer and the banded
-     `render` output; a format-change test (640×480 → 1280×800 reallocates
-     and marks all dirty); sleep/display-off tests (render goes dark, then
-     lights with what it holds); a command test (unknown DCS opcode ignored).
+     `DpiRows` through `on_dsi_event`, assert the framebuffer and multi-call
+     banded `render` output (verifying all bands drain cleanly and fit inside
+     `PART_BUFFER`); a format-change test (640×480 → 1280×800 reallocates
+     and marks all dirty); sleep/display-off tests (default lit, `SLPIN`/
+     `DISPOFF` render dark, `SLPOUT`/`DISPON` restore what it holds); a
+     command test (unknown DCS opcodes and non-DCS `dt` values ignored).
 3. **Board `examples/boards/dsi/board.json` + `README.md`:** the 1280×800
    default board for our panel, plus a documented 640×480 variant entry.
    ```json
@@ -518,10 +559,11 @@ and hands dirty rows out through `part_render`, at any configured size.
 **Verify:**
 
 ```sh
-# Build the part (in the fork)
+# Build and test (each crate is a standalone workspace; there is no root Cargo.toml)
 rustup target add wasm32-unknown-unknown
-cargo build --release --target wasm32-unknown-unknown -p dsi_panel   # or cd examples/parts/dsi_panel && cargo build --release --target wasm32-unknown-unknown
-cargo test -p dsi_panel -p esp-part
+cargo test --manifest-path esp-part/Cargo.toml
+cargo test --manifest-path examples/parts/dsi_panel/Cargo.toml
+cargo build --release --target wasm32-unknown-unknown --manifest-path examples/parts/dsi_panel/Cargo.toml
 # Run it (Muse bin, embedded rev-3 ROM, no --rom/--efuse)
 esp-emu --chip esp32p4 --firmware ~/workspace/open-solar-esp32-muse.bin \
     --cosim-board examples/boards/dsi/board.json --control-tcp 127.0.0.1:5556
@@ -530,15 +572,19 @@ printf 'part display state\npart display render\n' | nc -N 127.0.0.1 5556
 ```
 
 Pass criteria: `part display state` shows `width=1280 height=800
-format=... on=true`; `part display render` returns `ok <hex>` with the
-8-byte header decoding to the changed rows, then `ok` alone when still
+format=rgba-rows dpi_format=rgb565 on=true`; looping `part display render`
+returns `ok <hex>` bands (4 calls for a full 1280×800 RGBA screen) with the
+8-byte header decoding to the changed rows, then `ok` alone when drained/still
 (change the firmware screen — e.g. wait for a Slint redraw — and a new
-`render` returns new rows). Repeat with the 640×480 board variant and
-confirm `state` reports 640×480 and render bands are 640 wide. **Real-time
-check:** a loop polling `render` at ~10 Hz must show successive frames as
-the UI animates; measure and record the poll→draw latency and the bytes per
-`render` call — if a full-screen change needs more than ~7 calls, widen the
-buffer or narrow the band, do not change the layout.
+`render` returns new rows). For 640×480 and mid-run resize verification:
+note that running the 1280×800 Muse binary against the 640×480 board JSON
+will override `width`/`height` to 1280×800 as soon as `DpiFormat` arrives
+(confirming the board hint shows 640×480 before `DpiFormat` and adapts
+cleanly to 1280×800 on `DpiFormat`); verify 640×480 band rendering via unit
+tests and/or a 640×480 test binary. **Real-time check:** a loop polling
+`render` at ~10 Hz (draining all bands until `ok` on each tick) must show
+successive frames as the UI animates; measure and record the poll→draw
+latency and bytes per `render` call.
 
 **Risks:** `Payload::DsiEvent` variant name differs from the guess (check
 generated prost code first); a `DpiRows` piece larger than the buffer is
@@ -554,17 +600,22 @@ live viewing prefer the browser page or a binary consumer, not `nc` + hex.
 
 #### Phase 1b — Browser (same part, second host)
 
-- No part change: the same `.wasm` runs in `part-worker.js`. Build a demo
-  page on the Mosaico pattern (`docs/guides/PARTS.md` "In the browser" /
-  the Mosaico page): load the Muse bin + `dsi_panel.wasm`, poll `render` on
-  each animation frame, draw the returned bands onto a `<canvas>` (convert
-  RGB565→RGB888 or RGBA in JS as the layout dictates), keep the last frame
-  between polls (a still screen costs no copy).
+- No part change: the same `.wasm` runs in `part-worker.js`. Note that the
+  browser runtime (`pkg/esp_emu.js`, `pkg/esp_emu_bg.wasm`, `cosim.js`,
+  `part-worker.js`, `vendor/esp_cosim_pb.js`) is **not in this git repo** —
+  it ships in the prebuilt `esp-emu-<version>-wasm.tar.gz` release tarball
+  (`docs/guides/PARTS.md`, "Use parts in your own page").
+- Build a demo HTML page on the Mosaico pattern and place it alongside
+  `dsi_panel.wasm` and the Muse bin in the unpacked `www/` folder (served via
+  `python3 serve.py 8080`): on each animation frame, **drain `render` until
+  `bytes` is `null`** so all dirty bands land in one frame, draw each band
+  onto a `<canvas>`, and keep the last frame between polls (a still screen
+  costs no copy).
 - Verify in a desktop browser: the Slint UI appears and updates live as the
   firmware redraws; a still screen shows no network/CPU churn from the part.
 - This is where "real time" is actually delivered — the CLI hex loop is a
   diagnostic, not the viewer. If a dedicated page is too much for Phase 1,
-  a minimal fork-side viewer script (poll `part display render` over
+  a minimal fork-side viewer script (drain `part display render` over
   `--control-tcp`, decode hex, write/update a PNG or open a window) is the
   interim viewer; keep it under `tools/` and out of the part.
 
@@ -586,15 +637,16 @@ cannot be verified end-to-end — build the part, but do not claim touch works.
 - `on_bus`: 16-bit register addressing; `0x814E` status (bit 7 ready, low
   nibble count), `0x814F` point 1 (id, X lo/hi, Y lo/hi, size lo/hi); write
   `0` to `0x814E` clears. Reads of unmodelled registers return zeros.
-- `on_input`: `tap x y`, `down x y`, `move x y`, `up` (names are the part's
-  own — copy CST9220's interaction set where it fits); `poll` manages the
-  hold/release timing and INT pulses, including the minimum-press rule so a
-  quick tap is still read.
+- `on_input`: `tap:X,Y`, `down:X,Y`, `move:X,Y`, `up` (matching CST9220's
+  colon/comma syntax — no spaces, because `--control-tcp`'s
+  `part NAME input KIND [after MS | at MS]` splits on whitespace); `poll`
+  manages the hold/release timing and INT pulses, including the minimum-press
+  rule so a quick tap is still read.
 - Board: add `"touch": { "module": "gt911.wasm", "pins": { "SCL": …,
   "SDA": …, "INT": … } }` to `examples/boards/dsi/board.json` once pins are
   known. The display part is untouched.
 
-**Verify:** run the firmware with touch enabled; `part touch input tap …`
+**Verify:** run the firmware with touch enabled; `part touch input tap:640,400`
 (or the browser page's pointer events) → the firmware logs a touch /
 Slint navigates; `part touch state` shows the last point. Unit tests first
 (register reads, ack/clear, INT pulse timing), emulator second.
@@ -613,15 +665,15 @@ Slint navigates; `part touch state` shows the last point. Unit tests first
   to what a host does with a part is a change to that transcript. The fork's
   changes are part-side only, so they should not move the transcript, but
   run the repo's part tests before proposing anything upstream:
-  `cargo test -p esp-part` and each example part's `cargo test`, plus the
-  transcript tests if they are runnable from the fork (check
-  `esp-emu-relay/tests/` and any test harness in the repo — the core test
-  apps live in `test_apps/`).
+  `cargo test --manifest-path esp-part/Cargo.toml` and each example part's
+  `cargo test` (each crate is its own standalone workspace), plus
+  `esp-emu-relay/tests/` if applicable (the core test apps live in
+  `test_apps/`).
 - **Upstream route:** the DSI claim is already in the published ABI, so the
   upstream ask is small and concrete — "add DSI support to `esp-part` +
   an example DSI panel part" — filed as a PR against
-  `espressif/esp-emulator` with the Phase 0/1 evidence (probe log, `part
-  display render` output, tests). If Phase 0 fails (core does not route
+  `espressif/esp-emulator` with the Phase 0/1 evidence (probe state/log,
+  `part display render` output, tests). If Phase 0 fails (core does not route
   `DsiEvent` to parts), the upstream ask becomes a bug report with the
   minimal reproducer instead, and the fork stays on the `dsi-view` route.
 - **Do not** propose changing the proto (no new fields are needed), do not
