@@ -14,6 +14,7 @@
 //! under a millisecond, so in practice this never fires — a human
 //! cannot produce 64 pointer events before the next drain).
 
+use crate::rgb::RgbPoller;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +49,14 @@ pub enum ControlQuery {
     PartState(String),
     /// `part clock` — emulated time, for the core-speed HUD.
     Clock,
+    /// `part NAME render` — poll the RGB panel's dirty band
+    /// (Phase 3). The reply goes to the `RgbPoller`, not the
+    /// part list. `ok` alone means nothing new — the expected
+    /// no-emitter result.
+    DisplayRender { part: String },
+    /// `part NAME input redraw` — ask the RGB panel to re-emit
+    /// its static frame on the next render poll.
+    DisplayRedraw { part: String },
 }
 
 /// Part state shared with the GUI thread for the chrome's part list.
@@ -119,8 +128,31 @@ fn transact(
     Ok(reply.trim().to_string())
 }
 
-/// Apply one query reply to the shared part info.
-fn apply_query(query: &ControlQuery, reply: &str, part_info: &PartInfo) {
+/// Apply one query reply to the shared part info. `rgb` is the
+/// RGB poller (Phase 3): a `DisplayRender` reply goes to it,
+/// everything else to the part list.
+fn apply_query(
+    query: &ControlQuery,
+    reply: &str,
+    part_info: &PartInfo,
+    rgb: &Option<Arc<Mutex<RgbPoller>>>,
+) {
+    match query {
+        ControlQuery::DisplayRender { .. } => {
+            if let Some(poller) = rgb {
+                if let Ok(mut p) = poller.lock() {
+                    p.apply(reply);
+                }
+            }
+            *part_info.updated.lock().unwrap() = Instant::now();
+            return;
+        }
+        ControlQuery::DisplayRedraw { .. } => {
+            *part_info.updated.lock().unwrap() = Instant::now();
+            return;
+        }
+        _ => {}
+    }
     match query {
         ControlQuery::PartList => {
             // `part list` answers `ok` plus the names; `ok` alone
@@ -165,6 +197,8 @@ fn apply_query(query: &ControlQuery, reply: &str, part_info: &PartInfo) {
                 part_info.clock_ms.store(ms, Ordering::Relaxed);
             }
         }
+        // DisplayRender / DisplayRedraw are handled above.
+        _ => {}
     }
     *part_info.updated.lock().unwrap() = Instant::now();
 }
@@ -196,6 +230,8 @@ pub fn send_input(tx: &SyncSender<GuiInput>, stats: &ControlStats, ev: GuiInput)
 /// a reset). A query round-trip runs between input events on the
 /// same connection; a query that times out (e.g. while the child
 /// is SIGSTOP-paused) is dropped and retried on the next poll.
+/// `rgb` is the RGB poller (Phase 3): present in RGB mode, None
+/// for DSI.
 pub fn run_control(
     addr: &str,
     touch_part: &str,
@@ -204,6 +240,7 @@ pub fn run_control(
     part_info: Arc<PartInfo>,
     stop: Arc<AtomicBool>,
     stats: Arc<ControlStats>,
+    rgb: Option<Arc<Mutex<RgbPoller>>>,
 ) {
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -260,6 +297,10 @@ pub fn run_control(
                     ControlQuery::PartList => "part list".to_string(),
                     ControlQuery::PartState(name) => format!("part {name} state"),
                     ControlQuery::Clock => "part clock".to_string(),
+                    ControlQuery::DisplayRender { part } => format!("part {part} render"),
+                    ControlQuery::DisplayRedraw { part } => {
+                        format!("part {part} input redraw")
+                    }
                 };
                 match transact(&mut writer, &mut reader, &line) {
                     Ok(rep) => {
@@ -269,9 +310,9 @@ pub fn run_control(
                             stats.acked.fetch_add(1, Ordering::Relaxed);
                         } else {
                             stats.errors.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("control: {line} -> {rep}");
+                            eprintln!("control: {line} -> {rep:.120}");
                         }
-                        apply_query(&query, &rep, &part_info);
+                        apply_query(&query, &rep, &part_info, &rgb);
                     }
                     Err(e) => {
                         stats.errors.fetch_add(1, Ordering::Relaxed);

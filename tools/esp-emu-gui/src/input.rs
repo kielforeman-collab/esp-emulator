@@ -5,10 +5,30 @@
 //! `--tap` / `--drag` scripted inputs go through the same `GuiInput`
 //! values a real pointer event produces.
 
+use crate::settings::Scaling;
+
 /// Map a window position (physical pixels) to guest panel
-/// coordinates. The `pixels` surface stretches the guest framebuffer
-/// to fill the window, so the mapping is a plain scale + clamp to the
-/// panel (`guest_w` × `guest_h`, e.g. 1280×800 for the DSI panel).
+/// coordinates, honouring the `pixels` scaling mode — the inverse
+/// of pixels 0.17's `ScalingMatrix::new` (see
+/// `pixels-0.17.2/src/renderers.rs`):
+///
+/// * `Nearest` (PixelPerfect): the texture is scaled by the
+///   largest integer factor that fits (`floor(min(ratio))`, at
+///   least 1) and centred; the rest of the window is letterbox.
+///   A window smaller than the guest shows the top-left crop at
+///   1:1 — a click there maps to the visible crop, not to a
+///   stretched guest.
+/// * `Linear` (Fill): the texture is scaled by
+///   `min(width_ratio, height_ratio)` (below 1 when the window
+///   is smaller) and centred, aspect preserved.
+///
+/// The old mapping assumed the texture stretched to fill the
+/// window; that is only true for Fill. Under Nearest with a
+/// letterboxed window it sent taps to the wrong guest pixel —
+/// e.g. a 1920×800 window showing the 1280×800 guest at 1:1
+/// with 320 px borders either side mapped window x=320 to
+/// guest x=213 instead of 0. This version inverts the actual
+/// transform, borders included.
 pub fn window_to_guest(
     px: f64,
     py: f64,
@@ -16,12 +36,31 @@ pub fn window_to_guest(
     win_h: f64,
     guest_w: u32,
     guest_h: u32,
+    scaling: Scaling,
 ) -> (u16, u16) {
     if win_w <= 0.0 || win_h <= 0.0 || guest_w == 0 || guest_h == 0 {
         return (0, 0);
     }
-    let x = (px * guest_w as f64 / win_w).round() as i64;
-    let y = (py * guest_h as f64 / win_h).round() as i64;
+    let (gw, gh) = (guest_w as f64, guest_h as f64);
+    let scale = match scaling {
+        Scaling::Nearest => {
+            let w_ratio = (win_w / gw).max(1.0);
+            let h_ratio = (win_h / gh).max(1.0);
+            w_ratio.min(h_ratio).floor().max(1.0)
+        }
+        Scaling::Linear => (win_w / gw).min(win_h / gh),
+    };
+    if scale <= 0.0 {
+        return (0, 0);
+    }
+    // The scaled texture, clamped to the window (the clip rect
+    // pixels computes), centred; the offset is the letterbox.
+    let sw = (gw * scale).min(win_w);
+    let sh = (gh * scale).min(win_h);
+    let ox = (win_w - sw) / 2.0;
+    let oy = (win_h - sh) / 2.0;
+    let x = ((px - ox) / scale).round() as i64;
+    let y = ((py - oy) / scale).round() as i64;
     (
         x.clamp(0, guest_w as i64 - 1) as u16,
         y.clamp(0, guest_h as i64 - 1) as u16,
@@ -88,43 +127,110 @@ mod tests {
 
     #[test]
     fn mapping_identity_at_native_size() {
-        assert_eq!(
-            window_to_guest(1195.0, 32.0, 1280.0, 800.0, 1280, 800),
-            (1195, 32)
-        );
-        assert_eq!(window_to_guest(0.0, 0.0, 1280.0, 800.0, 1280, 800), (0, 0));
-        assert_eq!(
-            window_to_guest(1279.0, 799.0, 1280.0, 800.0, 1280, 800),
-            (1279, 799)
-        );
+        for mode in [Scaling::Nearest, Scaling::Linear] {
+            assert_eq!(
+                window_to_guest(1195.0, 32.0, 1280.0, 800.0, 1280, 800, mode),
+                (1195, 32)
+            );
+            assert_eq!(
+                window_to_guest(0.0, 0.0, 1280.0, 800.0, 1280, 800, mode),
+                (0, 0)
+            );
+            assert_eq!(
+                window_to_guest(1279.0, 799.0, 1280.0, 800.0, 1280, 800, mode),
+                (1279, 799)
+            );
+        }
     }
 
     #[test]
     fn mapping_scales_with_window() {
-        // Half-size window: the SOUND pill at guest (1195,32) sits at
-        // window (597.5,16).
+        // Half-size window, Linear (Fill): the SOUND pill at guest
+        // (1195,32) sits at window (597.5,16).
         assert_eq!(
-            window_to_guest(597.5, 16.0, 640.0, 400.0, 1280, 800),
+            window_to_guest(597.5, 16.0, 640.0, 400.0, 1280, 800, Scaling::Linear),
             (1195, 32)
         );
-        // Double-size window.
+        // Half-size window, Nearest: 1:1 crop of the top-left —
+        // the same window point is guest (598,16), not (1195,32).
         assert_eq!(
-            window_to_guest(2390.0, 64.0, 2560.0, 1600.0, 1280, 800),
-            (1195, 32)
+            window_to_guest(597.5, 16.0, 640.0, 400.0, 1280, 800, Scaling::Nearest),
+            (598, 16)
+        );
+        // Double-size window: both modes scale 2x.
+        for mode in [Scaling::Nearest, Scaling::Linear] {
+            assert_eq!(
+                window_to_guest(2390.0, 64.0, 2560.0, 1600.0, 1280, 800, mode),
+                (1195, 32)
+            );
+        }
+    }
+
+    #[test]
+    fn mapping_accounts_for_letterbox() {
+        // 1920x800 window, 1280x800 guest: Nearest is 1:1 with a
+        // 320 px border either side; Fill is also 1:1 here
+        // (min ratio 1.0). The left border maps to x=0, and a
+        // click inside the border clamps to x=0.
+        for mode in [Scaling::Nearest, Scaling::Linear] {
+            assert_eq!(
+                window_to_guest(320.0, 0.0, 1920.0, 800.0, 1280, 800, mode),
+                (0, 0)
+            );
+            assert_eq!(
+                window_to_guest(1599.0, 799.0, 1920.0, 800.0, 1280, 800, mode),
+                (1279, 799)
+            );
+            assert_eq!(
+                window_to_guest(100.0, 400.0, 1920.0, 800.0, 1280, 800, mode),
+                (0, 400)
+            );
+            assert_eq!(
+                window_to_guest(1800.0, 400.0, 1920.0, 800.0, 1280, 800, mode),
+                (1279, 400)
+            );
+        }
+        // 1280x1000 window: 100 px letterbox top and bottom.
+        for mode in [Scaling::Nearest, Scaling::Linear] {
+            assert_eq!(
+                window_to_guest(640.0, 100.0, 1280.0, 1000.0, 1280, 800, mode),
+                (640, 0)
+            );
+            assert_eq!(
+                window_to_guest(640.0, 50.0, 1280.0, 1000.0, 1280, 800, mode),
+                (640, 0)
+            );
+        }
+        // 2560x1000 window: Nearest scale is floor(min(2, 1.25)) =
+        // 1, so the guest sits 1:1 centred (640 px side borders,
+        // 100 px top/bottom); Fill scale is min(2, 1.25) = 1.25
+        // (480 px side borders, no top/bottom border).
+        assert_eq!(
+            window_to_guest(640.0, 100.0, 2560.0, 1000.0, 1280, 800, Scaling::Nearest),
+            (0, 0)
+        );
+        assert_eq!(
+            window_to_guest(640.0, 100.0, 2560.0, 1000.0, 1280, 800, Scaling::Linear),
+            (128, 80)
         );
     }
 
     #[test]
     fn mapping_clamps_outside() {
-        assert_eq!(
-            window_to_guest(-5.0, 900.0, 1280.0, 800.0, 1280, 800),
-            (0, 799)
-        );
-        assert_eq!(
-            window_to_guest(2000.0, 32.0, 1280.0, 800.0, 1280, 800),
-            (1279, 32)
-        );
-        assert_eq!(window_to_guest(10.0, 10.0, 0.0, 0.0, 1280, 800), (0, 0));
+        for mode in [Scaling::Nearest, Scaling::Linear] {
+            assert_eq!(
+                window_to_guest(-5.0, 900.0, 1280.0, 800.0, 1280, 800, mode),
+                (0, 799)
+            );
+            assert_eq!(
+                window_to_guest(2000.0, 32.0, 1280.0, 800.0, 1280, 800, mode),
+                (1279, 32)
+            );
+            assert_eq!(
+                window_to_guest(10.0, 10.0, 0.0, 0.0, 1280, 800, mode),
+                (0, 0)
+            );
+        }
     }
 
     #[test]

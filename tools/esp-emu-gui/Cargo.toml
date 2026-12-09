@@ -1,8 +1,8 @@
 [package]
 name = "esp-emu-gui"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp, with GT911 touch input over --control-tcp and egui chrome (console, buttons, HUD, pickers). Phase 4 of the native GUI plan."
+description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display (or the RGB CrowPanel view, polled over control-tcp), fed over --cosim-tcp, with GT911 touch input over --control-tcp and egui chrome (console, buttons, HUD, pickers). Phases 3-5 of the native GUI plan."
 license = "Apache-2.0"
 
 [dependencies]
@@ -17,9 +17,10 @@ egui-wgpu = "=0.35.0"
 egui-winit = "=0.35.0"
 # SIGSTOP/SIGCONT for the Pause/Resume button (child process).
 libc = "0.2"
-# Settings persistence (config.toml).
+# Settings persistence (config.toml) and board.json parsing.
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+serde_json = "1.0"
 
 [profile.release]
 lto = "fat"

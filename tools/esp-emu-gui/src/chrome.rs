@@ -25,7 +25,7 @@
 use crate::settings::{BindingAction, Scaling, Settings};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// The emulator child's stdout/stderr, teed live from the reader
 /// threads in main.rs. Capped at 1000 lines; old lines drop off the
@@ -62,6 +62,13 @@ impl ConsoleLog {
         self.dirty.swap(false, Ordering::SeqCst)
     }
 
+    /// True if lines arrived since the last `take_dirty`, without
+    /// consuming the flag (for the redraw decision in main.rs,
+    /// which checks twice per cycle).
+    pub fn dirty(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
+    }
+
     pub fn snapshot(&self) -> Vec<String> {
         self.lines.lock().unwrap().iter().cloned().collect()
     }
@@ -89,6 +96,9 @@ pub struct HudData {
     /// Emulated-time rate from `part clock` deltas, percent of
     /// real time (0 while unknown).
     pub core_speed_pct: f64,
+    /// GUI process CPU, percent of one core (Linux `/proc`
+    /// sampling; 0 on other platforms).
+    pub gui_cpu_pct: f64,
     /// (part name, last `part NAME state` line).
     pub parts: Vec<(String, String)>,
 }
@@ -109,6 +119,8 @@ pub struct ChromeActions {
     /// Guest reset over control-tcp (same as the `R` key) — the
     /// button form lets it be tested without a keypress.
     pub guest_reset: bool,
+    /// Resize the window to the guest size times the saved zoom.
+    pub fit_window: bool,
     /// Write the current settings (firmware, board, scaling, keys)
     /// to the config file.
     pub save_settings: bool,
@@ -132,6 +144,19 @@ pub struct Chrome {
     pub settings: Settings,
     /// `board.json` paths discovered under `examples/boards/`.
     pub boards: Vec<String>,
+    /// Firmware `.bin` files discovered in the current directory
+    /// (the GUI is run from the fork root). The picker offers
+    /// these; the text field still takes any path.
+    pub firmware_files: Vec<String>,
+    /// Live copy of the settings, updated every chrome frame so
+    /// main.rs can save the window size / zoom on exit without
+    /// waiting for an explicit "Save settings".
+    pub snapshot: Arc<Mutex<Settings>>,
+    /// Cached console lines for the bottom panel, refreshed only
+    /// when the console reports new lines (the old code cloned up
+    /// to 1000 `String`s on every chrome frame — the biggest
+    /// GUI-side waste at low guest fps).
+    console_cache: Vec<String>,
     /// Last action result, shown in the session panel.
     pub status: String,
     /// A rebind is in progress: the next physical keypress becomes
@@ -159,6 +184,8 @@ impl Chrome {
         pixels: &pixels::Pixels,
         settings: Settings,
         boards: Vec<String>,
+        firmware_files: Vec<String>,
+        snapshot: Arc<Mutex<Settings>>,
     ) -> Self {
         let ctx = egui::Context::default();
         let state = egui_winit::State::new(
@@ -183,6 +210,9 @@ impl Chrome {
             paused: false,
             settings,
             boards,
+            firmware_files,
+            snapshot,
+            console_cache: Vec::new(),
             status: String::new(),
             capturing: None,
             settings_dirty: false,
@@ -280,14 +310,15 @@ impl Chrome {
                     }
                     ui.separator();
                     ui.label(format!(
-                        "{:.2} fps · recv {} · pres {} · {}×{} {} · core ~{:.0}%",
+                        "{:.2} fps · recv {} · pres {} · {}×{} {} · core ~{:.0}% · gui ~{:.1}%",
                         hud.fps,
                         hud.frames_received,
                         hud.frames_presented,
                         hud.geometry.0,
                         hud.geometry.1,
                         hud.format,
-                        hud.core_speed_pct
+                        hud.core_speed_pct,
+                        hud.gui_cpu_pct
                     ));
                     if !hud.parts.is_empty() {
                         let names: Vec<&str> = hud.parts.iter().map(|(n, _)| n.as_str()).collect();
@@ -310,6 +341,21 @@ impl Chrome {
                     {
                         self.settings_dirty = true;
                     }
+                    let fw_before = self.settings.firmware.clone();
+                    if !self.firmware_files.is_empty() {
+                        egui::ComboBox::from_id_salt("firmware-picker")
+                            .selected_text("Pick a discovered .bin…")
+                            .show_ui(ui, |ui| {
+                                for f in self.firmware_files.clone() {
+                                    ui.selectable_value(
+                                        &mut self.settings.firmware,
+                                        f.clone(),
+                                        f.as_str(),
+                                    );
+                                }
+                            });
+                    }
+                    let bd_before = self.settings.board.clone();
                     ui.label("Board (board.json):");
                     egui::ComboBox::from_id_salt("board-picker")
                         .selected_text(self.settings.board.as_str())
@@ -322,12 +368,16 @@ impl Chrome {
                                 );
                             }
                         });
+                    if self.settings.firmware != fw_before || self.settings.board != bd_before {
+                        self.settings_dirty = true;
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Apply & restart").clicked() {
                             actions.apply_session = true;
                         }
-                        if ui.button("Rescan boards").clicked() {
+                        if ui.button("Rescan").clicked() {
                             self.boards = discover_boards();
+                            self.firmware_files = discover_firmware();
                         }
                     });
                     if !self.status.is_empty() {
@@ -360,6 +410,32 @@ impl Chrome {
                                 self.scaling_dirty = true;
                                 self.settings_dirty = true;
                             }
+                            ui.label("Window (size is saved on exit):");
+                            let ws = window.inner_size();
+                            ui.label(format!("Now: {}×{} px", ws.width, ws.height));
+                            ui.horizontal(|ui| {
+                                ui.label("Zoom:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut self.settings.window_scale)
+                                            .range(0.25..=4.0)
+                                            .speed(0.05),
+                                    )
+                                    .changed()
+                                {
+                                    // Clamp to the DragValue range
+                                    // (a typed value can overshoot).
+                                    self.settings.window_scale =
+                                        self.settings.window_scale.clamp(0.25, 4.0);
+                                    self.settings_dirty = true;
+                                }
+                                if ui.button("Fit window to guest").clicked() {
+                                    actions.fit_window = true;
+                                }
+                            });
+                            ui.label(
+                                "Zoom sizes the window to guest × zoom on Fit / geometry change.",
+                            );
                             ui.label("Key bindings (click Rebind, then press a key; Esc cancels):");
                             for action in BindingAction::all() {
                                 ui.horizontal(|ui| {
@@ -424,11 +500,15 @@ impl Chrome {
                         }
                     });
                     let filter = self.filter.to_lowercase();
-                    let lines = console.snapshot();
+                    // Refresh the cached lines only when the console
+                    // got new ones — not on every chrome frame.
+                    if console.take_dirty() || self.console_cache.is_empty() {
+                        self.console_cache = console.snapshot();
+                    }
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            for line in &lines {
+                            for line in &self.console_cache {
                                 if filter.is_empty() || line.to_lowercase().contains(&filter) {
                                     ui.monospace(line);
                                 }
@@ -436,6 +516,10 @@ impl Chrome {
                         });
                 });
         }); // end run_ui
+            // Live copy for main.rs's exit save (window size / zoom).
+        if let Ok(mut snap) = self.snapshot.lock() {
+            *snap = self.settings.clone();
+        }
         self.state
             .handle_platform_output(window, full_output.platform_output);
 
@@ -502,6 +586,24 @@ pub fn discover_boards() -> Vec<String> {
         for entry in rd.flatten() {
             let p = entry.path().join("board.json");
             if p.is_file() {
+                out.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Firmware `.bin` files the GUI can offer in the picker: every
+/// `*.bin` in the current directory (the GUI is run from the fork
+/// root, where the firmware bins live). Sorted; empty when run
+/// elsewhere — the text field still takes any path.
+pub fn discover_firmware() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(".") {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().map(|e| e == "bin").unwrap_or(false) && p.is_file() {
                 out.push(p.to_string_lossy().to_string());
             }
         }

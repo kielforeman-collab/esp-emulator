@@ -5,10 +5,11 @@
 //! Location (conventional XDG location, no `dirs` dependency):
 //! `$XDG_CONFIG_HOME/esp-emu-gui/config.toml`, falling back to
 //! `~/.config/esp-emu-gui/config.toml`. CLI flags override saved
-//! values when given. A missing file means defaults; an unparsable
-//! file means defaults plus a warning (never a failed launch).
-//! Saving is explicit (the chrome's "Save settings" button), so a
-//! half-edited field can never clobber the saved file by accident.
+//! values when given. Saving is explicit (the chrome's "Save
+//! settings" button), so a half-edited field can never clobber
+//! the saved file by accident — except the window size and zoom,
+//! which the GUI saves on exit automatically (they are live
+//! window state, not half-edited text).
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,10 +18,12 @@ use winit::keyboard::KeyCode;
 /// Display scaling. pixels ties the texture filter to the scaling
 /// mode (pixels 0.17 `ScalingRenderer`): PixelPerfect uses the
 /// nearest-neighbour sampler with integer scaling and a letterbox
-/// border; Fill uses the linear sampler and stretches (aspect
-/// preserved) to fill the window. Nearest is the default — it is
+/// border; Fill uses the linear sampler and scales (aspect
+/// preserved) to fit the window. Nearest is the default — it is
 /// the behaviour Phases 1–3 shipped, and the one that keeps the
-/// firmware's text crisp.
+/// firmware's text crisp. Fill is the smooth option: the guest
+/// stretches to fill the window (aspect preserved) and scales down
+/// cleanly when the window is smaller than the guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scaling {
     Nearest,
@@ -43,8 +46,8 @@ impl Scaling {
 
     pub fn label(self) -> &'static str {
         match self {
-            Scaling::Nearest => "Nearest (pixel-perfect)",
-            Scaling::Linear => "Linear (fill)",
+            Scaling::Nearest => "Nearest — integer scale, crisp text",
+            Scaling::Linear => "Linear — fit to window, smooth",
         }
     }
 }
@@ -57,6 +60,10 @@ pub enum BindingAction {
     HideChrome,
     GuestReset,
     Pause,
+    /// Full child-process restart (the Reset button's action).
+    FullReset,
+    /// Resize the window to the guest size times the saved zoom.
+    FitWindow,
 }
 
 impl BindingAction {
@@ -67,22 +74,29 @@ impl BindingAction {
             BindingAction::HideChrome => "Hide chrome",
             BindingAction::GuestReset => "Guest reset",
             BindingAction::Pause => "Pause / resume",
+            BindingAction::FullReset => "Full reset (restart emulator)",
+            BindingAction::FitWindow => "Fit window to guest",
         }
     }
 
-    pub fn all() -> [BindingAction; 5] {
+    pub fn all() -> [BindingAction; 7] {
         [
             BindingAction::Screenshot,
             BindingAction::Quit,
             BindingAction::HideChrome,
             BindingAction::GuestReset,
             BindingAction::Pause,
+            BindingAction::FullReset,
+            BindingAction::FitWindow,
         ]
     }
 }
 
 /// Key bindings, stored as winit `KeyCode` debug names ("KeyS",
 /// "KeyQ", ...) so the file stays human-readable and editable.
+/// New actions carry a serde default, so a config file saved
+/// before they existed still parses (the action just gets its
+/// built-in default key).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyBindings {
     pub screenshot: String,
@@ -90,6 +104,18 @@ pub struct KeyBindings {
     pub hide_chrome: String,
     pub guest_reset: String,
     pub pause: String,
+    #[serde(default = "default_full_reset")]
+    pub full_reset: String,
+    #[serde(default = "default_fit_window")]
+    pub fit_window: String,
+}
+
+fn default_full_reset() -> String {
+    "F5".to_string()
+}
+
+fn default_fit_window() -> String {
+    "KeyF".to_string()
 }
 
 impl Default for KeyBindings {
@@ -100,6 +126,8 @@ impl Default for KeyBindings {
             hide_chrome: "KeyH".to_string(),
             guest_reset: "KeyR".to_string(),
             pause: "KeyP".to_string(),
+            full_reset: default_full_reset(),
+            fit_window: default_fit_window(),
         }
     }
 }
@@ -186,6 +214,8 @@ impl KeyBindings {
             BindingAction::HideChrome => (&self.hide_chrome, KeyCode::KeyH),
             BindingAction::GuestReset => (&self.guest_reset, KeyCode::KeyR),
             BindingAction::Pause => (&self.pause, KeyCode::KeyP),
+            BindingAction::FullReset => (&self.full_reset, KeyCode::F5),
+            BindingAction::FitWindow => (&self.fit_window, KeyCode::KeyF),
         };
         parse_keycode(name).unwrap_or(fallback)
     }
@@ -198,6 +228,8 @@ impl KeyBindings {
             BindingAction::HideChrome => &self.hide_chrome,
             BindingAction::GuestReset => &self.guest_reset,
             BindingAction::Pause => &self.pause,
+            BindingAction::FullReset => &self.full_reset,
+            BindingAction::FitWindow => &self.fit_window,
         }
     }
 
@@ -209,12 +241,26 @@ impl KeyBindings {
             BindingAction::HideChrome => self.hide_chrome = name,
             BindingAction::GuestReset => self.guest_reset = name,
             BindingAction::Pause => self.pause = name,
+            BindingAction::FullReset => self.full_reset = name,
+            BindingAction::FitWindow => self.fit_window = name,
         }
     }
 }
 
 fn default_board() -> String {
     "examples/boards/dsi-touch/board.json".to_string()
+}
+
+fn default_window_width() -> u32 {
+    1280
+}
+
+fn default_window_height() -> u32 {
+    800
+}
+
+fn default_window_scale() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +275,17 @@ pub struct Settings {
     pub scaling: Scaling,
     #[serde(default)]
     pub keys: KeyBindings,
+    /// Window size (physical pixels) the GUI opens at. Saved on
+    /// exit automatically, so the window comes back where it was.
+    #[serde(default = "default_window_width")]
+    pub window_width: u32,
+    #[serde(default = "default_window_height")]
+    pub window_height: u32,
+    /// Zoom for "Fit window to guest": the window is sized to the
+    /// guest size times this factor (1.0 = 1:1). Saved on exit
+    /// automatically, like the window size.
+    #[serde(default = "default_window_scale")]
+    pub window_scale: f32,
 }
 
 impl Default for Settings {
@@ -238,6 +295,9 @@ impl Default for Settings {
             board: default_board(),
             scaling: Scaling::Nearest,
             keys: KeyBindings::default(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            window_scale: default_window_scale(),
         }
     }
 }
@@ -332,5 +392,37 @@ mod tests {
         assert_eq!(s.scaling, Scaling::Nearest);
         assert_eq!(s.keys.get(BindingAction::Quit), KeyCode::KeyQ);
         assert_eq!(s.board, default_board());
+        assert_eq!(s.window_width, 1280);
+        assert_eq!(s.window_height, 800);
+        assert_eq!(s.window_scale, 1.0);
+    }
+
+    #[test]
+    fn old_config_without_new_fields_parses() {
+        // A config saved before FullReset / FitWindow / window
+        // size existed must still load, with defaults filled in.
+        let s: Settings = toml::from_str(
+            "firmware = \"x.bin\"\nboard = \"b.json\"\nscaling = \"Linear\"\n\
+             [keys]\nscreenshot = \"KeyS\"\nquit = \"KeyQ\"\nhide_chrome = \"KeyH\"\n\
+             guest_reset = \"KeyR\"\npause = \"KeyP\"\n",
+        )
+        .unwrap();
+        assert_eq!(s.keys.get(BindingAction::FullReset), KeyCode::F5);
+        assert_eq!(s.keys.get(BindingAction::FitWindow), KeyCode::KeyF);
+        assert_eq!(s.window_width, 1280);
+        assert_eq!(s.window_scale, 1.0);
+    }
+
+    #[test]
+    fn window_fields_round_trip() {
+        let mut s = Settings::default();
+        s.window_width = 1920;
+        s.window_height = 1200;
+        s.window_scale = 1.5;
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.window_width, 1920);
+        assert_eq!(back.window_height, 1200);
+        assert_eq!(back.window_scale, 1.5);
     }
 }
