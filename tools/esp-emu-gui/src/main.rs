@@ -37,6 +37,12 @@
 //! separate input thread owns the control-tcp connection; the GUI
 //! thread hands it events over a bounded channel. `--tap` / `--drag`
 //! fire the same events on a schedule, for scripted verification.
+//! A press is held until the next egui pass before it is sent to
+//! the guest: egui's `consumed` for a press is based on the
+//! previous frame's hover, so a click jumping straight onto a
+//! chrome button reads as not-consumed at press time; the pass
+//! recomputes hover from the press position and swallows the
+//! click if it is over chrome, sends it as touch otherwise.
 //!
 //! Keys (defaults — rebindable in Settings, saved to the config
 //! file): `R` guest reset, `S` screenshot, `Q` quit, `H` hide/show
@@ -101,10 +107,18 @@ fn write_png(frame: &frame::Frame, path: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn screenshot(shared: &SharedFrame, path: &str) {
+/// Write the shared frame to `path` as a PNG. `context` is
+/// "live" (key/button press) or "exit" (the `--screenshot` file
+/// written at shutdown): the two used to log the identical line,
+/// so one X press in a run with `--screenshot` looked like a
+/// double-handled screenshot in the log.
+fn screenshot(shared: &SharedFrame, path: &str, context: &str) {
     let (f, _) = shared.get();
     match write_png(&f, path) {
-        Ok(()) => println!("gui: screenshot {path} ({}x{})", f.width, f.height),
+        Ok(()) => println!(
+            "gui: {context} screenshot {path} ({}x{})",
+            f.width, f.height
+        ),
         Err(e) => eprintln!("gui: screenshot failed: {e}"),
     }
 }
@@ -167,6 +181,21 @@ fn map_to_guest(
         f.height,
         scaling,
     )
+}
+
+/// Content generations lost between two presents. The generation
+/// jump minus one (the frame actually presented), minus a blank
+/// generation skipped in between: a blank (content=false) frame
+/// bumps the generation but is not a content frame, so counting
+/// it as coalesced inflates the presents shortfall (bug 5 — the
+/// 1–6 frame shortfall in the Dell runs included at least one
+/// such blank on geometry change).
+fn coalesced_delta(delta: u64, last_presented: u64, gen: u64, blank_gen: u64) -> u64 {
+    if delta <= 1 {
+        return 0;
+    }
+    let blank_skipped = blank_gen > last_presented && blank_gen < gen;
+    delta - 1 - u64::from(blank_skipped)
 }
 
 /// Everything needed to (re)spawn the emulator child.
@@ -351,7 +380,6 @@ fn main() {
     let mut cli_chip = String::new();
     let mut cli_window_size: Option<(u32, u32)> = None;
     let mut esp_emu = "esp-emu".to_string();
-    let mut chip = "esp32p4".to_string();
     let mut cosim_addr = "127.0.0.1:5597".to_string();
     let mut control_addr = "127.0.0.1:5556".to_string();
     let mut touch_part = "touch".to_string();
@@ -480,11 +508,14 @@ fn main() {
         parse_board(&board).unwrap_or_default()
     };
     let is_rgb = board_display.kind == DisplayKind::Rgb;
-    if !cli_chip.is_empty() {
-        chip = cli_chip;
+    // Single assignment: --chip wins, else the board's chip.
+    // (Was a `let mut` default plus a reassignment, which the
+    // compiler flagged as a never-read value.)
+    let chip = if !cli_chip.is_empty() {
+        cli_chip
     } else {
-        chip = chip_for_board(&board_display).to_string();
-    }
+        chip_for_board(&board_display).to_string()
+    };
     println!(
         "gui: board {board} -> {:?} {}x{} (chip {chip})",
         board_display.kind, board_display.width, board_display.height
@@ -751,8 +782,9 @@ fn main() {
     // NOT counted in `received`, so a shortfall with blanks == 0
     // and coalesced == received - presents is winit coalescing
     // two `request_redraw`s into one RedrawRequested, not loss.
-    // (A blank geometry frame also bumps the generation, so a
-    // gen jump that straddles one is not a lost content frame.)
+    // A blank generation straddled by a gen jump is excluded
+    // from `coalesced` via `SharedFrame::blank_gen` — see
+    // `coalesced_delta`.
     let blanks = Arc::new(AtomicU64::new(0));
     let blanks_in = blanks.clone();
     let coalesced = Arc::new(AtomicU64::new(0));
@@ -772,6 +804,12 @@ fn main() {
     let redraws = Arc::new(AtomicU64::new(0));
     let user_events_in = user_events.clone();
     let redraws_in = redraws.clone();
+    // Chrome (egui) passes run, for the spin instrument: a
+    // chrome-only pass is throttled to ~60/s (see below), so this
+    // should stay in the same order of magnitude as elapsed
+    // seconds, not 10k+/s.
+    let chrome_passes = Arc::new(AtomicU64::new(0));
+    let chrome_passes_in = chrome_passes.clone();
     let mut last_title_update = Instant::now();
     let mut last_query = Instant::now() - Duration::from_secs(3); // poll at once
     let mut last_rgb_poll = Instant::now() - Duration::from_secs(1); // poll at once
@@ -810,8 +848,38 @@ fn main() {
     // pixels) and whether the left button / a finger is down.
     let mut cursor: (f64, f64) = (640.0, 400.0);
     let mut pressed = false;
+    // Deferred mouse press: a press egui did not consume at press
+    // time (no prior hover — a synthetic click jumping straight
+    // onto a chrome button, or a real first click) is held here
+    // until the next egui pass, which recomputes hover from the
+    // press position; `pointer_over_egui()` then decides: over
+    // chrome -> swallow, over guest -> send TouchDown. Sending it
+    // at press time was the 0/6 chrome-click bug: egui's
+    // `consumed` for a press is based on the *previous* frame's
+    // hover, so a button click with no prior hover went to the
+    // guest as touch before egui ever saw it.
+    let mut pending_press: Option<(f64, f64)> = None;
+    let mut pending_release = false;
+    // Last chrome (egui) pass time, for the ~60/s chrome-only
+    // pass throttle (spin fix, see RedrawRequested below).
+    let mut last_chrome_pass = Instant::now();
 
-    println!("gui: window open, presenting on new frames only (R = guest reset, S = screenshot, Q = quit, H = hide chrome, P = pause, F5 = full reset, F = fit window; chrome buttons do the same)");
+    // Key names come from the live bindings, so the help line
+    // can never disagree with the actual keys (the old hardcoded
+    // "(H)" lied as soon as hide_chrome was rebound to KeyK).
+    {
+        let keys = &chrome.settings.keys;
+        println!(
+            "gui: window open, presenting on new frames only ({} = guest reset, {} = screenshot, {} = quit, {} = hide chrome, {} = pause, {} = full reset, {} = fit window; chrome buttons do the same)",
+            keys.short_name(BindingAction::GuestReset),
+            keys.short_name(BindingAction::Screenshot),
+            keys.short_name(BindingAction::Quit),
+            keys.short_name(BindingAction::HideChrome),
+            keys.short_name(BindingAction::Pause),
+            keys.short_name(BindingAction::FullReset),
+            keys.short_name(BindingAction::FitWindow),
+        );
+    }
     let r = event_loop.run(move |event, elwt| {
         // Feed winit events to egui first, and route a keypress
         // to an in-progress rebind before anything else sees it.
@@ -828,6 +896,7 @@ fn main() {
                         KeyEvent {
                             physical_key: PhysicalKey::Code(code),
                             state: ElementState::Pressed,
+                            repeat: false,
                             ..
                         },
                     ..
@@ -860,6 +929,14 @@ fn main() {
         // re-arm for real input events, and remember that egui has
         // input to evaluate (see `input_dirty`): the guard below
         // must run a pass for it even with no new guest frame.
+        //
+        // The Phase 4 fix only set `input_dirty` when egui asked
+        // for a repaint, but a pass can be needed even then: a
+        // button click while paused flips state via the pass
+        // itself, and AboutToWait only wakes on `input_dirty`.
+        // So any input event (mouse, key, focus, cursor move)
+        // marks it — RedrawRequested itself is excluded, so a
+        // pass never re-arms itself.
         let is_redraw = matches!(
             event,
             Event::WindowEvent {
@@ -867,9 +944,25 @@ fn main() {
                 ..
             }
         );
-        if egui_repaint && !is_redraw {
-            input_dirty = true;
-            window.request_redraw();
+        if !is_redraw {
+            if egui_repaint {
+                input_dirty = true;
+                window.request_redraw();
+            } else if matches!(
+                event,
+                Event::WindowEvent {
+                    event: WindowEvent::MouseInput { .. }
+                        | WindowEvent::CursorMoved { .. }
+                        | WindowEvent::KeyboardInput { .. }
+                        | WindowEvent::ModifiersChanged { .. }
+                        | WindowEvent::Focused { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::Touch { .. },
+                    ..
+                }
+            ) {
+                input_dirty = true;
+            }
         }
 
         match event {
@@ -889,13 +982,28 @@ fn main() {
                 // or input arrived that egui has not evaluated yet
                 // (`input_dirty` — a click while paused, with no
                 // guest frame to drive a pass, still needs one).
-                // Capped by the 250 ms AboutToWait cadence — no spin.
                 // `dirty()` peeks without consuming: the chrome
                 // itself consumes the flag when it refreshes its
                 // cached console lines (see chrome.rs).
                 let chrome_dirty =
                     chrome.visible && (console_in.dirty() || chrome.needs_repaint() || input_dirty);
                 if !guest_dirty && !chrome_dirty {
+                    return;
+                }
+                // Chrome-only pass throttle (spin fix): with no new
+                // guest frame, a pass is only for the chrome itself
+                // (console, hover, blink). egui can ask for a
+                // repaint every pass, so an unthrottled loop here
+                // spins at 10k+/s burning a core — the Phase 4
+                // runs showed 11.7k–116k redraws/s. Cap chrome-only
+                // passes at ~60/s; guest-frame passes and passes
+                // with unevaluated input are exempt (input latency
+                // matters more than the throttle).
+                if chrome.visible
+                    && !guest_dirty
+                    && !input_dirty
+                    && last_chrome_pass.elapsed() < Duration::from_millis(16)
+                {
                     return;
                 }
                 // The pass below evaluates any pending input.
@@ -914,6 +1022,8 @@ fn main() {
                     pixels.frame_mut().copy_from_slice(&f.rgba);
                 }
                 if chrome.visible {
+                    last_chrome_pass = Instant::now();
+                    chrome_passes_in.fetch_add(1, Ordering::Relaxed);
                     let el = start.elapsed().as_secs_f64();
                     let recv = gui_stats.frames.load(Ordering::Relaxed);
                     let hud = HudData {
@@ -937,6 +1047,38 @@ fn main() {
                     let Some(cf) = chrome.frame(&window, &pixels, &hud, &console_in) else {
                         return;
                     };
+                    // Resolve a deferred mouse press now that the
+                    // pass has recomputed hover from the press
+                    // position. Over chrome: egui evaluated the
+                    // click, swallow it — it must never reach the
+                    // guest as touch (the 0/6 chrome-click bug).
+                    // Over the guest: send the TouchDown now, at
+                    // the position it happened.
+                    if let Some((px, py)) = pending_press.take() {
+                        if chrome.pointer_over_egui() {
+                            pending_release = false;
+                        } else {
+                            let (gx, gy) = map_to_guest(
+                                &shared_clone,
+                                &window,
+                                px,
+                                py,
+                                chrome.settings.scaling,
+                            );
+                            cursor = (px, py);
+                            pressed = true;
+                            if let Some(tx) = input_tx_in.as_ref() {
+                                send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                            }
+                            if pending_release {
+                                pending_release = false;
+                                pressed = false;
+                                if let Some(tx) = input_tx_in.as_ref() {
+                                    send_input(tx, &control_stats_in, GuiInput::TouchUp);
+                                }
+                            }
+                        }
+                    }
                     // The scaling choice changed in the settings
                     // panel: apply it now (mode + surface resize,
                     // which recomputes the scaling matrix).
@@ -962,7 +1104,7 @@ fn main() {
                         } else {
                             screenshot_path_clone.clone()
                         };
-                        screenshot(&shared_clone, &path);
+                        screenshot(&shared_clone, &path, "live");
                     }
                     if cf.actions.guest_reset {
                         if let Some(tx) = input_tx_in.as_ref() {
@@ -1038,10 +1180,19 @@ fn main() {
                                 // `request_redraw`s into one
                                 // RedrawRequested, so a burst of
                                 // frames presents only the latest.
+                                // A blank generation in between is
+                                // not a lost content frame — see
+                                // `coalesced_delta`.
                                 if last_presented_gen != u64::MAX {
                                     let delta = gen.saturating_sub(last_presented_gen);
-                                    if delta > 1 {
-                                        coalesced_in.fetch_add(delta - 1, Ordering::Relaxed);
+                                    let lost = coalesced_delta(
+                                        delta,
+                                        last_presented_gen,
+                                        gen,
+                                        shared_clone.blank_gen(),
+                                    );
+                                    if lost > 0 {
+                                        coalesced_in.fetch_add(lost, Ordering::Relaxed);
                                     }
                                 }
                                 last_presented_gen = gen;
@@ -1054,6 +1205,25 @@ fn main() {
                         }
                     }
                 } else {
+                    // Chrome hidden: a deferred press can only be
+                    // left over from hiding the chrome mid-click;
+                    // with no chrome to hit, it is a guest press.
+                    if let Some((px, py)) = pending_press.take() {
+                        let (gx, gy) =
+                            map_to_guest(&shared_clone, &window, px, py, chrome.settings.scaling);
+                        cursor = (px, py);
+                        pressed = true;
+                        if let Some(tx) = input_tx_in.as_ref() {
+                            send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                        }
+                        if pending_release {
+                            pending_release = false;
+                            pressed = false;
+                            if let Some(tx) = input_tx_in.as_ref() {
+                                send_input(tx, &control_stats_in, GuiInput::TouchUp);
+                            }
+                        }
+                    }
                     match pixels.render() {
                         Ok(()) => {
                             // Chrome hidden: the guard above already
@@ -1067,7 +1237,15 @@ fn main() {
                             if last_presented_gen != u64::MAX {
                                 let delta = gen.saturating_sub(last_presented_gen);
                                 if delta > 1 {
-                                    coalesced_in.fetch_add(delta - 1, Ordering::Relaxed);
+                                    let lost = coalesced_delta(
+                                        delta,
+                                        last_presented_gen,
+                                        gen,
+                                        shared_clone.blank_gen(),
+                                    );
+                                    if lost > 0 {
+                                        coalesced_in.fetch_add(lost, Ordering::Relaxed);
+                                    }
                                 }
                             }
                             last_presented_gen = gen;
@@ -1117,25 +1295,53 @@ fn main() {
             } => match state {
                 ElementState::Pressed => {
                     if egui_consumed {
+                        // egui already knows this press is over a
+                        // panel (prior hover): it will evaluate the
+                        // click in the next pass. Never send it to
+                        // the guest as well.
                         return;
                     }
-                    pressed = true;
-                    let (gx, gy) = map_to_guest(
-                        &shared_clone,
-                        &window,
-                        cursor.0,
-                        cursor.1,
-                        chrome.settings.scaling,
-                    );
-                    if let Some(tx) = input_tx_in.as_ref() {
-                        send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                    if !chrome.visible {
+                        // No chrome to hit: straight to the guest.
+                        pressed = true;
+                        let (gx, gy) = map_to_guest(
+                            &shared_clone,
+                            &window,
+                            cursor.0,
+                            cursor.1,
+                            chrome.settings.scaling,
+                        );
+                        if let Some(tx) = input_tx_in.as_ref() {
+                            send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                        }
+                        return;
                     }
+                    // Chrome visible, press not consumed yet: egui's
+                    // `consumed` for a press is based on the
+                    // *previous* frame's hover, so a click that
+                    // jumps straight onto a button (no prior hover —
+                    // every synthetic XTest click, and a real first
+                    // click) reads as not-consumed here even though
+                    // it IS over a button. Hold the press until the
+                    // next pass recomputes hover from the press
+                    // position; the pass resolves it (see
+                    // RedrawRequested above). Sending it now was
+                    // the 0/6 chrome-click bug on the Dell.
+                    pending_press = Some(cursor);
+                    pending_release = false;
                 }
                 ElementState::Released => {
                     // Always release, even if egui consumed the
                     // release (press on the guest, release over a
                     // panel) — otherwise the guest stays pressed.
-                    if pressed {
+                    if pending_press.is_some() {
+                        // Press never reached the guest yet: a
+                        // click-and-release faster than one pass.
+                        // Remember it so the resolution sends a
+                        // matched Down+Up pair (or swallows both
+                        // if the press was over chrome).
+                        pending_release = true;
+                    } else if pressed {
                         pressed = false;
                         if let Some(tx) = input_tx_in.as_ref() {
                             send_input(tx, &control_stats_in, GuiInput::TouchUp);
@@ -1162,11 +1368,20 @@ fn main() {
                         if egui_consumed {
                             return;
                         }
-                        pressed = true;
                         cursor = (location.x, location.y);
-                        if let Some(tx) = input_tx_in.as_ref() {
-                            send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                        if !chrome.visible {
+                            pressed = true;
+                            if let Some(tx) = input_tx_in.as_ref() {
+                                send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                            }
+                            return;
                         }
+                        // Same deferral as a mouse press: a tap
+                        // jumps straight onto a button with no
+                        // prior hover, so `consumed` is stale at
+                        // press time. Resolve after the next pass.
+                        pending_press = Some(cursor);
+                        pending_release = false;
                     }
                     TouchPhase::Moved => {
                         cursor = (location.x, location.y);
@@ -1177,7 +1392,9 @@ fn main() {
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
-                        if pressed {
+                        if pending_press.is_some() {
+                            pending_release = true;
+                        } else if pressed {
                             pressed = false;
                             if let Some(tx) = input_tx_in.as_ref() {
                                 send_input(tx, &control_stats_in, GuiInput::TouchUp);
@@ -1192,7 +1409,12 @@ fn main() {
             } => {
                 // Stuck-pressed safety: a release outside the window
                 // may never arrive — lift the finger so the guest is
-                // not left pressed.
+                // not left pressed. A deferred press is dropped
+                // too: with focus gone there is no pass coming to
+                // resolve it, and a stale Down must never fire.
+                if pending_press.take().is_some() {
+                    pending_release = false;
+                }
                 if pressed {
                     pressed = false;
                     if let Some(tx) = input_tx_in.as_ref() {
@@ -1207,13 +1429,32 @@ fn main() {
                             KeyEvent {
                                 physical_key: PhysicalKey::Code(code),
                                 state: ElementState::Pressed,
+                                repeat,
                                 ..
                             },
                         ..
                     },
                 ..
             } => {
-                if captured_key || egui_consumed {
+                // Held keys auto-repeat: without this guard one
+                // long press fires the binding once per repeat —
+                // the duplicate screenshot log lines in the Dell
+                // Run H (one X press, two log lines) were a repeat
+                // (or the exit screenshot, now labelled "exit").
+                if repeat || captured_key {
+                    return;
+                }
+                // Bindings yield only when a text field has
+                // focus — typing "s" in the firmware field must
+                // not take a screenshot. But `egui_consumed` alone
+                // must NOT swallow a binding: with no text field
+                // focused, a bound key (e.g. the hide-chrome key)
+                // has to act even if egui reports it consumed.
+                // That was the hide-key flakiness: with
+                // hide_chrome=KeyJ, neither J nor K hid the
+                // chrome, because the consumed check dropped the
+                // press whenever egui had just handled it.
+                if chrome.text_edit_focused() {
                     return;
                 }
                 // Key bindings come from Settings (defaults: Q quit,
@@ -1235,7 +1476,7 @@ fn main() {
                     } else {
                         screenshot_path_clone.clone()
                     };
-                    screenshot(&shared_clone, &path);
+                    screenshot(&shared_clone, &path, "live");
                 } else if code == keys.get(BindingAction::HideChrome) {
                     chrome.visible = !chrome.visible;
                     window.request_redraw();
@@ -1372,6 +1613,13 @@ fn main() {
                 if fb_shared.generation() != last_presented_gen
                     || (chrome.visible && console_in.dirty())
                     || (chrome.visible && repaint_due)
+                    // Pending input must wake a pass (a click while
+                    // paused, with no guest frame to drive one) —
+                    // but not faster than the 16 ms chrome-only
+                    // throttle, or the wake/redraw cycle spins.
+                    || (chrome.visible
+                        && input_dirty
+                        && last_chrome_pass.elapsed() >= Duration::from_millis(16))
                 {
                     window.request_redraw();
                 }
@@ -1397,11 +1645,15 @@ fn main() {
                         }
                         last_cpu_sample = Some((ticks, Instant::now()));
                     }
+                    // Save the LOGICAL size, not the physical one:
+                    // `inner_size` is physical pixels, but the
+                    // setting is reloaded as logical (see
+                    // `settings::logical_size`) — saving physical
+                    // grew the window every launch on HiDPI.
                     let ws = window.inner_size();
-                    window_size_in.store(
-                        ((ws.width as u64) << 32) | ws.height as u64,
-                        Ordering::Relaxed,
-                    );
+                    let (lw, lh) =
+                        settings::logical_size(ws.width, ws.height, window.scale_factor());
+                    window_size_in.store(((lw as u64) << 32) | lh as u64, Ordering::Relaxed);
                     window.set_title(&format!(
                         "esp-emu-gui — {fps:.2} fps — frame {recv} — {firmware}{}",
                         if chrome.paused { " — PAUSED" } else { "" }
@@ -1412,10 +1664,18 @@ fn main() {
                 // repaint by then (cursor blink / animation). With
                 // no pending repaint the loop sleeps here instead of
                 // spinning on RedrawRequested.
-                let wait_until = match repaint_deadline {
+                let mut wait_until = match repaint_deadline {
                     Some(d) => d.min(Instant::now() + Duration::from_millis(250)),
                     None => Instant::now() + Duration::from_millis(250),
                 };
+                // A pending input pass throttled by the 16 ms
+                // chrome-only cap must wake promptly when the cap
+                // expires, not at the 250 ms cadence — otherwise a
+                // click right after a chrome pass waits up to
+                // 250 ms to be evaluated.
+                if chrome.visible && input_dirty {
+                    wait_until = wait_until.min(last_chrome_pass + Duration::from_millis(16));
+                }
                 elwt.set_control_flow(ControlFlow::WaitUntil(wait_until));
             }
             _ => {}
@@ -1447,7 +1707,7 @@ fn main() {
         }
     }
     if !screenshot_path.is_empty() {
-        screenshot(&shared, &screenshot_path);
+        screenshot(&shared, &screenshot_path, "exit");
     }
 
     let el = start.elapsed().as_secs_f64();
@@ -1465,10 +1725,8 @@ fn main() {
         "gui:   blank frames presented (content=false): {}",
         blanks.load(Ordering::Relaxed)
     );
-    println!(
-        "gui:   coalesced generations skipped between presents: {}",
-        coalesced.load(Ordering::Relaxed)
-    );
+    let coal = coalesced.load(Ordering::Relaxed);
+    println!("gui:   coalesced generations skipped between presents: {coal}");
     println!(
         "gui:   presents == received: {}",
         if presents == recv {
@@ -1476,6 +1734,24 @@ fn main() {
         } else {
             "NO — GUI dropped or duplicated frames"
         }
+    );
+    // The accounting check: every content frame received is either
+    // presented or skipped as coalesced (winit merged two redraw
+    // requests). Blank generations are excluded from `coalesced`
+    // via `coalesced_delta`, so a mismatch here is a real
+    // discrepancy, not the blank-frame artefact.
+    println!(
+        "gui:   presents + coalesced == received: {} ({} + {} = {} vs {})",
+        if presents + coal == recv { "yes" } else { "NO" },
+        presents,
+        coal,
+        presents + coal,
+        recv
+    );
+    println!(
+        "gui:   chrome passes: {} ({:.1}/s)",
+        chrome_passes.load(Ordering::Relaxed),
+        chrome_passes.load(Ordering::Relaxed) as f64 / el
     );
     println!("gui:   rows_events: {rows} dsi payload bytes: {bytes}");
     println!(
@@ -1544,5 +1820,30 @@ fn main() {
     if recv == 0 && !is_rgb {
         eprintln!("gui: no DSI frames arrived — check the emulator log {log_path}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesced_delta_counts_only_content_gens() {
+        // No jump, no loss.
+        assert_eq!(coalesced_delta(0, 10, 10, 0), 0);
+        assert_eq!(coalesced_delta(1, 10, 11, 0), 0);
+        // Jump of 3 with no blank in between: 2 content frames
+        // skipped (gens 11, 12 presented as 13).
+        assert_eq!(coalesced_delta(3, 10, 13, 0), 2);
+        // Same jump, but gen 12 was the blank geometry frame:
+        // only 1 content frame lost — the blank must not count.
+        assert_eq!(coalesced_delta(3, 10, 13, 12), 1);
+        // Blank at the presented gen itself, or at/below the last
+        // presented gen, is not "in between": no deduction.
+        assert_eq!(coalesced_delta(3, 10, 13, 13), 2);
+        assert_eq!(coalesced_delta(3, 10, 13, 10), 2);
+        assert_eq!(coalesced_delta(3, 10, 13, 9), 2);
+        // Jump of 2 straddling exactly one blank: no content lost.
+        assert_eq!(coalesced_delta(2, 10, 12, 11), 0);
     }
 }

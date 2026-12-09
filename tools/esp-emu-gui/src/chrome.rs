@@ -257,6 +257,29 @@ impl Chrome {
         self.ctx.has_requested_repaint()
     }
 
+    /// True when the pointer is over any egui area, judged after
+    /// the most recent pass (which recomputes hover from the latest
+    /// pointer position). Used to decide a deferred mouse press:
+    /// a press egui did not consume at press time (no prior hover —
+    /// e.g. a synthetic click jumping straight onto a button) is
+    /// still over a button once the pass runs, so it must be
+    /// swallowed there, not sent to the guest as touch.
+    pub fn pointer_over_egui(&self) -> bool {
+        self.ctx.is_pointer_over_egui()
+    }
+
+    /// True when a text field has focus and egui is listening
+    /// for keyboard input there. Key bindings must yield to it —
+    /// typing "s" in the firmware field must not take a
+    /// screenshot — but nothing else about egui consuming a key
+    /// should swallow a binding: with no text field focused, a
+    /// bound key (e.g. the hide-chrome key) must act even if egui
+    /// reports it consumed. (A merely focused button does NOT
+    /// count: after clicking Pause, P must still resume.)
+    pub fn text_edit_focused(&self) -> bool {
+        self.ctx.text_edit_focused()
+    }
+
     /// Take the earliest pending repaint deadline, if egui asked
     /// for one since the last call (consumes it). main.rs merges
     /// it into its AboutToWait wake time.
@@ -332,7 +355,13 @@ impl Chrome {
                     if ui.button(pause_label).clicked() {
                         actions.pause_toggle = true;
                     }
-                    if ui.button("Hide chrome (H)").clicked() {
+                    if ui
+                        .button(format!(
+                            "Hide chrome ({})",
+                            self.settings.keys.short_name(BindingAction::HideChrome)
+                        ))
+                        .clicked()
+                    {
                         actions.hide = true;
                     }
                     ui.separator();
@@ -437,9 +466,14 @@ impl Chrome {
                                 self.scaling_dirty = true;
                                 self.settings_dirty = true;
                             }
-                            ui.label("Window (size is saved on exit):");
+                            ui.label("Window (size is saved on exit, logical points):");
                             let ws = window.inner_size();
-                            ui.label(format!("Now: {}×{} px", ws.width, ws.height));
+                            let (lw, lh) = crate::settings::logical_size(
+                                ws.width,
+                                ws.height,
+                                window.scale_factor(),
+                            );
+                            ui.label(format!("Now: {lw}×{lh} logical px"));
                             ui.horizontal(|ui| {
                                 ui.label("Zoom:");
                                 if ui
