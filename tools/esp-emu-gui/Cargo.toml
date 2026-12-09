@@ -1,0 +1,16 @@
+[package]
+name = "esp-emu-gui"
+version = "0.1.0"
+edition = "2021"
+description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp. Phase 1 of the native GUI plan."
+license = "Apache-2.0"
+
+[dependencies]
+pixels = "0.17"
+winit = "0.30"
+png = "0.18"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
