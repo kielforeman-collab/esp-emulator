@@ -1,0 +1,24 @@
+# Shared core for the DPI display panels (`dsi_panel` and `rgb_panel`):
+# the native-format framebuffer, the per-row dirty bitset, the RGB565 /
+# BGR888 conversion, and zero-copy `render_into` band emission.
+#
+# Its own workspace (the empty [workspace] table below), so it builds on
+# its own and nothing here enters esp-emu's dependency graph. The two
+# panels depend on it by path; `esp-part` stays the SDK contract and
+# carries no panel logic.
+[workspace]
+
+[package]
+name = "panel_common"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+# The part SDK: `DpiFormat` / `DpiRows` / `DpiPixelFormat` types.
+esp-part = { path = "../../../esp-part" }
+
+[profile.release]
+# Speed beats size here: the panels convert a whole frame per render,
+# and this crate holds that conversion (see `PanelCore::convert_rows`).
+opt-level = 3
