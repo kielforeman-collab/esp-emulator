@@ -67,7 +67,7 @@ to it would otherwise wait for an answer that cannot come.
 
 `part_on_message` is needed only by a part that claims something the emulator
 sends one-way messages about: a serial line, a pin it reads as PWM
-(`GpioClaim.pwm_pins`) or as edges (`GpioClaim.edge_pins`), an I2S data pad, a DSI panel (`DsiClaim`), a camera
+(`GpioClaim.pwm_pins`) or as edges (`GpioClaim.edge_pins`), an I2S data pad, a DSI panel (`DsiClaim`), an RGB LCD panel (`LcdClaim`), a camera
 sensor's bus (`DvpClaim`, `CsiClaim`), or a USB port it is the host of
 (`UsbHostClaim`). A part that claims one but does not
 export it is refused the same way, since what the chip transmits to it, or the
@@ -208,7 +208,8 @@ chip-select pad it is selected by on SPI, the serial line it is the device
 on, the analog pads it puts a voltage on (`AnalogClaim`), the pins it reads
 as PWM (`pwm_pins`) or as edges (`edge_pins`), the I2S data pads it is the
 audio device on (`I2sClaim`), a camera sensor's bus (`DvpClaim`, `CsiClaim`),
-a DSI panel's virtual channel (`DsiClaim`) and EN (`EnClaim`), all of which
+a DSI panel's virtual channel (`DsiClaim`), an RGB LCD panel (`LcdClaim`)
+and EN (`EnClaim`), all of which
 follow from the configuration. A part nobody wired claims nothing. An analog
 claim on a pad with no ADC channel is refused.
 
@@ -914,6 +915,19 @@ that claims a DSI panel offers a buffer of at least 131072 bytes**; a host
 refuses a smaller one at load. What the panel shows goes back out through
 `part_render`, a band of the screen at a time when it is larger than the
 buffer.
+
+**`LcdEvent`**: what the LCD_CAM host sends the RGB panel this part claimed
+(`LcdClaim`), one of two things. A `DpiFormat` is the video stream's size
+and pixel layout, sent when it changes. A `DpiRows` is rows of a frame that
+differ from the last frame this part was sent, in the frame buffer's own
+bytes: a still screen is no call at all, and the first frame comes whole.
+There is no command variant: an RGB panel has no command channel — its
+driver (EK9716 on the CrowPanel) is pin-strapped to its defaults and takes
+no commands from the host. The rows come in pieces of at most 65536 bytes
+of pixels, so **a part that claims an LCD panel offers a buffer of at
+least 131072 bytes**; a host refuses a smaller one at load. What the panel
+shows goes back out through `part_render`, a band of the screen at a time
+when it is larger than the buffer.
 
 ## What a part cannot claim yet
 

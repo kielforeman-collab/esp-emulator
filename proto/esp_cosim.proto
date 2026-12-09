@@ -139,6 +139,11 @@ message EmulatorMessage {
 
     // A MIPI-DSI panel, on ROUTER. See DsiClaim.
     DsiEvent dsi_event = 36;  // emu -> consumer
+
+    // An RGB LCD panel on the LCD_CAM host, on ROUTER. See LcdClaim.
+    // A host that does not model the LCD_CAM video stream sends nothing
+    // here: the panel then shows only what its board settings imply.
+    LcdEvent lcd_event = 52;  // emu -> consumer
     // The chip's EN (CHIP_PU) input, on ROUTER. See EnClaim.
     EnDrive en_drive = 34;  // consumer -> emu
     EnLevel en_level = 35;  // emu -> consumer, on PUB
@@ -408,6 +413,7 @@ message Claim {
     TwaiClaim twai = 25;
     SdioClaim sdio = 26;
     SdioHostClaim sdio_host = 27;
+    LcdClaim lcd = 28;
   }
 }
 
@@ -1901,4 +1907,33 @@ message DpiRows {
   uint32 y = 2;
   uint32 rows = 3;
   bytes pixels = 4;
+}
+
+// "I am the panel on the LCD_CAM (RGB/i80) host."
+//
+// The one claim that names no pads: the chip has one LCD_CAM host, and the
+// firmware routes its signals (PCLK, HSYNC, VSYNC, DE, data) to GPIO pins
+// through the GPIO matrix, so the host resolves the panel from the LCD_CAM
+// peripheral's own configuration and routing, as it resolves an I2C port
+// from the pads a claim named. Exclusive per host. Refused on a chip with
+// no LCD_CAM host.
+//
+// A panel's other lines -- backlight, reset -- are GPIOs, claimed or
+// watched the ordinary way. The data pins are NOT watched: at the pixel
+// clock they change millions of times a second, and one message per pin
+// per change cannot carry a video stream; the pixels travel as LcdEvent
+// instead, exactly as a DSI panel's do as DsiEvent.
+message LcdClaim {}
+
+// Everything the LCD_CAM host sends a panel, as one message kind: the
+// video stream's format, or rows of a frame. No command variant: an RGB
+// panel has no command channel -- its driver (EK9716 on the CrowPanel) is
+// pin-strapped to its defaults (DE mode, 800x480) and takes no commands
+// from the host. An i80 panel's command phases would be a later extension,
+// not a field here.
+message LcdEvent {
+  oneof what {
+    DpiFormat format = 2;
+    DpiRows rows = 3;
+  }
 }
