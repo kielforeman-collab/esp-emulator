@@ -2,7 +2,10 @@
 
 A `.wasm` part that holds a native-format framebuffer, tracks disjoint dirty
 rows in a bitset, and writes RGBA bands zero-copy into the shared buffer via
-`Device::render_into`. Modelled on `dsi_panel` (same 8-byte band header,
+`Device::render_into`. The framebuffer / dirty-bitset / conversion / band
+core lives in [`panel_common`](../panel_common) (shared with `dsi_panel`);
+this part adds only the LCD_CAM event source and the backlight / VSYNC pin
+watching. Modelled on `dsi_panel` (same 8-byte band header,
 same `rgba-rows` layout, same RGB565 LUT), but for an **LCD_CAM RGB stream**
 instead of a MIPI-DSI DPI stream: it claims the LCD_CAM host
 ([`lcd()`](../../esp-part/src/lib.rs)) and is told the video stream as

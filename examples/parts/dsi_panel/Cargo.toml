@@ -21,6 +21,11 @@ crate-type = ["cdylib"]
 # The part SDK: the contract's types, the `Device` trait and `export_part!`.
 esp-part = { path = "../../../esp-part" }
 
+# The shared panel core: framebuffer, dirty bitset, conversion, band
+# emission (extracted from this part and `rgb_panel`, which were ~70%
+# duplicated). This part adds only the DSI event source and DCS state.
+panel_common = { path = "../panel_common" }
+
 [profile.release]
 # Unlike the other parts, this one converts a whole frame per render, so
 # speed beats size here: opt-level "s" measured 2.69 ms for a full 1280x800

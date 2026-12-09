@@ -4,7 +4,9 @@ A `.wasm` part that models a DPI video-stream panel (the Waveshare
 10.1-inch 1280×800 display the OpenSolarPi ESP32 firmware drives): it holds
 a native-format framebuffer, tracks disjoint dirty rows in a bitset, and
 writes RGBA bands zero-copy into the shared buffer via
-`Device::render_into`.
+`Device::render_into`. The framebuffer / dirty-bitset / conversion / band
+core lives in [`panel_common`](../panel_common); this part adds only the
+DSI event source and the DCS sleep/display state.
 
 ## Render layout
 
