@@ -196,6 +196,6 @@ them — the desktop/laptop do.)
 
 ## Tests
 
-`cargo test` in this directory: 14 tests in debug, 15 in release (the
-15th is the release-only full-frame timing test: a full 800x480
+`cargo test` in this directory: 16 tests in debug, 17 in release (the
+17th is the release-only full-frame timing test: a full 800x480
 RGB565→RGBA `render_into` in under 1 ms, best of five runs).
