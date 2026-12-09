@@ -267,9 +267,13 @@ fn spawn_emu(
 /// new run, respawn with the given firmware/board. The cosim and
 /// control threads reconnect on their own (same ports); the old
 /// tee readers exit on EOF. Validates the paths first so a typo
-/// can never kill a running session.
+/// can never kill a running session. Also stores the new pid in
+/// `emu_pid` — `set_paused` signals through that atomic, and
+/// without this update Pause after a Reset SIGSTOPs the dead
+/// original pid (Phase 4 bug 1).
 fn restart_emu(
     emu: &Arc<Mutex<EmuProc>>,
+    emu_pid: &Arc<AtomicU32>,
     cfg: &EmuConfig,
     firmware: &str,
     board: &str,
@@ -295,6 +299,7 @@ fn restart_emu(
     let child = spawn_emu(cfg, firmware, board, console, log_sink)
         .map_err(|e| format!("spawn failed: {e}"))?;
     proc.pid = child.id();
+    emu_pid.store(child.id(), Ordering::SeqCst);
     proc.child = child;
     Ok(())
 }
@@ -739,6 +744,19 @@ fn main() {
     // actually presenting.)
     let presents = Arc::new(AtomicU64::new(0));
     let presents_in = presents.clone();
+    // Blank (content=false) frames presented, and generations
+    // skipped between presents: the instruments for the Phase 4
+    // presents shortfall (2–5 frames in 150–300 s AGC runs).
+    // Blank frames are published only on geometry change and are
+    // NOT counted in `received`, so a shortfall with blanks == 0
+    // and coalesced == received - presents is winit coalescing
+    // two `request_redraw`s into one RedrawRequested, not loss.
+    // (A blank geometry frame also bumps the generation, so a
+    // gen jump that straddles one is not a lost content frame.)
+    let blanks = Arc::new(AtomicU64::new(0));
+    let blanks_in = blanks.clone();
+    let coalesced = Arc::new(AtomicU64::new(0));
+    let coalesced_in = coalesced.clone();
     let restarts = Arc::new(AtomicU64::new(0));
     let restarts_in = restarts.clone();
     let core_speed_x100 = Arc::new(AtomicU64::new(0));
@@ -775,6 +793,19 @@ fn main() {
     let console_in = console.clone();
     let log_sink_in = log_sink.clone();
     let mut restart_pending: Option<(String, String)> = None;
+    // Set when an input event egui may need to evaluate arrives
+    // (mouse, key, focus … — anything egui-winit reports as
+    // repaint-worthy). The RedrawRequested guard treats it as
+    // chrome-dirty: without it a click while the child is paused
+    // (no frames, no console lines) is dropped by the guard and
+    // never evaluated — Phase 4 bug 2, chrome dead while paused.
+    // Cleared when a pass runs; input arriving mid-pass sets it
+    // again for the next redraw.
+    let mut input_dirty = false;
+    // Earliest deadline from egui's repaint callback (cursor
+    // blink, animations). AboutToWait wakes for it instead of
+    // redrawing immediately — see the fallback wake path below.
+    let mut repaint_deadline: Option<Instant> = None;
     // Pointer state for touch: last known cursor position (physical
     // pixels) and whether the left button / a finger is down.
     let mut cursor: (f64, f64) = (640.0, 400.0);
@@ -822,7 +853,22 @@ fn main() {
                 }
             }
         }
-        if egui_repaint {
+        // egui-winit reports repaint=true for RedrawRequested
+        // itself: re-arming here makes every redraw schedule the
+        // next one, so the loop never waits — the Phase 4 runs
+        // showed ~83k RedrawRequested/s burning ~1 core. Only
+        // re-arm for real input events, and remember that egui has
+        // input to evaluate (see `input_dirty`): the guard below
+        // must run a pass for it even with no new guest frame.
+        let is_redraw = matches!(
+            event,
+            Event::WindowEvent {
+                event: WindowEvent::RedrawRequested,
+                ..
+            }
+        );
+        if egui_repaint && !is_redraw {
+            input_dirty = true;
             window.request_redraw();
         }
 
@@ -838,16 +884,22 @@ fn main() {
                 redraws_in.fetch_add(1, Ordering::Relaxed);
                 let (f, gen) = shared_clone.get();
                 let guest_dirty = gen != last_presented_gen;
-                // Chrome-only redraws: new console lines, or egui
-                // asked for another repaint (hover, cursor blink).
+                // Chrome-only redraws: new console lines, egui
+                // asked for another repaint (hover, cursor blink),
+                // or input arrived that egui has not evaluated yet
+                // (`input_dirty` — a click while paused, with no
+                // guest frame to drive a pass, still needs one).
                 // Capped by the 250 ms AboutToWait cadence — no spin.
                 // `dirty()` peeks without consuming: the chrome
                 // itself consumes the flag when it refreshes its
                 // cached console lines (see chrome.rs).
-                let chrome_dirty = chrome.visible && (console_in.dirty() || chrome.needs_repaint());
+                let chrome_dirty =
+                    chrome.visible && (console_in.dirty() || chrome.needs_repaint() || input_dirty);
                 if !guest_dirty && !chrome_dirty {
                     return;
                 }
+                // The pass below evaluates any pending input.
+                input_dirty = false;
                 if guest_dirty {
                     if f.width != pixels_width || f.height != pixels_height {
                         let _ = pixels.resize_buffer(f.width, f.height);
@@ -971,10 +1023,27 @@ fn main() {
                             // recalibrated exit (presents == received);
                             // blank startup/geometry frames are
                             // rendered but not counted.
-                            if guest_dirty && f.content {
-                                presents_in.fetch_add(1, Ordering::Relaxed);
-                            }
                             if guest_dirty {
+                                if f.content {
+                                    presents_in.fetch_add(1, Ordering::Relaxed);
+                                } else {
+                                    // Blank frame (startup, or a
+                                    // geometry change): expected,
+                                    // rare, and NOT in `received`.
+                                    blanks_in.fetch_add(1, Ordering::Relaxed);
+                                    eprintln!("gui: blank frame presented (gen {gen})");
+                                }
+                                // Generations skipped between
+                                // presents: winit coalesces several
+                                // `request_redraw`s into one
+                                // RedrawRequested, so a burst of
+                                // frames presents only the latest.
+                                if last_presented_gen != u64::MAX {
+                                    let delta = gen.saturating_sub(last_presented_gen);
+                                    if delta > 1 {
+                                        coalesced_in.fetch_add(delta - 1, Ordering::Relaxed);
+                                    }
+                                }
                                 last_presented_gen = gen;
                             }
                         }
@@ -987,8 +1056,19 @@ fn main() {
                 } else {
                     match pixels.render() {
                         Ok(()) => {
+                            // Chrome hidden: the guard above already
+                            // ensured a new guest generation.
                             if f.content {
                                 presents_in.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                blanks_in.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("gui: blank frame presented (gen {gen})");
+                            }
+                            if last_presented_gen != u64::MAX {
+                                let delta = gen.saturating_sub(last_presented_gen);
+                                if delta > 1 {
+                                    coalesced_in.fetch_add(delta - 1, Ordering::Relaxed);
+                                }
                             }
                             last_presented_gen = gen;
                         }
@@ -1198,7 +1278,15 @@ fn main() {
                 // the child blocks briefly and must not stall a
                 // present.
                 if let Some((fw, bd)) = restart_pending.take() {
-                    match restart_emu(&emu_in, &cfg, &fw, &bd, &console_in, &log_sink_in) {
+                    match restart_emu(
+                        &emu_in,
+                        &emu_pid_in,
+                        &cfg,
+                        &fw,
+                        &bd,
+                        &console_in,
+                        &log_sink_in,
+                    ) {
                         Ok(()) => {
                             restarts_in.fetch_add(1, Ordering::Relaxed);
                             chrome.status = format!("restarted with {fw}");
@@ -1258,12 +1346,32 @@ fn main() {
                 }
                 // Fallback wake path: if a frame arrived but no
                 // UserEvent-driven redraw happened (e.g. proxy
-                // delivery lost), request one here. The 250 ms
-                // WaitUntil cadence bounds this to 4 checks/s.
-                // Chrome-only redraws (new console lines, egui
-                // repaint requests) ride the same cadence.
+                // delivery lost), request one here. New console
+                // lines ride the same path (peeked, not consumed:
+                // the chrome pass consumes the flag when it
+                // refreshes its cached lines).
+                //
+                // egui repaint requests (cursor blink, animations)
+                // do NOT redraw immediately here: `needs_repaint`
+                // stays true while a delayed repaint is pending, so
+                // an immediate redraw would re-arm every pass and
+                // spin while a text field has focus. Instead the
+                // repaint callback (see chrome.rs) records the
+                // deadline, and AboutToWait wakes for it — the
+                // WaitUntil below is min(deadline, now + 250 ms).
+                if let Some(d) = chrome.take_repaint_deadline() {
+                    repaint_deadline = Some(match repaint_deadline {
+                        Some(prev) => prev.min(d),
+                        None => d,
+                    });
+                }
+                let repaint_due = repaint_deadline.is_some_and(|d| d <= Instant::now());
+                if repaint_due {
+                    repaint_deadline = None;
+                }
                 if fb_shared.generation() != last_presented_gen
-                    || (chrome.visible && (console_in.dirty() || chrome.needs_repaint()))
+                    || (chrome.visible && console_in.dirty())
+                    || (chrome.visible && repaint_due)
                 {
                     window.request_redraw();
                 }
@@ -1300,9 +1408,15 @@ fn main() {
                     ));
                     last_title_update = Instant::now();
                 }
-                elwt.set_control_flow(ControlFlow::WaitUntil(
-                    Instant::now() + Duration::from_millis(250),
-                ));
+                // Idle wait: 250 ms, or sooner if egui asked for a
+                // repaint by then (cursor blink / animation). With
+                // no pending repaint the loop sleeps here instead of
+                // spinning on RedrawRequested.
+                let wait_until = match repaint_deadline {
+                    Some(d) => d.min(Instant::now() + Duration::from_millis(250)),
+                    None => Instant::now() + Duration::from_millis(250),
+                };
+                elwt.set_control_flow(ControlFlow::WaitUntil(wait_until));
             }
             _ => {}
         }
@@ -1347,6 +1461,14 @@ fn main() {
         recv as f64 / el
     );
     println!("gui:   frames presented: {presents}");
+    println!(
+        "gui:   blank frames presented (content=false): {}",
+        blanks.load(Ordering::Relaxed)
+    );
+    println!(
+        "gui:   coalesced generations skipped between presents: {}",
+        coalesced.load(Ordering::Relaxed)
+    );
     println!(
         "gui:   presents == received: {}",
         if presents == recv {
