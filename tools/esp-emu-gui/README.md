@@ -128,7 +128,9 @@ rows applied / frames.
 
 Be honest about the ceiling: the emulator core delivers ~3.9 fps
 (Slint) / ~1.0 fps (AGC) on fedora-dell, and the GUI cannot exceed
-the core's delivered rate. GUI-side work (present-on-new-frame only,
+the core's delivered rate. On fedora-hp (a faster machine) the same
+bins measured ~25.8 fps (Slint) / ~58 fps (AGC) — the rate follows
+the machine and the core, not the GUI. GUI-side work (present-on-new-frame only,
 no spin loop, cached console lines, efficient texture upload) keeps
 the GUI's own CPU near idle; it does not make the core faster.
 Re-measure after the Phase 5 Dell verification — the table above
