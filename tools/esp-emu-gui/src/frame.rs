@@ -41,6 +41,13 @@ impl Frame {
 pub struct SharedFrame {
     inner: Mutex<Arc<Frame>>,
     generation: AtomicU64,
+    /// Generation of the most recently published blank
+    /// (`content=false`) frame, or 0 if none was ever published.
+    /// A blank is published on geometry change and bumps the
+    /// generation like a content frame, so a content present that
+    /// skips over a blank generation must not count it as a
+    /// coalesced (lost) content frame — see main.rs.
+    blank_gen: AtomicU64,
 }
 
 impl SharedFrame {
@@ -48,13 +55,18 @@ impl SharedFrame {
         Self {
             inner: Mutex::new(Arc::new(Frame::blank(width, height))),
             generation: AtomicU64::new(0),
+            blank_gen: AtomicU64::new(0),
         }
     }
 
     /// Publish a completed frame. Bumps the generation counter.
     pub fn publish(&self, frame: Arc<Frame>) {
+        let is_blank = !frame.content;
         *self.inner.lock().unwrap() = frame;
-        self.generation.fetch_add(1, Ordering::SeqCst);
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if is_blank {
+            self.blank_gen.store(gen, Ordering::SeqCst);
+        }
     }
 
     /// Latest frame plus its generation.
@@ -65,5 +77,36 @@ impl SharedFrame {
 
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Generation of the most recently published blank frame
+    /// (0 = none published yet).
+    pub fn blank_gen(&self) -> u64 {
+        self.blank_gen.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_gen_tracks_blank_publishes() {
+        let shared = SharedFrame::new(1280, 800);
+        assert_eq!(shared.blank_gen(), 0);
+        let mut content = Frame::blank(1280, 800);
+        content.content = true;
+        shared.publish(Arc::new(content));
+        assert_eq!(shared.generation(), 1);
+        assert_eq!(shared.blank_gen(), 0);
+        shared.publish(Arc::new(Frame::blank(1280, 800)));
+        assert_eq!(shared.generation(), 2);
+        assert_eq!(shared.blank_gen(), 2);
+        let mut content2 = Frame::blank(1280, 800);
+        content2.content = true;
+        shared.publish(Arc::new(content2));
+        assert_eq!(shared.generation(), 3);
+        // A later content publish does not move the blank marker.
+        assert_eq!(shared.blank_gen(), 2);
     }
 }

@@ -233,6 +233,12 @@ impl KeyBindings {
         }
     }
 
+    /// Short display form of an action's binding ("H", "F5", "1"):
+    /// what button labels and help text should show.
+    pub fn short_name(&self, action: BindingAction) -> &str {
+        short_key_name(self.name(action))
+    }
+
     pub fn set(&mut self, action: BindingAction, code: KeyCode) {
         let name = format!("{code:?}");
         match action {
@@ -245,6 +251,36 @@ impl KeyBindings {
             BindingAction::FitWindow => self.fit_window = name,
         }
     }
+}
+
+/// Short display form of a saved key name: "KeyH" -> "H",
+/// "Digit1" -> "1", "F5" -> "F5", "Space" -> "Space". Used for
+/// button labels and the startup help line, so the label always
+/// matches the actual binding — a hardcoded "(H)" lies as soon as
+/// the binding is rebound (the Dell config had hide_chrome=KeyK
+/// while the button still said "(H)").
+pub fn short_key_name(name: &str) -> &str {
+    name.strip_prefix("Key")
+        .or_else(|| name.strip_prefix("Digit"))
+        .unwrap_or(name)
+}
+
+/// Logical window size from a physical (inner_size) size and the
+/// window's scale factor. winit's `inner_size` is physical pixels
+/// and `with_inner_size(LogicalSize)` is logical points: saving the
+/// physical size as if it were logical grows the window every
+/// launch on a HiDPI display (2560x1600 physical at scale 2
+/// reloaded as 2560x1600 logical -> 3840x2026 physical, and so on
+/// until the compositor clamps it). All saved window sizes are
+/// logical; all surface resizes still use physical sizes.
+pub fn logical_size(physical_w: u32, physical_h: u32, scale_factor: f64) -> (u32, u32) {
+    if scale_factor <= 0.0 || !scale_factor.is_finite() {
+        return (physical_w, physical_h);
+    }
+    (
+        ((physical_w as f64) / scale_factor).round().max(1.0) as u32,
+        ((physical_h as f64) / scale_factor).round().max(1.0) as u32,
+    )
 }
 
 fn default_board() -> String {
@@ -275,8 +311,9 @@ pub struct Settings {
     pub scaling: Scaling,
     #[serde(default)]
     pub keys: KeyBindings,
-    /// Window size (physical pixels) the GUI opens at. Saved on
+    /// Window size (logical points) the GUI opens at. Saved on
     /// exit automatically, so the window comes back where it was.
+    /// Logical, not physical: see `logical_size`.
     #[serde(default = "default_window_width")]
     pub window_width: u32,
     #[serde(default = "default_window_height")]
@@ -320,8 +357,13 @@ pub fn config_path() -> PathBuf {
 /// Load the saved settings. Returns defaults plus a warning string
 /// when the file is missing (no warning) or unparsable (warning).
 pub fn load() -> (Settings, Option<String>) {
-    let path = config_path();
-    match std::fs::read_to_string(&path) {
+    load_from(&config_path())
+}
+
+/// Load settings from an explicit path (testable without touching
+/// the real config file; `load` delegates to this).
+pub fn load_from(path: &std::path::Path) -> (Settings, Option<String>) {
+    match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<Settings>(&text) {
             Ok(s) => (s, None),
             Err(e) => (
@@ -341,14 +383,20 @@ impl Settings {
     /// Write the settings to the config file, creating the
     /// directory if needed. Returns the path written.
     pub fn save(&self) -> std::io::Result<PathBuf> {
-        let path = config_path();
+        self.save_to(&config_path())
+    }
+
+    /// Write the settings to an explicit path, creating the
+    /// directory if needed (testable without touching the real
+    /// config file; `save` delegates to this).
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<PathBuf> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(&path, text)?;
-        Ok(path)
+        std::fs::write(path, text)?;
+        Ok(path.to_path_buf())
     }
 }
 
@@ -424,5 +472,65 @@ mod tests {
         assert_eq!(back.window_width, 1920);
         assert_eq!(back.window_height, 1200);
         assert_eq!(back.window_scale, 1.5);
+    }
+
+    #[test]
+    fn short_key_names() {
+        assert_eq!(short_key_name("KeyH"), "H");
+        assert_eq!(short_key_name("KeyK"), "K");
+        assert_eq!(short_key_name("Digit1"), "1");
+        assert_eq!(short_key_name("F5"), "F5");
+        assert_eq!(short_key_name("Space"), "Space");
+        assert_eq!(short_key_name("Escape"), "Escape");
+        let mut keys = KeyBindings::default();
+        keys.hide_chrome = "KeyK".to_string();
+        assert_eq!(keys.short_name(BindingAction::HideChrome), "K");
+        assert_eq!(
+            KeyBindings::default().short_name(BindingAction::HideChrome),
+            "H"
+        );
+    }
+
+    #[test]
+    fn logical_size_conversion() {
+        // HiDPI scale 2: the Dell window-size round-trip bug —
+        // 2560x1600 physical is 1280x800 logical, not 2560x1600.
+        assert_eq!(logical_size(2560, 1600, 2.0), (1280, 800));
+        assert_eq!(logical_size(3840, 2026, 2.0), (1920, 1013));
+        assert_eq!(logical_size(1280, 800, 1.0), (1280, 800));
+        assert_eq!(logical_size(1920, 800, 1.0), (1920, 800));
+        // Degenerate scale factors fall back to the physical size.
+        assert_eq!(logical_size(800, 600, 0.0), (800, 600));
+        assert_eq!(logical_size(800, 600, f64::NAN), (800, 600));
+    }
+
+    #[test]
+    fn save_to_load_from_round_trip() {
+        // File round-trip, including a rebound key and the window
+        // fields — the save path the Settings panel uses, without
+        // touching the real config file.
+        let dir = std::env::temp_dir().join("esp-emu-gui-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        let mut s = Settings::default();
+        s.firmware = "open-solar-esp32-muse-opt.bin".to_string();
+        s.scaling = Scaling::Linear;
+        s.window_width = 1920;
+        s.window_height = 1013;
+        s.window_scale = 1.5;
+        s.keys.set(BindingAction::HideChrome, KeyCode::KeyJ);
+        s.keys.set(BindingAction::Screenshot, KeyCode::KeyX);
+        s.save_to(&path).unwrap();
+        let (back, warn) = load_from(&path);
+        assert!(warn.is_none());
+        assert_eq!(back.firmware, s.firmware);
+        assert_eq!(back.scaling, Scaling::Linear);
+        assert_eq!(back.window_width, 1920);
+        assert_eq!(back.window_height, 1013);
+        assert_eq!(back.window_scale, 1.5);
+        assert_eq!(back.keys.get(BindingAction::HideChrome), KeyCode::KeyJ);
+        assert_eq!(back.keys.get(BindingAction::Screenshot), KeyCode::KeyX);
+        assert_eq!(back.keys.short_name(BindingAction::HideChrome), "J");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
