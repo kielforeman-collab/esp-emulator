@@ -2,7 +2,7 @@
 name = "esp-emu-gui"
 version = "0.1.0"
 edition = "2021"
-description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp. Phase 1 of the native GUI plan."
+description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp, with GT911 touch input over --control-tcp. Phase 2 of the native GUI plan."
 license = "Apache-2.0"
 
 [dependencies]

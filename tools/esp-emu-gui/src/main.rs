@@ -1,12 +1,15 @@
-//! esp-emu-gui — native Rust GUI for esp-emu (Phase 1).
+//! esp-emu-gui — native Rust GUI for esp-emu (Phase 2).
 //!
 //! A `winit` + `pixels` window showing the emulated MIPI-DSI display.
 //! The GUI spawns the prebuilt `esp-emu` binary as a child process and
 //! talks to it over `--cosim-tcp` (DSI frames, push) — the same
-//! interface the Phase 0 spike proved. It does not touch the emulator
+//! interface the Phase 0 spike proved — and `--control-tcp` (touch
+//! input to the GT911 part, reset). It does not touch the emulator
 //! core. The GUI *is* the panel: it claims DSI virtual channel 0, so
 //! do not run it against an emulator started with a `--cosim-board`
-//! that also claims vc 0.
+//! that also claims vc 0. The board it *does* pass loads only the
+//! GT911 touch part (`examples/boards/dsi-touch/`), which claims I2C
+//! only and cannot fight the GUI's DSI claim.
 //!
 //! Present model: the IO thread publishes completed frames into a
 //! shared framebuffer and wakes the event loop; the GUI thread
@@ -14,26 +17,43 @@
 //! 250 ms wakeups for the `--secs` timer and the fps title). A still
 //! guest screen means no presents — no spin-loop CPU burn.
 //!
-//! Keys: `S` screenshot (PNG of the current frame), `Q` quit.
+//! Input model: mouse press/move/release and `WindowEvent::Touch`
+//! map window coordinates to guest coordinates and go to the GT911
+//! part over control-tcp (`part touch input down:X,Y` etc.), exactly
+//! as the browser demo and `tools/dsi-live.py` send them. A separate
+//! input thread owns the control-tcp connection; the GUI thread hands
+//! it events over a bounded channel. `--tap` / `--drag` fire the same
+//! events on a schedule, for scripted verification.
+//!
+//! Keys: `R` reset (guest reset over control-tcp), `S` screenshot
+//! (PNG of the current frame), `Q` quit.
 //! CLI: `--firmware <bin>` (required), `--esp-emu <path>`,
 //! `--chip <esp32p4|esp32s3>`, `--cosim-tcp <addr>`,
-//! `--secs <n>` (auto-quit after n seconds, for scripted runs),
-//! `--screenshot <path>` (PNG written at exit), `--log <path>`
-//! (emulator stdout/stderr).
+//! `--control-tcp <addr>`, `--board <json>`, `--touch-part <name>`,
+//! `--tap "X,Y@SECS"` (repeatable), `--drag "X1,Y1,X2,Y2@SECS"`
+//! (repeatable), `--secs <n>` (auto-quit after n seconds, for
+//! scripted runs), `--screenshot <path>` (PNG written at exit),
+//! `--log <path>` (emulator stdout/stderr).
 
+mod control;
 mod cosim;
 mod frame;
+mod input;
 
+use crate::control::{run_control, send_input, ControlStats, GuiInput};
 use crate::cosim::{run_cosim, CosimStats};
 use crate::frame::SharedFrame;
+use crate::input::{parse_drag, parse_tap, window_to_guest};
 use pixels::{Pixels, SurfaceTexture};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Event, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Event, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::Window;
@@ -57,8 +77,17 @@ fn screenshot(shared: &SharedFrame, path: &str) {
     }
 }
 
+/// Map a window position (physical pixels) to guest panel
+/// coordinates, using the latest frame's geometry. The `pixels`
+/// surface stretches the guest framebuffer to fill the window.
+fn map_to_guest(shared: &SharedFrame, window: &Window, px: f64, py: f64) -> (u16, u16) {
+    let (f, _) = shared.get();
+    let s = window.inner_size();
+    window_to_guest(px, py, s.width as f64, s.height as f64, f.width, f.height)
+}
+
 fn usage() -> ! {
-    eprintln!("usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--secs N] [--screenshot <png>] [--log <file>]");
+    eprintln!("usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>]");
     std::process::exit(2);
 }
 
@@ -68,6 +97,11 @@ fn main() {
     let mut esp_emu = "esp-emu".to_string();
     let mut chip = "esp32p4".to_string();
     let mut cosim_addr = "127.0.0.1:5597".to_string();
+    let mut control_addr = "127.0.0.1:5556".to_string();
+    let mut board = "examples/boards/dsi-touch/board.json".to_string();
+    let mut touch_part = "touch".to_string();
+    let mut taps: Vec<input::ScriptedTap> = Vec::new();
+    let mut drags: Vec<input::ScriptedDrag> = Vec::new();
     let mut secs: u64 = 0;
     let mut screenshot_path = String::new();
     let mut log_path = "esp-emu-gui-emu.log".to_string();
@@ -90,6 +124,40 @@ fn main() {
                 cosim_addr = args.get(i + 1).cloned().unwrap_or(cosim_addr);
                 i += 2;
             }
+            "--control-tcp" => {
+                control_addr = args.get(i + 1).cloned().unwrap_or(control_addr);
+                i += 2;
+            }
+            "--board" => {
+                board = args.get(i + 1).cloned().unwrap_or(board);
+                i += 2;
+            }
+            "--touch-part" => {
+                touch_part = args.get(i + 1).cloned().unwrap_or(touch_part);
+                i += 2;
+            }
+            "--tap" => {
+                let s = args.get(i + 1).cloned().unwrap_or_default();
+                match parse_tap(&s) {
+                    Some(t) => taps.push(t),
+                    None => {
+                        eprintln!("gui: bad --tap {s:?} (want \"X,Y@SECS\")");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
+            "--drag" => {
+                let s = args.get(i + 1).cloned().unwrap_or_default();
+                match parse_drag(&s) {
+                    Some(d) => drags.push(d),
+                    None => {
+                        eprintln!("gui: bad --drag {s:?} (want \"X1,Y1,X2,Y2@SECS\")");
+                        std::process::exit(2);
+                    }
+                }
+                i += 2;
+            }
             "--secs" => {
                 secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 i += 2;
@@ -108,6 +176,12 @@ fn main() {
     if firmware.is_empty() || !std::path::Path::new(&firmware).exists() {
         eprintln!("gui: --firmware <bin> is required and must exist");
         usage();
+    }
+    // Fail loudly if the touch board is missing: without the GT911
+    // part loaded, taps would be silently dropped by control-tcp.
+    if !board.is_empty() && !std::path::Path::new(&board).exists() {
+        eprintln!("gui: --board {board} does not exist — touch needs the GT911 part; build it per examples/boards/dsi-touch/README.md (or pass --board \"\" to run without touch)");
+        std::process::exit(1);
     }
 
     let start = Instant::now();
@@ -132,17 +206,29 @@ fn main() {
             std::process::exit(1);
         }
     };
-    println!("gui: spawning {esp_emu} --chip {chip} --firmware {firmware} --cosim-tcp {cosim_addr} --net user");
+    println!("gui: spawning {esp_emu} --chip {chip} --firmware {firmware} --cosim-tcp {cosim_addr} --control-tcp {control_addr} --net user");
+    if board.is_empty() {
+        println!("gui: touch disabled: no --board (no GT911 part loaded)");
+    } else {
+        println!("gui: touch: part \"{touch_part}\" via control-tcp {control_addr} (board {board})");
+    }
     println!("gui: emulator log: {log_path}");
-    let mut child: Child = match Command::new(&esp_emu)
+    let mut emu_cmd = Command::new(&esp_emu);
+    emu_cmd
         .arg("--chip")
         .arg(&chip)
         .arg("--firmware")
         .arg(&firmware)
         .arg("--cosim-tcp")
         .arg(&cosim_addr)
+        .arg("--control-tcp")
+        .arg(&control_addr)
         .arg("--net")
-        .arg("user")
+        .arg("user");
+    if !board.is_empty() {
+        emu_cmd.arg("--cosim-board").arg(&board);
+    }
+    let mut child: Child = match emu_cmd
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_out))
         .spawn()
@@ -176,6 +262,58 @@ fn main() {
     let io_handle = std::thread::spawn(move || {
         run_cosim(&io_addr, io_shared, io_stop, io_stats, proxy);
     });
+
+    // Input thread: control-tcp client for touch + reset. The GUI
+    // thread hands it events over a bounded channel (capacity 64;
+    // input is lossy-tolerant — see control.rs).
+    let control_stats = Arc::new(ControlStats::default());
+    let mut input_sender: Option<std::sync::mpsc::SyncSender<GuiInput>> = None;
+    let input_handle = if board.is_empty() {
+        None
+    } else {
+        let (input_tx, input_rx) = sync_channel::<GuiInput>(64);
+        let ctl_stats = control_stats.clone();
+        let ctl_stop = stop.clone();
+        let ctl_addr = control_addr.clone();
+        let ctl_part = touch_part.clone();
+        let handle = std::thread::spawn(move || {
+            run_control(&ctl_addr, &ctl_part, input_rx, ctl_stop, ctl_stats);
+        });
+        // Stash the sender where the event loop can reach it: the
+        // closure below moves it in.
+        input_sender = Some(input_tx);
+        Some(handle)
+    };
+
+    // Scripted taps/drags, expanded into a time-ordered queue of
+    // GuiInput values fired from AboutToWait. A drag is down, three
+    // interpolated moves, then up, ~150 ms apart — the same values a
+    // real pointer drag produces.
+    let mut scripted: VecDeque<(Duration, GuiInput)> = VecDeque::new();
+    for t in &taps {
+        scripted.push_back((
+            Duration::from_secs_f64(t.at_secs),
+            GuiInput::TouchTap(t.x, t.y),
+        ));
+    }
+    for d in &drags {
+        let base = Duration::from_secs_f64(d.at_secs);
+        let step = Duration::from_millis(150);
+        scripted.push_back((base, GuiInput::TouchDown(d.x1, d.y1)));
+        for k in 1..=3 {
+            let f = k as f64 / 4.0;
+            let x = (d.x1 as f64 + (d.x2 as f64 - d.x1 as f64) * f).round() as u16;
+            let y = (d.y1 as f64 + (d.y2 as f64 - d.y1 as f64) * f).round() as u16;
+            scripted.push_back((base + step * k, GuiInput::TouchMove(x, y)));
+        }
+        scripted.push_back((base + step * 4, GuiInput::TouchUp));
+    }
+    // Sort by fire time (taps and drags interleave).
+    {
+        let mut v: Vec<(Duration, GuiInput)> = scripted.drain(..).collect();
+        v.sort_by_key(|(at, _)| *at);
+        scripted = v.into();
+    }
 
     let window = match event_loop.create_window(
         Window::default_attributes()
@@ -225,8 +363,14 @@ fn main() {
     let fb_shared = shared.clone();
     let screenshot_path_clone = screenshot_path.clone();
     let shared_clone = shared.clone();
+    let input_tx_in = input_sender.clone();
+    let control_stats_in = control_stats.clone();
+    // Pointer state for touch: last known cursor position (physical
+    // pixels) and whether the left button / a finger is down.
+    let mut cursor: (f64, f64) = (640.0, 400.0);
+    let mut pressed = false;
 
-    println!("gui: window open, presenting on new frames only (S = screenshot, Q = quit)");
+    println!("gui: window open, presenting on new frames only (R = reset, S = screenshot, Q = quit)");
     let r = event_loop.run(move |event, elwt| {
         match event {
             Event::UserEvent(()) => {
@@ -278,6 +422,88 @@ fn main() {
                 }
             }
             Event::WindowEvent {
+                event: WindowEvent::CursorMoved { position, .. },
+                ..
+            } => {
+                cursor = (position.x, position.y);
+                if pressed {
+                    let (gx, gy) = map_to_guest(&shared_clone, &window, position.x, position.y);
+                    if let Some(tx) = input_tx_in.as_ref() {
+                        send_input(tx, &control_stats_in, GuiInput::TouchMove(gx, gy));
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event:
+                    WindowEvent::MouseInput {
+                        button: MouseButton::Left,
+                        state,
+                        ..
+                    },
+                ..
+            } => match state {
+                ElementState::Pressed => {
+                    pressed = true;
+                    let (gx, gy) = map_to_guest(&shared_clone, &window, cursor.0, cursor.1);
+                    if let Some(tx) = input_tx_in.as_ref() {
+                        send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                    }
+                }
+                ElementState::Released => {
+                    if pressed {
+                        pressed = false;
+                        if let Some(tx) = input_tx_in.as_ref() {
+                            send_input(tx, &control_stats_in, GuiInput::TouchUp);
+                        }
+                    }
+                }
+            },
+            Event::WindowEvent {
+                event: WindowEvent::Touch(Touch { phase, location, .. }),
+                ..
+            } => {
+                let (gx, gy) = map_to_guest(&shared_clone, &window, location.x, location.y);
+                match phase {
+                    TouchPhase::Started => {
+                        pressed = true;
+                        cursor = (location.x, location.y);
+                        if let Some(tx) = input_tx_in.as_ref() {
+                            send_input(tx, &control_stats_in, GuiInput::TouchDown(gx, gy));
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        cursor = (location.x, location.y);
+                        if pressed {
+                            if let Some(tx) = input_tx_in.as_ref() {
+                                send_input(tx, &control_stats_in, GuiInput::TouchMove(gx, gy));
+                            }
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if pressed {
+                            pressed = false;
+                            if let Some(tx) = input_tx_in.as_ref() {
+                                send_input(tx, &control_stats_in, GuiInput::TouchUp);
+                            }
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(false),
+                ..
+            } => {
+                // Stuck-pressed safety: a release outside the window
+                // may never arrive — lift the finger so the guest is
+                // not left pressed.
+                if pressed {
+                    pressed = false;
+                    if let Some(tx) = input_tx_in.as_ref() {
+                        send_input(tx, &control_stats_in, GuiInput::TouchUp);
+                    }
+                }
+            }
+            Event::WindowEvent {
                 event:
                     WindowEvent::KeyboardInput {
                         event:
@@ -291,6 +517,17 @@ fn main() {
                 ..
             } => match code {
                 KeyCode::KeyQ => elwt.exit(),
+                KeyCode::KeyR => {
+                    // Guest reset over control-tcp (the emulator
+                    // process survives). This is the Phase 2 reset
+                    // key; a full child-process restart is Phase 4's
+                    // Reset button — see PHASE2.md.
+                    if let Some(tx) = input_tx_in.as_ref() {
+                        send_input(tx, &control_stats_in, GuiInput::Reset);
+                    } else {
+                        eprintln!("gui: reset unavailable (no control-tcp input thread)");
+                    }
+                }
                 KeyCode::KeyS => {
                     let path = if screenshot_path_clone.is_empty() {
                         "esp-emu-gui-screenshot.png".to_string()
@@ -306,6 +543,18 @@ fn main() {
                 ..
             } => elwt.exit(),
             Event::AboutToWait => {
+                // Fire due scripted taps/drags through the same input
+                // path a real pointer event uses.
+                while let Some((at, _)) = scripted.front() {
+                    if start.elapsed() >= *at {
+                        let (_, ev) = scripted.pop_front().unwrap();
+                        if let Some(tx) = input_tx_in.as_ref() {
+                            send_input(tx, &control_stats_in, ev);
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 if let Some(d) = run_deadline {
                     if Instant::now() >= d {
                         elwt.exit();
@@ -346,6 +595,9 @@ fn main() {
     // Shutdown: stop the IO thread, kill the emulator, report.
     stop.store(true, Ordering::SeqCst);
     let _ = io_handle.join();
+    if let Some(h) = input_handle {
+        let _ = h.join();
+    }
     match child.try_wait() {
         Ok(Some(status)) => println!("gui: emulator exited: {status}"),
         _ => {
@@ -377,6 +629,13 @@ fn main() {
         "gui:   user_events: {} redraws_requested: {}",
         user_events.load(Ordering::Relaxed),
         redraws.load(Ordering::Relaxed)
+    );
+    println!(
+        "gui:   input sent: {} acked: {} errors: {} dropped: {}",
+        control_stats.sent.load(Ordering::Relaxed),
+        control_stats.acked.load(Ordering::Relaxed),
+        control_stats.errors.load(Ordering::Relaxed),
+        control_stats.dropped.load(Ordering::Relaxed)
     );
     if recv == 0 {
         eprintln!("gui: no DSI frames arrived — check the emulator log {log_path}");
