@@ -18,8 +18,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// One input event for the emulated machine.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +34,46 @@ pub enum GuiInput {
     TouchTap(u16, u16),
     /// Guest reset (control-tcp `reset`; the emulator process survives).
     Reset,
+}
+
+/// A read-only query for the emulator, answered over the same
+/// control-tcp connection as the input events (the GUI thread sends
+/// these on a ~2 s poll; the input thread interleaves them between
+/// input events so a query can never jump the input queue).
+#[derive(Debug, Clone)]
+pub enum ControlQuery {
+    /// `part list` — refresh the part-name list.
+    PartList,
+    /// `part NAME state` — refresh one part's state line.
+    PartState(String),
+    /// `part clock` — emulated time, for the core-speed HUD.
+    Clock,
+}
+
+/// Part state shared with the GUI thread for the chrome's part list.
+pub struct PartInfo {
+    /// (part name, last `part NAME state` line, "" while unknown).
+    pub parts: Mutex<Vec<(String, String)>>,
+    /// Last `part clock` reading, emulated milliseconds.
+    pub clock_ms: AtomicU64,
+    /// Wall time of the last successful query round.
+    pub updated: Mutex<Instant>,
+}
+
+impl Default for PartInfo {
+    fn default() -> Self {
+        Self {
+            parts: Mutex::new(Vec::new()),
+            clock_ms: AtomicU64::new(0),
+            updated: Mutex::new(Instant::now()),
+        }
+    }
+}
+
+impl PartInfo {
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        self.parts.lock().unwrap().clone()
+    }
 }
 
 impl GuiInput {
@@ -61,6 +101,72 @@ pub struct ControlStats {
     pub errors: AtomicU64,
     /// Input events dropped because the channel was full.
     pub dropped: AtomicU64,
+    /// Queries answered (part list / part state / clock).
+    pub queries: AtomicU64,
+}
+
+/// One request/response round-trip on an open control-tcp stream.
+fn transact(
+    writer: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    line: &str,
+) -> std::io::Result<String> {
+    writer.write_all(line.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    let mut reply = String::new();
+    reader.read_line(&mut reply)?;
+    Ok(reply.trim().to_string())
+}
+
+/// Apply one query reply to the shared part info.
+fn apply_query(query: &ControlQuery, reply: &str, part_info: &PartInfo) {
+    match query {
+        ControlQuery::PartList => {
+            // `part list` answers `ok` plus the names; `ok` alone
+            // means no parts.
+            let names: Vec<(String, String)> = reply
+                .strip_prefix("ok")
+                .unwrap_or("")
+                .split_whitespace()
+                .map(|n| (n.to_string(), String::new()))
+                .collect();
+            let mut parts = part_info.parts.lock().unwrap();
+            // Keep state lines for parts that are still listed.
+            let mut next = Vec::new();
+            for (name, _) in names {
+                let old = parts
+                    .iter()
+                    .find(|(n, _)| n == &name)
+                    .map(|(_, s)| s.clone())
+                    .unwrap_or_default();
+                next.push((name, old));
+            }
+            *parts = next;
+        }
+        ControlQuery::PartState(name) => {
+            // `ok NAME=VALUE...`, `ok` alone (no state), or `err`.
+            let state = reply.strip_prefix("ok").unwrap_or(reply).trim();
+            let mut parts = part_info.parts.lock().unwrap();
+            if let Some(slot) = parts.iter_mut().find(|(n, _)| n == name) {
+                slot.1 = if state.is_empty() {
+                    "(no state)".to_string()
+                } else {
+                    state.to_string()
+                };
+            }
+        }
+        ControlQuery::Clock => {
+            // `ok MS` — emulated milliseconds.
+            if let Some(ms) = reply
+                .strip_prefix("ok")
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                part_info.clock_ms.store(ms, Ordering::Relaxed);
+            }
+        }
+    }
+    *part_info.updated.lock().unwrap() = Instant::now();
 }
 
 /// Send one input event, dropping it (and counting it) if the bounded
@@ -81,19 +187,28 @@ pub fn send_input(tx: &SyncSender<GuiInput>, stats: &ControlStats, ev: GuiInput)
 
 /// Connect to the emulator's control-tcp port and forward `GuiInput`
 /// events as command lines until `stop` is set or the channel closes.
-/// Runs on its own (input) thread; never touches the GUI. Reconnects
-/// once if the connection drops mid-run, then gives up with a message
-/// (a dead control channel means taps silently do nothing — say so
-/// loudly instead).
+/// Runs on its own (input) thread; never touches the GUI.
+///
+/// Reconnects without a cap while the GUI runs: a Phase 4 Reset
+/// kills and respawns the emulator on the same ports, and the
+/// control thread must come back with it (the old one-reconnect
+/// cap predates restart support and would strand the thread after
+/// a reset). A query round-trip runs between input events on the
+/// same connection; a query that times out (e.g. while the child
+/// is SIGSTOP-paused) is dropped and retried on the next poll.
 pub fn run_control(
     addr: &str,
     touch_part: &str,
     rx: Receiver<GuiInput>,
+    query_rx: Receiver<ControlQuery>,
+    part_info: Arc<PartInfo>,
     stop: Arc<AtomicBool>,
     stats: Arc<ControlStats>,
 ) {
-    let mut reconnects = 0;
     loop {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
         // Connect, waiting for an emulator still starting (50 x 0.1 s,
         // same pattern as the cosim client).
         let mut stream: Option<TcpStream> = None;
@@ -112,8 +227,12 @@ pub fn run_control(
         let stream = match stream {
             Some(s) => s,
             None => {
-                eprintln!("control: nothing listening at {addr}: is esp-emu running with --control-tcp?");
-                return;
+                // Emulator gone (e.g. mid-reset): wait and retry
+                // rather than giving up — the next spawn listens on
+                // the same port.
+                eprintln!("control: nothing listening at {addr}, retrying …");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
         };
         let _ = stream.set_nodelay(true);
@@ -134,21 +253,41 @@ pub fn run_control(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
+            // Answer one pending query first, if any — non-blocking,
+            // so input is never starved by the ~2 s poll.
+            if let Ok(query) = query_rx.try_recv() {
+                let line = match &query {
+                    ControlQuery::PartList => "part list".to_string(),
+                    ControlQuery::PartState(name) => format!("part {name} state"),
+                    ControlQuery::Clock => "part clock".to_string(),
+                };
+                match transact(&mut writer, &mut reader, &line) {
+                    Ok(rep) => {
+                        stats.sent.fetch_add(1, Ordering::Relaxed);
+                        stats.queries.fetch_add(1, Ordering::Relaxed);
+                        if rep.starts_with("ok") {
+                            stats.acked.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            stats.errors.fetch_add(1, Ordering::Relaxed);
+                            eprintln!("control: {line} -> {rep}");
+                        }
+                        apply_query(&query, &rep, &part_info);
+                    }
+                    Err(e) => {
+                        stats.errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("control: {line} failed: {e}");
+                        break; // drop out to reconnect
+                    }
+                }
+                continue;
+            }
             let ev = match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(ev) => ev,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             };
             let line = ev.command(touch_part);
-            let mut reply = String::new();
-            let outcome = (|| -> std::io::Result<String> {
-                writer.write_all(line.as_bytes())?;
-                writer.write_all(b"\n")?;
-                writer.flush()?;
-                reader.read_line(&mut reply)?;
-                Ok(reply.trim().to_string())
-            })();
-            match outcome {
+            match transact(&mut writer, &mut reader, &line) {
                 Ok(rep) => {
                     stats.sent.fetch_add(1, Ordering::Relaxed);
                     if rep.starts_with("ok") {
@@ -167,11 +306,10 @@ pub fn run_control(
             }
         }
 
-        reconnects += 1;
-        if reconnects > 1 || stop.load(Ordering::SeqCst) {
-            eprintln!("control: giving up on {addr} after {reconnects} reconnect(s)");
+        if stop.load(Ordering::SeqCst) {
             return;
         }
         eprintln!("control: reconnecting to {addr} …");
+        std::thread::sleep(Duration::from_millis(200));
     }
 }

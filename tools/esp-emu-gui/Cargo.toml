@@ -2,13 +2,24 @@
 name = "esp-emu-gui"
 version = "0.1.0"
 edition = "2021"
-description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp, with GT911 touch input over --control-tcp. Phase 2 of the native GUI plan."
+description = "Native Rust GUI for esp-emu: a winit + pixels window showing the emulated MIPI-DSI display, fed over --cosim-tcp, with GT911 touch input over --control-tcp and egui chrome (console, buttons, HUD, pickers). Phase 4 of the native GUI plan."
 license = "Apache-2.0"
 
 [dependencies]
 pixels = "0.17"
 winit = "0.30"
 png = "0.18"
+# egui 0.35 is the last line whose egui-wgpu uses wgpu 0.29 — the
+# same major pixels 0.17.2 uses (see Cargo.lock: wgpu 29.0.4).
+# egui 0.36+ moved to wgpu 30 and cannot share pixels' device.
+egui = "=0.35.0"
+egui-wgpu = "=0.35.0"
+egui-winit = "=0.35.0"
+# SIGSTOP/SIGCONT for the Pause/Resume button (child process).
+libc = "0.2"
+# Settings persistence (config.toml).
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
 
 [profile.release]
 lto = "fat"

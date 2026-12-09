@@ -153,6 +153,8 @@ pub struct CosimStats {
     pub format_events: AtomicU64,
     pub command_events: AtomicU64,
     pub dsi_bytes: AtomicU64,
+    /// Pixel format of the current DSI stream (1=RGB565, 2=BGR888).
+    pub format: AtomicU64,
 }
 
 /// Convert one RGB565 row-chunk into RGBA8, writing into `dst`.
@@ -321,14 +323,10 @@ pub fn run_cosim(
             for (en, _ew, ev) in decode(&v) {
                 match en {
                     1 => {
-                        stats
-                            .command_events
-                            .fetch_add(1, Ordering::Relaxed);
+                        stats.command_events.fetch_add(1, Ordering::Relaxed);
                     }
                     2 => {
-                        stats
-                            .format_events
-                            .fetch_add(1, Ordering::Relaxed);
+                        stats.format_events.fetch_add(1, Ordering::Relaxed);
                         let mut streaming = false;
                         let mut w = 0usize;
                         let mut h = 0usize;
@@ -351,6 +349,7 @@ pub fn run_cosim(
                             eprintln!("cosim: unknown pixel format {fmt}, stopping");
                             return;
                         }
+                        stats.format.store(fmt, Ordering::Relaxed);
                         if (w, h, new_bpp) != (width, height, bpp) {
                             width = w;
                             height = h;

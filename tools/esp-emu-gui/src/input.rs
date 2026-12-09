@@ -88,7 +88,10 @@ mod tests {
 
     #[test]
     fn mapping_identity_at_native_size() {
-        assert_eq!(window_to_guest(1195.0, 32.0, 1280.0, 800.0, 1280, 800), (1195, 32));
+        assert_eq!(
+            window_to_guest(1195.0, 32.0, 1280.0, 800.0, 1280, 800),
+            (1195, 32)
+        );
         assert_eq!(window_to_guest(0.0, 0.0, 1280.0, 800.0, 1280, 800), (0, 0));
         assert_eq!(
             window_to_guest(1279.0, 799.0, 1280.0, 800.0, 1280, 800),
@@ -100,15 +103,27 @@ mod tests {
     fn mapping_scales_with_window() {
         // Half-size window: the SOUND pill at guest (1195,32) sits at
         // window (597.5,16).
-        assert_eq!(window_to_guest(597.5, 16.0, 640.0, 400.0, 1280, 800), (1195, 32));
+        assert_eq!(
+            window_to_guest(597.5, 16.0, 640.0, 400.0, 1280, 800),
+            (1195, 32)
+        );
         // Double-size window.
-        assert_eq!(window_to_guest(2390.0, 64.0, 2560.0, 1600.0, 1280, 800), (1195, 32));
+        assert_eq!(
+            window_to_guest(2390.0, 64.0, 2560.0, 1600.0, 1280, 800),
+            (1195, 32)
+        );
     }
 
     #[test]
     fn mapping_clamps_outside() {
-        assert_eq!(window_to_guest(-5.0, 900.0, 1280.0, 800.0, 1280, 800), (0, 799));
-        assert_eq!(window_to_guest(2000.0, 32.0, 1280.0, 800.0, 1280, 800), (1279, 32));
+        assert_eq!(
+            window_to_guest(-5.0, 900.0, 1280.0, 800.0, 1280, 800),
+            (0, 799)
+        );
+        assert_eq!(
+            window_to_guest(2000.0, 32.0, 1280.0, 800.0, 1280, 800),
+            (1279, 32)
+        );
         assert_eq!(window_to_guest(10.0, 10.0, 0.0, 0.0, 1280, 800), (0, 0));
     }
 
@@ -122,7 +137,14 @@ mod tests {
                 at_secs: 25.0
             })
         );
-        assert_eq!(parse_tap("35,30@12.5"), Some(ScriptedTap { x: 35, y: 30, at_secs: 12.5 }));
+        assert_eq!(
+            parse_tap("35,30@12.5"),
+            Some(ScriptedTap {
+                x: 35,
+                y: 30,
+                at_secs: 12.5
+            })
+        );
         assert_eq!(parse_tap("1195,32"), None);
         assert_eq!(parse_tap("1195@25"), None);
         assert_eq!(parse_tap("x,32@25"), None);
