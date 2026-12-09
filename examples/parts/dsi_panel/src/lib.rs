@@ -314,7 +314,13 @@ impl DsiPanel {
         let height = self.height as usize;
         let rows = r.rows as usize;
         let y = r.y as usize;
-        if r.pixels.len() != rows * width * bpp || y >= height || rows == 0 {
+        // Length check in u64: on wasm32 (32-bit usize) a huge `rows`
+        // wraps `rows * width * bpp` to a small number and passes the
+        // check, and the slice indexing below then traps the part. The
+        // event source is the local core, but a malformed event must
+        // never kill the part.
+        let expected = r.rows as u64 * width as u64 * bpp as u64;
+        if expected != r.pixels.len() as u64 || y >= height || rows == 0 {
             return; // Malformed chunk: ignore rather than trap.
         }
         let rows = rows.min(height - y);
@@ -684,6 +690,22 @@ mod tests {
         // Unknown pixel format is ignored too.
         p.on_dsi_event(&format_event(320, 240, 99), 0);
         assert_eq!(p.dpi_format, DpiPixelFormat::Rgb565Le as i32);
+    }
+
+    #[test]
+    fn huge_rows_cannot_wrap_the_length_check() {
+        // On wasm32 a rows value of 2^26 with width 800 and bpp 2 wraps
+        // `rows * width * bpp` to exactly 0 in 32-bit arithmetic, so the
+        // old length check passed on an empty payload and the slice
+        // indexing below it trapped the part. The u64 check must reject
+        // it on every target, without panicking, leaving the frame
+        // untouched.
+        let mut p = configured();
+        feed_solid_rgb565(&mut p, 800, 480, 0x1234, 1);
+        let mut buf = vec![0u8; 4194312];
+        assert!(p.render_into(&mut buf) > 0, "first frame renders");
+        p.on_dsi_event(&rows_event(1, 0, 1 << 26, vec![]), 0);
+        assert_eq!(p.render_into(&mut buf), 0, "framebuffer must be untouched");
     }
 
     #[test]

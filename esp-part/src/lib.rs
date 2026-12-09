@@ -48,8 +48,9 @@ pub use proto::{
     bus_request, claim, dsi_event, emulator_message::Payload, AnalogClaim, AnalogDrive, AnalogWave, BusOp,
     BusReply, BusRequest, CamFrame, Claim, CsiClaim, CsiFormat, DpiFormat, DpiPixelFormat, DpiRows, DsiClaim,
     DsiCommand, DsiEvent, DvpClaim, DvpFormat, EmulatorMessage, EnClaim, EnDrive, GpioClaim, GpioDrive,
-    GpioEdges, I2cClaim, I2cTransaction, I2sClaim, I2sFormat, I2sIn, I2sOut, PartConfig, PartState, PulseDrive,
-    PwmState, Register, SpiClaim, SpiTransfer, UartClaim, UartRx, UartTx, VideoFormat,
+    GpioEdges, I2cClaim, I2cTransaction, I2sClaim, I2sFormat, I2sIn, I2sOut, LcdClaim, LcdEvent, lcd_event,
+    PartConfig, PartState, PulseDrive, PwmState, Register, SpiClaim, SpiTransfer, UartClaim, UartRx, UartTx,
+    VideoFormat,
 };
 pub use proto::{CanFrame, TwaiBus, TwaiClaim, TwaiRx, TwaiTx};
 
@@ -58,13 +59,13 @@ pub mod prelude {
     pub use crate::proto::{
         bus_request, claim, dsi_event, BusOp, BusReply, BusRequest, Claim, CsiFormat, DpiFormat, DpiPixelFormat,
         DpiRows, DsiClaim, DsiCommand, DsiEvent, DvpFormat, EmulatorMessage, GpioClaim, GpioDrive, I2cClaim,
-        I2cTransaction, I2sClaim, I2sFormat, PartConfig, PwmState, Register, SpiClaim, SpiTransfer, UartClaim,
-        VideoFormat,
+        I2cTransaction, I2sClaim, I2sFormat, LcdClaim, LcdEvent, lcd_event, PartConfig, PwmState, Register,
+        SpiClaim, SpiTransfer, UartClaim, VideoFormat,
     };
     pub use crate::proto::{CanFrame, TwaiBus};
     pub use crate::{can_bus, can_send};
     pub use crate::{
-        analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, play, reads_edges,
+        analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, lcd, play, reads_edges,
         reads_pwm, samples, serial, set_value, transmit, watches, wave, Device, State,
     };
 }
@@ -175,6 +176,19 @@ pub fn dsi(virtual_channel: u32) -> Claim {
     Claim { what: Some(claim::What::Dsi(DsiClaim { virtual_channel })) }
 }
 
+/// The claim to be the RGB LCD panel on the LCD_CAM host.
+///
+/// The chip has one LCD_CAM host, and the firmware routes its signals to
+/// GPIO pins through the GPIO matrix, so the claim names no pads: the host
+/// resolves the panel from the LCD_CAM peripheral's own configuration and
+/// routing. A part that claims it must be exported with
+/// `buffer >= 131072` or the host refuses it at load, as for a DSI panel.
+/// (CrowPanel RGB panel: the LCD_CAM video stream reaches the part as
+/// `LcdEvent`; a host that does not model the stream yet sends nothing.)
+pub fn lcd() -> Claim {
+    Claim { what: Some(claim::What::Lcd(LcdClaim {})) }
+}
+
 /// The component a part models. Each method is one call of
 /// `proto/PART_ABI.md`, with the bytes already decoded; the ones a device
 /// has no use for are left at their defaults.
@@ -198,7 +212,9 @@ pub trait Device: Default {
     /// implements [`on_en`](Self::on_en), claims an I2S data pad
     /// ([`i2s`]) and implements [`on_i2s_format`](Self::on_i2s_format) and, if
     /// it listens, [`on_i2s_out`](Self::on_i2s_out), or claims a DSI panel
-    /// ([`dsi`]) and implements [`on_dsi_event`](Self::on_dsi_event).
+    /// ([`dsi`]) and implements [`on_dsi_event`](Self::on_dsi_event), or
+    /// claims an RGB LCD panel ([`lcd`]) and implements
+    /// [`on_lcd_event`](Self::on_lcd_event).
     /// Left `false`, `part_on_message` decodes nothing, which keeps the
     /// message decoder out of a part that is sent no messages.
     const ON_MESSAGE: bool = false;
@@ -306,6 +322,11 @@ pub trait Device: Default {
     /// channel it claimed: a `DsiCommand`, a `DpiFormat`, or `DpiRows`.
     /// (Phase 0 spike / Phase 1 scaffolding for the virtual DSI display.)
     fn on_dsi_event(&mut self, _event: &DsiEvent, _at_ns: u64) {}
+
+    /// What the LCD_CAM host ([`lcd`]) sends the panel it claimed: a
+    /// `DpiFormat`, or `DpiRows`. (CrowPanel RGB panel: the LCD_CAM video
+    /// stream, in the same `DpiFormat` / `DpiRows` shape a DSI panel gets.)
+    fn on_lcd_event(&mut self, _event: &LcdEvent, _at_ns: u64) {}
 
     /// Somebody interacted with the part: `"press"`, `"warmer"`,
     /// `"set:temperature=30.5"` ([`set_value`]). The names are the part's
@@ -1093,6 +1114,7 @@ impl<D: Device, const N: usize> Part<D, N> {
             Some(Payload::DvpFormat(f)) => self.device.on_dvp_format(&f, msg.sim_time_ns),
             Some(Payload::CsiFormat(f)) => self.device.on_csi_format(&f, msg.sim_time_ns),
             Some(Payload::DsiEvent(e)) => self.device.on_dsi_event(&e, msg.sim_time_ns),
+            Some(Payload::LcdEvent(e)) => self.device.on_lcd_event(&e, msg.sim_time_ns),
             Some(Payload::TwaiBus(bus)) => self.device.on_can_bus(&bus),
             Some(Payload::TwaiTx(tx)) => {
                 if let Some(frame) = tx.frame.as_ref() {
@@ -1954,6 +1976,60 @@ mod tests {
             part.on_message(n);
         }
         assert_eq!((part.device.formats, part.device.rows, part.device.commands), (1, 1, 1));
+    }
+
+    #[test]
+    fn an_rgb_lcd_panel_is_told_its_events() {
+        // CrowPanel RGB panel: the LCD claim + dispatch, done early, the
+        // same spike shape as the DSI one above. An LCD stream carries no
+        // commands (an RGB panel has no command channel), so only the
+        // format and the rows are counted.
+        #[derive(Default)]
+        struct Probe {
+            formats: u64,
+            rows: u64,
+        }
+        impl Device for Probe {
+            const NAME: &'static str = "lcd-probe";
+            const ON_MESSAGE: bool = true;
+            fn configure(&mut self, _: &PartConfig) {}
+            fn claims(&self) -> Vec<Claim> {
+                vec![lcd()]
+            }
+            fn on_lcd_event(&mut self, event: &LcdEvent, _at_ns: u64) {
+                match &event.what {
+                    Some(lcd_event::What::Format(_)) => self.formats += 1,
+                    Some(lcd_event::What::Rows(_)) => self.rows += 1,
+                    None => {}
+                }
+            }
+        }
+        let mut part = Part::<Probe, 131072>::default();
+        let n = part.register() as usize;
+        let reg = Register::decode(&part.buffer[..n]).unwrap();
+        assert_eq!(reg.claims, [Claim { what: Some(claim::What::Lcd(LcdClaim {})) }]);
+        for (t, what) in [
+            (
+                5,
+                lcd_event::What::Format(DpiFormat {
+                    streaming: true,
+                    width: 800,
+                    height: 480,
+                    format: DpiPixelFormat::Rgb565Le as i32,
+                }),
+            ),
+            (
+                6,
+                lcd_event::What::Rows(DpiRows { frame: 1, y: 0, rows: 2, pixels: vec![0; 3200] }),
+            ),
+        ] {
+            let n = part.write(&EmulatorMessage {
+                sim_time_ns: t,
+                payload: Some(Payload::LcdEvent(LcdEvent { what: Some(what) })),
+            });
+            part.on_message(n);
+        }
+        assert_eq!((part.device.formats, part.device.rows), (1, 1));
     }
 
     #[test]
