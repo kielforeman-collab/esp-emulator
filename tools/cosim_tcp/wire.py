@@ -535,6 +535,24 @@ def dsi_event(payload):
     return None
 
 
+def lcd_event(payload):
+    """What a frame's LcdEvent carries, or None when it is not one:
+    ("format", streaming, width, height, format) or
+    ("rows", frame, y, rows, pixels). No command variant: an RGB panel
+    has no command channel."""
+    e = message(payload).get(52)                                      # EmulatorMessage.lcd_event
+    if e is None:
+        return None
+    e = decode(e)
+    if 2 in e:
+        f = decode(e[2])
+        return "format", bool(f.get(1, 0)), f.get(2, 0), f.get(3, 0), f.get(4, 0)
+    if 3 in e:
+        r = decode(e[3])
+        return "rows", r.get(1, 0), r.get(2, 0), r.get(3, 0), r.get(4, b"")
+    return None
+
+
 def accepted(ack):
     """Whether a RegisterAck took the registration, and its reason if not."""
     a = decode(decode(ack or b"").get(5, b""))
@@ -603,6 +621,7 @@ EVENTS = [
     ("csi_format", csi_format, False),
     ("en", en_level, True),
     ("dsi", dsi_event, False),
+    ("lcd", lcd_event, False),
     ("twai_bus", twai_bus, False),
     ("twai_frame", twai_tx, True),
 ]

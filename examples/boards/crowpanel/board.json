@@ -1,0 +1,1 @@
+{"parts": {"display": {"module": "rgb_panel.wasm", "pins": {"BL": 2, "VSYNC": 40}}, "touch": {"module": "gt911.wasm", "pins": {"SCL": 20, "SDA": 19}}}}

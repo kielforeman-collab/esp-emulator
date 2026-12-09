@@ -53,6 +53,7 @@ an IR remote.
 | OV5647 | a camera sensor on ESP32-P4's MIPI CSI link | [part](../../examples/parts/ov5647), [board](../../examples/boards/camera-p4/README.md) |
 | CO5300, CST9220, BQ27220 | the colour touch screen and the battery gauge of an ESP-Mosaico (ESP32-S31): a 480 x 480 AMOLED on QSPI read back through `part_render`, its touch panel and a fuel gauge on I2C | [screen](../../examples/parts/co5300), [touch](../../examples/parts/cst9220), [gauge](../../examples/parts/bq27220), [board](../../examples/boards/mosaico/README.md) |
 | DSI panel | a MIPI-DSI display on ESP32-P4 (1280 x 800 RGB565 by default), read back through `part_render` in one call | [part](../../examples/parts/dsi_panel), [board](../../examples/boards/dsi/README.md) |
+| RGB LCD panel | a parallel-RGB LCD display on ESP32-S3's LCD_CAM host (800 x 480 RGB565 by default — the Elecrow CrowPanel), read back through `part_render` in one call | [part](../../examples/parts/rgb_panel), [board](../../examples/boards/crowpanel/README.md) |
 | GT911 touch | a GT911 capacitive touch controller on I2C (0x5D default, 0x14 alternate), read by the firmware's status/point poll | [part](../../examples/parts/gt911) |
 | Mosaico interaction module | a plug-in module found by its identity EEPROM, with two touch keys, a motion sensor and a light sensor | [part](../../examples/parts/mosaico_interact), [board](../../examples/boards/mosaico/README.md) |
 | ES8311, BMI270 | the audio codec and the motion sensor of an ESP-Mosaico: a speaker and a microphone on one I2S port, played and fed through `--part-wav` and `--part-wav-in`, and an accelerometer and gyroscope somebody tilts and shakes | [codec](../../examples/parts/es8311), [motion sensor](../../examples/parts/bmi270), [board](../../examples/boards/mosaico/README.md) |
@@ -487,6 +488,39 @@ frame for a late-attaching viewer. One consumer per virtual channel: do not
 run `dsi-view` on VC 0 at the same time as this board. The
 [DSI board](../../examples/boards/dsi/README.md) runs
 [`dsi_panel`](../../examples/parts/dsi_panel/README.md).
+
+### Wire an RGB LCD panel part
+
+A parallel-RGB LCD panel on the ESP32-S3's LCD_CAM host needs no data
+pins at all: the firmware routes PCLK, HSYNC, VSYNC, DE and the data bus
+to GPIO pins through the GPIO matrix, and the panel takes its size and
+pixel format from the firmware's `DpiFormat` once the firmware starts
+streaming:
+
+```json
+"display": { "module": "rgb_panel.wasm", "pins": { "BL": 2, "VSYNC": 40 } }
+```
+
+Settings in `pins` are only the pre-boot hint, for a firmware that has not
+streamed yet: `W` / `H` (defaults 800 / 480), `FORMAT` (`1` = RGB565_LE,
+`2` = BGR888, default 1), `BL`, the backlight GPIO (default 2 — low
+renders opaque black), and `VSYNC` (default 40 — rising edges are
+counted as `vsync_frames` in `part display state`). The part defaults to
+backlight on, so a firmware that never drives BL shows its picture as
+soon as the first frame lands. `part display render` returns one band per
+call — an 8-byte header (`first_row`, `row_count`, `width`, `height`)
+followed by `row_count * width * 4` RGBA bytes — a full 800 x 480 screen
+in one call, then nothing while still; `part display input redraw`
+re-emits the static frame for a late-attaching viewer. One consumer per
+LCD_CAM host. The [CrowPanel board](../../examples/boards/crowpanel/README.md)
+runs [`rgb_panel`](../../examples/parts/rgb_panel/README.md) with the
+GT911 touch part on SDA 19 / SCL 20.
+
+> **Core gap (2026-12-09):** the emulator core does not yet emit
+> `LcdEvent`s, so this part shows only its pre-boot hint until the core
+> gains an LCD_CAM frame emitter. The part, the `LcdClaim` / `LcdEvent`
+> protocol and the `esp-part` hook are staged and ready; the board needs
+> no change when the emitter lands.
 
 ### Wire a GT911 touch part
 
