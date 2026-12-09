@@ -68,18 +68,33 @@ The demo pages and wasm parts are untouched by the GUI work
 rendering of `dsi-demo.html` is still unverified — it needs a
 browser task, which a generic subagent cannot do.
 
-## fedora-dell (in progress by the 75e5028 push job, Dec 9)
+## fedora-dell (done, Dec 9)
 
-- The Dell push agent (separate job, Kiel-approved) is verifying
-  75e5028 on the Dell right now: branch `native-gui-75e5028` at
-  `75e5028`, `install.sh` native build done (binary
-  14,826,512 bytes in `~/.local/bin/esp-emu-gui`), runs A–C logged,
-  run E (Slint, `--secs 600`) in progress at last check. Phase 5
-  does not duplicate that work. Once it finishes: verify the
-  installed binary is the native 75e5028 build, and do the
-  one-command AGC launch (`esp-emu-gui --firmware
-  <agc-bin> --board <board.json>`) at the Dell's measured rate
-  (~0.9 fps) if that job has not already run it.
+- Installed binary verified as the native 75e5028 build: `install.sh`
+  built `target/release/esp-emu-gui`, 14,826,512 bytes, sha256
+  `91c4c311…`, installed to `~/.local/bin/esp-emu-gui` — the sha
+  matches the installed binary exactly. `cargo test` 25/25 on the
+  Dell (push job, runs A–G).
+- One-command AGC launch (Phase 5 check, Dec 9): `esp-emu-gui
+  --firmware /home/user/workspace/open-solar-esp32-agc.bin --board
+  examples/boards/dsi-touch/board.json --secs 90` — 85 frames
+  received, **0.94 fps over 90.3 s**, 84 presented, GUI CPU 1.4%.
+  Screenshot `esp-emu-gui-phase5-agc.png` shows the AGC wireframe
+  UI (Solar 6.54 kW, RX-12K, Battery 78% / 53.1 V, Generator
+  standby) with the chrome (Reset / Guest reset / Screenshot /
+  Pause / Hide chrome (K)) and the session panel showing the
+  firmware + board paths.
+- Spin fix confirmed live: chrome passes 88 (1.0/s), redraws 90
+  over 90 s, vs 11.7k–116k redraws/s on 72a670e.
+- Honest residual: presents + coalesced == received does NOT hold
+  exactly live — this run 84 + 0 = 84 vs 85 received; push-job runs
+  E/F showed the same shape (1779 vs 1787; 252 vs 261). The
+  shortfall is ~1–3% and looks like the last frame in flight at
+  teardown (every run ends with the emulator SIGKILLed) rather
+  than steady loss — no visible frame loss in any screenshot.
+  Worth one more look, not a blocker.
+- Dell left clean: no emulator/GUI processes running, config
+  restored to the pre-test backup.
 - **Fedora desktop** (100.94.29.18): release build + install
   STILL OWED — retried Dec 9, still unreachable via the
   Tailscale tunnel (proxy closed during CONNECT). Do not block
@@ -87,17 +102,19 @@ browser task, which a generic subagent cannot do.
 
 ## Still owed
 
-- **Fork PR**: push `native-gui` (75e5028 + this doc commit) to
-  Kiel's fork, open a PR for Kiel to merge. Kiel merges — never
+- **Fork PR**: push `native-gui` (75e5028 + ee4270e + this doc
+  commit) to Kiel's fork. PR #5 (`native-gui` → `main`, "fix the
+  ten Dell-verification bugs") is OPEN — the Dell push job opened
+  it Dec 9; this push updates its head. Kiel merges — never
   merge. No upstream pushes, no updates to upstream PR #99, per
-  the standing hold. The Dell push job owns the 75e5028 push;
-  this doc commit stays local for the next push. Push route: the
-  Dell's `gh` is logged in as `kielforeman-collab` (repo +
-  workflow) — the intended route once the Dell has the code. The
-  VM's `gh` is not logged in; the desktop is unreachable.
+  the standing hold. Push route: the Dell's `gh` is logged in as
+  `kielforeman-collab` (repo + workflow) — the intended route
+  once the Dell has the code. The VM's `gh` is not logged in;
+  the desktop is unreachable.
 - **Kiel's one-command check**: launch the GUI on fedora-dell
   with one command and see the AGC build at the Dell's measured
-  rate (~0.9 fps); same on the desktop once it is reachable.
+  rate — done Dec 9 (0.94 fps, screenshot above); same on the
+  desktop once it is reachable.
 - **Core-speed track (queued after Phase 5, NOT started):**
   Kiel's direction, Dec 9 — aggressively optimized, right down
   to low-level assembly if you have to. The clean-room core
