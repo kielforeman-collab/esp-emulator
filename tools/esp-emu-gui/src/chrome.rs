@@ -25,7 +25,8 @@
 use crate::settings::{BindingAction, Scaling, Settings};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// The emulator child's stdout/stderr, teed live from the reader
 /// threads in main.rs. Capped at 1000 lines; old lines drop off the
@@ -60,6 +61,13 @@ impl ConsoleLog {
     /// True if lines arrived since the last call (consumes the flag).
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::SeqCst)
+    }
+
+    /// Peek at the flag without consuming it: the RedrawRequested
+    /// guard uses this, so the chrome pass below can still consume
+    /// the flag when it refreshes its cached lines.
+    pub fn dirty(&self) -> bool {
+        self.dirty.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> Vec<String> {
@@ -144,6 +152,13 @@ pub struct Chrome {
     /// True after the scaling choice changed — main.rs applies it
     /// to `pixels` (mode + surface resize) after the frame.
     scaling_dirty: bool,
+    /// Earliest instant egui asked for a repaint by, via the
+    /// repaint callback. main.rs wakes for it in AboutToWait
+    /// instead of redrawing immediately: `has_requested_repaint`
+    /// stays true while a delayed repaint (cursor blink,
+    /// animation) is pending, so an immediate redraw on that flag
+    /// spins the loop while a text field has focus.
+    repaint_deadline: Arc<Mutex<Option<Instant>>>,
 }
 
 /// What one chrome frame produces for the present path.
@@ -174,6 +189,17 @@ impl Chrome {
             pixels.surface_texture_format(),
             egui_wgpu::RendererOptions::default(),
         );
+        // egui's repaint requests carry a delay (0 = now, e.g.
+        // the settle repaint after a pass; >0 = cursor blink,
+        // tooltip, animation). Record the earliest deadline so
+        // main.rs can sleep until it instead of busy-redrawing.
+        let repaint_deadline = Arc::new(Mutex::new(None::<Instant>));
+        let deadline_in = repaint_deadline.clone();
+        ctx.set_request_repaint_callback(move |info| {
+            if let Ok(mut d) = deadline_in.lock() {
+                *d = Some(Instant::now() + info.delay);
+            }
+        });
         Self {
             ctx,
             state,
@@ -187,6 +213,7 @@ impl Chrome {
             capturing: None,
             settings_dirty: false,
             scaling_dirty: false,
+            repaint_deadline,
         }
     }
 
@@ -205,6 +232,13 @@ impl Chrome {
     /// True when egui asked for a repaint since the last pass.
     pub fn needs_repaint(&self) -> bool {
         self.ctx.has_requested_repaint()
+    }
+
+    /// Take the earliest pending repaint deadline, if egui asked
+    /// for one since the last call (consumes it). main.rs merges
+    /// it into its AboutToWait wake time.
+    pub fn take_repaint_deadline(&self) -> Option<Instant> {
+        self.repaint_deadline.lock().ok().and_then(|mut d| d.take())
     }
 
     /// True when the scaling choice changed since the last call
@@ -300,7 +334,7 @@ impl Chrome {
             // and part states.
             egui::Panel::left("chrome-session")
                 .resizable(true)
-                .default_size(280.0)
+                .default_size(320.0)
                 .show(ui, |ui| {
                     ui.heading("Session");
                     ui.label("Firmware (.bin):");
@@ -360,7 +394,7 @@ impl Chrome {
                                 self.scaling_dirty = true;
                                 self.settings_dirty = true;
                             }
-                            ui.label("Key bindings (click Rebind, then press a key; Esc cancels):");
+                            ui.label("Key bindings (click to rebind; Esc cancels):");
                             for action in BindingAction::all() {
                                 ui.horizontal(|ui| {
                                     ui.label(action.label());
@@ -425,6 +459,12 @@ impl Chrome {
                     });
                     let filter = self.filter.to_lowercase();
                     let lines = console.snapshot();
+                    // The pass just showed the current lines: clear
+                    // the flag the RedrawRequested guard peeks at,
+                    // so a quiet console stops requesting redraws.
+                    // (A line arriving after the snapshot re-sets
+                    // it; the next pass picks it up.)
+                    let _ = console.take_dirty();
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
