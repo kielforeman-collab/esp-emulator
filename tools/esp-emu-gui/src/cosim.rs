@@ -147,7 +147,8 @@ fn read_exact(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
 /// Counters shared with the GUI thread for the fps HUD / summary.
 #[derive(Default)]
 pub struct CosimStats {
-    /// Distinct `DpiRows.frame` values seen.
+    /// Content frames published to the GUI (on completion, or
+    /// partial when the next frame starts / on shutdown).
     pub frames: AtomicU64,
     pub rows_events: AtomicU64,
     pub format_events: AtomicU64,
@@ -181,6 +182,130 @@ fn bgr888_to_rgba(src: &[u8], dst: &mut [u8]) {
         dst[o + 1] = px[1];
         dst[o + 2] = px[0];
         dst[o + 3] = 255;
+    }
+}
+
+/// Assembles `DpiRows` chunks into complete frames (audit M2).
+///
+/// The old inline logic published a frame only when the *next*
+/// frame's first rows arrived — a systematic one-frame lag
+/// (~1 s at 1 fps), the first frame held until frame 2, and a
+/// stale pre-reset frame published after a guest reset. This
+/// assembler publishes as soon as every row of the current
+/// frame has been covered, and falls back to publishing the
+/// partial frame when the next frame starts (or on shutdown)
+/// so partial frames are still shown exactly once.
+struct FrameAssembler {
+    width: usize,
+    height: usize,
+    bpp: usize,
+    work: Vec<u8>,
+    covered: Vec<bool>,
+    covered_rows: usize,
+    current: Option<u64>,
+    published: bool,
+}
+
+impl FrameAssembler {
+    fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            bpp: 0,
+            work: Vec::new(),
+            covered: Vec::new(),
+            covered_rows: 0,
+            current: None,
+            published: false,
+        }
+    }
+
+    /// Adopt a new geometry; returns the blank frame to publish
+    /// so the GUI resizes its buffer. Any in-progress frame of
+    /// the old geometry is dropped, never published stale.
+    fn set_geometry(&mut self, width: usize, height: usize, bpp: usize) -> Frame {
+        self.width = width;
+        self.height = height;
+        self.bpp = bpp;
+        self.work = vec![0u8; width * height * 4];
+        self.covered = vec![false; height];
+        self.covered_rows = 0;
+        self.current = None;
+        self.published = false;
+        Frame {
+            width: width as u32,
+            height: height as u32,
+            rgba: self.work.clone(),
+            content: false,
+        }
+    }
+
+    fn snapshot(&self) -> Frame {
+        Frame {
+            width: self.width as u32,
+            height: self.height as u32,
+            rgba: self.work.clone(),
+            content: true,
+        }
+    }
+
+    fn start_frame(&mut self, fno: u64) {
+        self.current = Some(fno);
+        self.published = false;
+        self.covered.iter_mut().for_each(|c| *c = false);
+        self.covered_rows = 0;
+    }
+
+    /// Apply one `DpiRows` chunk. Returns the frames to publish
+    /// now: a completed current frame, and/or the previous
+    /// frame if it never completed before this one started.
+    fn apply_rows(&mut self, fno: u64, y: usize, rows: usize, pixels: &[u8]) -> Vec<Frame> {
+        let mut out = Vec::new();
+        if self.current != Some(fno) {
+            if self.current.is_some() && !self.published && self.width > 0 {
+                out.push(self.snapshot());
+            }
+            self.start_frame(fno);
+        }
+        if self.width > 0 && !pixels.is_empty() {
+            let row_bytes = self.width * 4;
+            let src_need = rows.saturating_mul(self.width).saturating_mul(self.bpp);
+            let in_bounds = y.checked_add(rows).is_some_and(|end| end <= self.height)
+                && pixels.len() >= src_need;
+            if in_bounds {
+                let at = y * row_bytes;
+                let need = rows * row_bytes;
+                match self.bpp {
+                    2 => rgb565_to_rgba(&pixels[..src_need], &mut self.work[at..at + need]),
+                    3 => bgr888_to_rgba(&pixels[..src_need], &mut self.work[at..at + need]),
+                    _ => {}
+                }
+                if self.bpp == 2 || self.bpp == 3 {
+                    for row in y..y + rows {
+                        if !self.covered[row] {
+                            self.covered[row] = true;
+                            self.covered_rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.published && self.height > 0 && self.covered_rows >= self.height {
+            self.published = true;
+            out.push(self.snapshot());
+        }
+        out
+    }
+
+    /// The in-progress frame if it was never published (shutdown
+    /// path), so the final screenshot shows the latest content.
+    fn take_unpublished(&mut self) -> Option<Frame> {
+        if self.current.is_some() && !self.published && self.width > 0 {
+            self.published = true;
+            Some(self.snapshot())
+        } else {
+            None
+        }
     }
 }
 
@@ -283,9 +408,7 @@ pub fn run_cosim(
     let mut width = 0usize;
     let mut height = 0usize;
     let mut bpp = 0usize;
-    let mut work: Vec<u8> = Vec::new(); // working RGBA buffer
-    let mut last_frame: u64 = 0;
-    let mut have_frame = false;
+    let mut assembler = FrameAssembler::new();
 
     while !stop.load(Ordering::SeqCst) {
         let head = match read_exact(&mut stream, 4) {
@@ -354,15 +477,10 @@ pub fn run_cosim(
                             width = w;
                             height = h;
                             bpp = new_bpp;
-                            work = vec![0u8; width * height * 4];
                             // Publish the blank frame of the new
                             // geometry so the GUI resizes its buffer.
-                            shared.publish(Arc::new(Frame {
-                                width: width as u32,
-                                height: height as u32,
-                                rgba: work.clone(),
-                                content: false,
-                            }));
+                            let blank = assembler.set_geometry(width, height, bpp);
+                            shared.publish(Arc::new(blank));
                             let _ = proxy.send_event(());
                         }
                         eprintln!(
@@ -389,38 +507,12 @@ pub fn run_cosim(
                                 _ => {}
                             }
                         }
-                        if have_frame && fno != last_frame {
-                            // Previous frame is complete: publish it.
+                        // Publish on completion (all rows covered),
+                        // not on next-frame arrival (audit M2).
+                        for frame in assembler.apply_rows(fno, y, rows, &pixels) {
                             stats.frames.fetch_add(1, Ordering::Relaxed);
-                            shared.publish(Arc::new(Frame {
-                                width: width as u32,
-                                height: height as u32,
-                                rgba: work.clone(),
-                                content: true,
-                            }));
+                            shared.publish(Arc::new(frame));
                             let _ = proxy.send_event(());
-                        }
-                        last_frame = fno;
-                        have_frame = true;
-                        // Apply rows to the working buffer.
-                        if width > 0 && !pixels.is_empty() {
-                            let row_bytes = width * 4;
-                            let at = y * row_bytes;
-                            let need = rows * row_bytes;
-                            let src_need = rows * width * bpp;
-                            if at + need <= work.len() && pixels.len() >= src_need {
-                                match bpp {
-                                    2 => rgb565_to_rgba(
-                                        &pixels[..src_need],
-                                        &mut work[at..at + need],
-                                    ),
-                                    3 => bgr888_to_rgba(
-                                        &pixels[..src_need],
-                                        &mut work[at..at + need],
-                                    ),
-                                    _ => {}
-                                }
-                            }
                         }
                     }
                     _ => {}
@@ -430,15 +522,84 @@ pub fn run_cosim(
     }
 
     // Publish the in-progress frame on shutdown so the final
-    // screenshot shows the latest content.
-    if have_frame && width > 0 {
-        shared.publish(Arc::new(Frame {
-            width: width as u32,
-            height: height as u32,
-            rgba: work,
-            content: true,
-        }));
+    // screenshot shows the latest content. Counted in `frames`
+    // like every other publish, so received/presents accounting
+    // stays closed.
+    if let Some(frame) = assembler.take_unpublished() {
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+        shared.publish(Arc::new(frame));
         let _ = proxy.send_event(());
     }
     eprintln!("cosim: io thread exiting");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RGB565 chunk for a 2-wide panel: `rows` rows of one colour.
+    fn chunk(rows: usize, v: u16) -> Vec<u8> {
+        v.to_le_bytes().repeat(rows * 2)
+    }
+
+    fn assembler() -> FrameAssembler {
+        let mut a = FrameAssembler::new();
+        let blank = a.set_geometry(2, 4, 2);
+        assert!(!blank.content);
+        a
+    }
+
+    #[test]
+    fn publishes_on_completion_not_next_frame() {
+        // Audit M2: the frame must come out when its last rows
+        // land, without waiting for frame 2 to start.
+        let mut a = assembler();
+        assert!(a.apply_rows(1, 0, 2, &chunk(2, 0xffff)).is_empty());
+        let out = a.apply_rows(1, 2, 2, &chunk(2, 0xffff));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].content);
+        assert_eq!(&out[0].rgba[..4], &[255, 255, 255, 255]);
+        // Frame 2 starting must not republish frame 1.
+        assert!(a.apply_rows(2, 0, 2, &chunk(2, 0x0000)).is_empty());
+        // And shutdown has nothing unpublished for frame 1; the
+        // partial frame 2 comes out once.
+        assert!(a.take_unpublished().is_some());
+        assert!(a.take_unpublished().is_none());
+    }
+
+    #[test]
+    fn partial_frame_published_once_when_next_starts() {
+        let mut a = assembler();
+        assert!(a.apply_rows(1, 0, 2, &chunk(2, 0xffff)).is_empty());
+        // Frame 2 starts before frame 1 completed: frame 1 is
+        // published (partial), exactly once.
+        let out = a.apply_rows(2, 0, 4, &chunk(4, 0x0000));
+        assert_eq!(out.len(), 2);
+        assert_eq!(&out[0].rgba[..4], &[255, 255, 255, 255]);
+        assert_eq!(&out[1].rgba[..4], &[0, 0, 0, 255]);
+        assert!(a.take_unpublished().is_none());
+    }
+
+    #[test]
+    fn reset_numbering_and_geometry_change_drop_stale() {
+        let mut a = assembler();
+        // Complete frame 7, then a reset restarts numbering at 1:
+        // the completed frame is not republished.
+        assert_eq!(a.apply_rows(7, 0, 4, &chunk(4, 0xffff)).len(), 1);
+        assert!(a.apply_rows(1, 0, 2, &chunk(2, 0x0000)).is_empty());
+        // Geometry change drops the partial frame entirely.
+        let blank = a.set_geometry(2, 2, 2);
+        assert!(!blank.content);
+        assert!(a.take_unpublished().is_none());
+        assert_eq!(a.apply_rows(1, 0, 2, &chunk(2, 0xffff)).len(), 1);
+    }
+
+    #[test]
+    fn out_of_bounds_rows_do_not_complete_frame() {
+        let mut a = assembler();
+        // y+rows past the panel height: rejected, no coverage.
+        assert!(a.apply_rows(1, 3, 2, &chunk(2, 0xffff)).is_empty());
+        assert!(a.apply_rows(1, 0, 3, &chunk(3, 0xffff)).is_empty());
+        assert_eq!(a.apply_rows(1, 3, 1, &chunk(1, 0xffff)).len(), 1);
+    }
 }
