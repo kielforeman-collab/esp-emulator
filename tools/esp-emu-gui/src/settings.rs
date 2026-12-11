@@ -239,8 +239,16 @@ impl KeyBindings {
         short_key_name(self.name(action))
     }
 
-    pub fn set(&mut self, action: BindingAction, code: KeyCode) {
+    /// Bind `action` to `code`. Returns false — leaving the
+    /// binding unchanged — when `code` is not in `KEY_TABLE`
+    /// (audit M3: the old code stored any key's name, `get`
+    /// then silently fell back to the default, and the panel
+    /// showed a binding that did nothing).
+    pub fn set(&mut self, action: BindingAction, code: KeyCode) -> bool {
         let name = format!("{code:?}");
+        if parse_keycode(&name).is_none() {
+            return false;
+        }
         match action {
             BindingAction::Screenshot => self.screenshot = name,
             BindingAction::Quit => self.quit = name,
@@ -250,6 +258,23 @@ impl KeyBindings {
             BindingAction::FullReset => self.full_reset = name,
             BindingAction::FitWindow => self.fit_window = name,
         }
+        true
+    }
+
+    /// Actions sharing a key with another action (audit M3:
+    /// dispatch is in fixed order, so the later action is
+    /// unreachable — that must at least be visible, not silent).
+    pub fn conflicts(&self) -> Vec<(BindingAction, BindingAction)> {
+        let mut out = Vec::new();
+        let actions = BindingAction::all();
+        for (i, a) in actions.iter().enumerate() {
+            for b in &actions[i + 1..] {
+                if self.get(*a) == self.get(*b) {
+                    out.push((*a, *b));
+                }
+            }
+        }
+        out
     }
 }
 
@@ -411,6 +436,31 @@ mod tests {
             let code = keys.get(action);
             assert_eq!(parse_keycode(keys.name(action)), Some(code));
         }
+    }
+
+    #[test]
+    fn set_rejects_keys_outside_table() {
+        // Audit M3: Shift/CapsLock/F13 used to store a name `get`
+        // could not resolve, silently keeping the default.
+        let mut keys = KeyBindings::default();
+        for code in [KeyCode::ShiftLeft, KeyCode::CapsLock, KeyCode::F13] {
+            assert!(!keys.set(BindingAction::Quit, code));
+            assert_eq!(keys.get(BindingAction::Quit), KeyCode::KeyQ);
+            assert_eq!(keys.name(BindingAction::Quit), "KeyQ");
+        }
+        assert!(keys.set(BindingAction::Quit, KeyCode::F12));
+        assert_eq!(keys.get(BindingAction::Quit), KeyCode::F12);
+    }
+
+    #[test]
+    fn conflicts_reports_shared_keys() {
+        let mut keys = KeyBindings::default();
+        assert!(keys.conflicts().is_empty());
+        assert!(keys.set(BindingAction::Pause, KeyCode::KeyQ));
+        assert_eq!(
+            keys.conflicts(),
+            vec![(BindingAction::Quit, BindingAction::Pause)]
+        );
     }
 
     #[test]

@@ -268,6 +268,16 @@ impl Chrome {
         self.ctx.is_pointer_over_egui()
     }
 
+    /// egui's latest known pointer position in physical pixels,
+    /// if it has one (audit M12: fallback for a mouse press that
+    /// arrived with no prior `CursorMoved` for main.rs to record).
+    /// egui works in logical points, hence `scale_factor`.
+    pub fn pointer_latest_pos(&self, scale_factor: f64) -> Option<(f64, f64)> {
+        self.ctx
+            .pointer_latest_pos()
+            .map(|p| (p.x as f64 * scale_factor, p.y as f64 * scale_factor))
+    }
+
     /// True when a text field has focus and egui is listening
     /// for keyboard input there. Key bindings must yield to it —
     /// typing "s" in the firmware field must not take a
@@ -298,8 +308,26 @@ impl Chrome {
     pub fn capture_key(&mut self, code: winit::keyboard::KeyCode) -> bool {
         match self.capturing.take() {
             Some(action) => {
-                self.settings.keys.set(action, code);
-                self.settings_dirty = true;
+                if self.settings.keys.set(action, code) {
+                    self.settings_dirty = true;
+                    let conflicts = self.settings.keys.conflicts();
+                    if let Some((a, b)) = conflicts.first() {
+                        self.status = format!(
+                            "warning: {} and {} share key {} — only the first will fire",
+                            a.label(),
+                            b.label(),
+                            self.settings.keys.short_name(*a)
+                        );
+                    }
+                } else {
+                    // Audit M3: never store a key `get` cannot
+                    // resolve — say so instead of silently
+                    // keeping the default under a new label.
+                    self.status = format!(
+                        "{code:?} cannot be bound (letters, digits, F1-F12 and common control keys only); {} unchanged",
+                        action.label()
+                    );
+                }
                 true
             }
             None => false,

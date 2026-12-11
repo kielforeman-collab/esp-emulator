@@ -6,7 +6,6 @@
 //! rendering — it clones the `Arc` under a brief mutex, then renders
 //! from the clone.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One complete guest frame, RGBA8, row-major.
@@ -36,53 +35,68 @@ impl Frame {
     }
 }
 
-/// Triple-buffered handoff: the IO thread swaps in a fresh `Arc<Frame>`
-/// on each completed guest frame; the GUI thread reads the latest one.
-pub struct SharedFrame {
-    inner: Mutex<Arc<Frame>>,
-    generation: AtomicU64,
+/// Frame, generation, and blank marker as one locked unit
+/// (audit M1): publishing the frame and bumping the generation
+/// as separate steps let a concurrent `get()` pair a new frame
+/// with the old generation (frame skipped, counted coalesced)
+/// or an old frame with the new generation (stale frame
+/// presented and counted). Holding all three under one mutex
+/// makes every `get()` a consistent snapshot.
+struct SharedInner {
+    frame: Arc<Frame>,
+    generation: u64,
     /// Generation of the most recently published blank
     /// (`content=false`) frame, or 0 if none was ever published.
     /// A blank is published on geometry change and bumps the
     /// generation like a content frame, so a content present that
     /// skips over a blank generation must not count it as a
     /// coalesced (lost) content frame — see main.rs.
-    blank_gen: AtomicU64,
+    blank_gen: u64,
+}
+
+/// Triple-buffered handoff: the IO thread swaps in a fresh `Arc<Frame>`
+/// on each completed guest frame; the GUI thread reads the latest one.
+pub struct SharedFrame {
+    inner: Mutex<SharedInner>,
 }
 
 impl SharedFrame {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
-            inner: Mutex::new(Arc::new(Frame::blank(width, height))),
-            generation: AtomicU64::new(0),
-            blank_gen: AtomicU64::new(0),
+            inner: Mutex::new(SharedInner {
+                frame: Arc::new(Frame::blank(width, height)),
+                generation: 0,
+                blank_gen: 0,
+            }),
         }
     }
 
-    /// Publish a completed frame. Bumps the generation counter.
+    /// Publish a completed frame. Bumps the generation counter,
+    /// atomically with the frame swap (same lock hold).
     pub fn publish(&self, frame: Arc<Frame>) {
         let is_blank = !frame.content;
-        *self.inner.lock().unwrap() = frame;
-        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut inner = self.inner.lock().unwrap();
+        inner.frame = frame;
+        inner.generation += 1;
         if is_blank {
-            self.blank_gen.store(gen, Ordering::SeqCst);
+            inner.blank_gen = inner.generation;
         }
     }
 
-    /// Latest frame plus its generation.
+    /// Latest frame plus its generation, as one snapshot.
     pub fn get(&self) -> (Arc<Frame>, u64) {
-        let frame = self.inner.lock().unwrap().clone();
-        (frame, self.generation.load(Ordering::SeqCst))
+        let inner = self.inner.lock().unwrap();
+        (inner.frame.clone(), inner.generation)
     }
 
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
+        self.inner.lock().unwrap().generation
     }
 
     /// Generation of the most recently published blank frame
     /// (0 = none published yet).
     pub fn blank_gen(&self) -> u64 {
-        self.blank_gen.load(Ordering::SeqCst)
+        self.inner.lock().unwrap().blank_gen
     }
 }
 
@@ -108,5 +122,43 @@ mod tests {
         assert_eq!(shared.generation(), 3);
         // A later content publish does not move the blank marker.
         assert_eq!(shared.blank_gen(), 2);
+    }
+
+    #[test]
+    fn get_never_pairs_frame_with_wrong_generation() {
+        // Audit M1: each published frame encodes its own publish
+        // sequence in rgba[0]; the generation returned with it
+        // must equal that sequence. The old publish/get split
+        // the swap and the bump across the lock boundary, so a
+        // racing get() could see frame N with generation N-1
+        // (or N+1).
+        let shared = Arc::new(SharedFrame::new(4, 4));
+        let publisher = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                for seq in 1..=200u8 {
+                    let mut f = Frame::blank(4, 4);
+                    f.content = true;
+                    f.rgba[0] = seq;
+                    shared.publish(Arc::new(f));
+                }
+            })
+        };
+        let reader = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                for _ in 0..2000 {
+                    let (f, gen) = shared.get();
+                    if gen > 0 {
+                        assert_eq!(f.rgba[0] as u64, gen);
+                    }
+                }
+            })
+        };
+        publisher.join().unwrap();
+        reader.join().unwrap();
+        let (f, gen) = shared.get();
+        assert_eq!(gen, 200);
+        assert_eq!(f.rgba[0], 200);
     }
 }

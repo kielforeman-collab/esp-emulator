@@ -198,6 +198,56 @@ fn coalesced_delta(delta: u64, last_presented: u64, gen: u64, blank_gen: u64) ->
     delta - 1 - u64::from(blank_skipped)
 }
 
+/// Core speed as a percent of real time, from two `part clock`
+/// readings and the wall time between the moments those readings
+/// were *observed to change* (audit H1). The old code reset the
+/// wall baseline on every AboutToWait pass (~250 ms cadence)
+/// while the clock delta spanned the ~2 s query cadence,
+/// inflating the HUD number roughly 8-20x. Returns None for a
+/// first reading, an unchanged/backwards clock, or a wall
+/// interval too short to measure (<= 100 ms).
+fn core_speed_pct(prev_ms: u64, new_ms: u64, wall_dt_ms: f64) -> Option<f64> {
+    if prev_ms == 0 || new_ms <= prev_ms || wall_dt_ms <= 100.0 {
+        return None;
+    }
+    Some((new_ms - prev_ms) as f64 / wall_dt_ms * 100.0)
+}
+
+/// A deferred mouse press (audit M12): winit's `MouseInput`
+/// carries no position, so the press is recorded with the last
+/// known cursor position — which may be stale if no
+/// `CursorMoved` preceded the click (synthetic XTest clicks,
+/// a first click after launch). `cursor_seq` counts
+/// `CursorMoved` events; `known` is false until the first one.
+struct PendingPress {
+    pos: (f64, f64),
+    known: bool,
+    cursor_seq: u64,
+}
+
+/// Resolve a deferred press to the position it most likely
+/// happened at, once the next egui pass runs. Motion that
+/// arrived after the press but before the pass (the synthetic
+/// warp-then-click order) wins over the stale recorded
+/// position; then egui's own latest pointer position; then
+/// the recorded position as the last resort.
+fn resolve_press_position(
+    press: &PendingPress,
+    cursor: (f64, f64),
+    cursor_seq: u64,
+    egui_pos: Option<(f64, f64)>,
+) -> (f64, f64) {
+    if cursor_seq != press.cursor_seq {
+        return cursor;
+    }
+    if !press.known {
+        if let Some(p) = egui_pos {
+            return p;
+        }
+    }
+    press.pos
+}
+
 /// Everything needed to (re)spawn the emulator child.
 struct EmuConfig {
     esp_emu: String,
@@ -846,7 +896,14 @@ fn main() {
     let mut repaint_deadline: Option<Instant> = None;
     // Pointer state for touch: last known cursor position (physical
     // pixels) and whether the left button / a finger is down.
+    // `cursor_known` is false until the first CursorMoved/Touch:
+    // before that, `cursor` is just the window centre and a press
+    // must not silently resolve there (audit M12). `cursor_seq`
+    // counts CursorMoved events so a deferred press can tell
+    // whether motion arrived after it.
     let mut cursor: (f64, f64) = (640.0, 400.0);
+    let mut cursor_known = false;
+    let mut cursor_seq: u64 = 0;
     let mut pressed = false;
     // Deferred mouse press: a press egui did not consume at press
     // time (no prior hover — a synthetic click jumping straight
@@ -858,7 +915,7 @@ fn main() {
     // `consumed` for a press is based on the *previous* frame's
     // hover, so a button click with no prior hover went to the
     // guest as touch before egui ever saw it.
-    let mut pending_press: Option<(f64, f64)> = None;
+    let mut pending_press: Option<PendingPress> = None;
     let mut pending_release = false;
     // Last chrome (egui) pass time, for the ~60/s chrome-only
     // pass throttle (spin fix, see RedrawRequested below).
@@ -987,7 +1044,10 @@ fn main() {
                 // cached console lines (see chrome.rs).
                 let chrome_dirty =
                     chrome.visible && (console_in.dirty() || chrome.needs_repaint() || input_dirty);
-                if !guest_dirty && !chrome_dirty {
+                // A deferred press must resolve even when nothing
+                // else is dirty (chrome hidden + unknown cursor
+                // position, audit M12).
+                if !guest_dirty && !chrome_dirty && pending_press.is_none() {
                     return;
                 }
                 // Chrome-only pass throttle (spin fix): with no new
@@ -1054,7 +1114,13 @@ fn main() {
                     // guest as touch (the 0/6 chrome-click bug).
                     // Over the guest: send the TouchDown now, at
                     // the position it happened.
-                    if let Some((px, py)) = pending_press.take() {
+                    if let Some(press) = pending_press.take() {
+                        let (px, py) = resolve_press_position(
+                            &press,
+                            cursor,
+                            cursor_seq,
+                            chrome.pointer_latest_pos(window.scale_factor()),
+                        );
                         if chrome.pointer_over_egui() {
                             pending_release = false;
                         } else {
@@ -1208,7 +1274,13 @@ fn main() {
                     // Chrome hidden: a deferred press can only be
                     // left over from hiding the chrome mid-click;
                     // with no chrome to hit, it is a guest press.
-                    if let Some((px, py)) = pending_press.take() {
+                    if let Some(press) = pending_press.take() {
+                        let (px, py) = resolve_press_position(
+                            &press,
+                            cursor,
+                            cursor_seq,
+                            chrome.pointer_latest_pos(window.scale_factor()),
+                        );
                         let (gx, gy) =
                             map_to_guest(&shared_clone, &window, px, py, chrome.settings.scaling);
                         cursor = (px, py);
@@ -1271,6 +1343,8 @@ fn main() {
                 ..
             } => {
                 cursor = (position.x, position.y);
+                cursor_known = true;
+                cursor_seq = cursor_seq.wrapping_add(1);
                 if pressed && !egui_consumed {
                     let (gx, gy) = map_to_guest(
                         &shared_clone,
@@ -1301,7 +1375,7 @@ fn main() {
                         // the guest as well.
                         return;
                     }
-                    if !chrome.visible {
+                    if !chrome.visible && cursor_known {
                         // No chrome to hit: straight to the guest.
                         pressed = true;
                         let (gx, gy) = map_to_guest(
@@ -1316,6 +1390,11 @@ fn main() {
                         }
                         return;
                     }
+                    // Chrome hidden but the cursor position was
+                    // never reported (audit M12): defer like the
+                    // visible case so motion arriving before the
+                    // next pass can still place the press, instead
+                    // of firing at the window centre.
                     // Chrome visible, press not consumed yet: egui's
                     // `consumed` for a press is based on the
                     // *previous* frame's hover, so a click that
@@ -1327,7 +1406,11 @@ fn main() {
                     // position; the pass resolves it (see
                     // RedrawRequested above). Sending it now was
                     // the 0/6 chrome-click bug on the Dell.
-                    pending_press = Some(cursor);
+                    pending_press = Some(PendingPress {
+                        pos: cursor,
+                        known: cursor_known,
+                        cursor_seq,
+                    });
                     pending_release = false;
                 }
                 ElementState::Released => {
@@ -1369,6 +1452,7 @@ fn main() {
                             return;
                         }
                         cursor = (location.x, location.y);
+                        cursor_known = true;
                         if !chrome.visible {
                             pressed = true;
                             if let Some(tx) = input_tx_in.as_ref() {
@@ -1380,7 +1464,13 @@ fn main() {
                         // jumps straight onto a button with no
                         // prior hover, so `consumed` is stale at
                         // press time. Resolve after the next pass.
-                        pending_press = Some(cursor);
+                        // Touch carries its own location, so the
+                        // position is always known.
+                        pending_press = Some(PendingPress {
+                            pos: cursor,
+                            known: true,
+                            cursor_seq,
+                        });
                         pending_release = false;
                     }
                     TouchPhase::Moved => {
@@ -1572,15 +1662,15 @@ fn main() {
                     }
                 }
                 // Core speed from `part clock` deltas vs wall time.
+                // The wall baseline resets only when a *new* clock
+                // reading is observed, so both deltas span the
+                // same interval (audit H1: resetting it every pass
+                // inflated the HUD number ~8-20x).
                 let clock_ms = part_info_in.clock_ms.load(Ordering::Relaxed);
-                if clock_ms > 0 {
-                    if last_clock_ms > 0 && clock_ms != last_clock_ms {
-                        let emu_dt = clock_ms.saturating_sub(last_clock_ms) as f64;
-                        let wall_dt = last_clock_wall.elapsed().as_secs_f64() * 1000.0;
-                        if wall_dt > 100.0 {
-                            let pct = emu_dt / wall_dt * 100.0;
-                            core_speed_in.store((pct * 100.0).round() as u64, Ordering::Relaxed);
-                        }
+                if clock_ms > 0 && clock_ms != last_clock_ms {
+                    let wall_dt = last_clock_wall.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(pct) = core_speed_pct(last_clock_ms, clock_ms, wall_dt) {
+                        core_speed_in.store((pct * 100.0).round() as u64, Ordering::Relaxed);
                     }
                     last_clock_ms = clock_ms;
                     last_clock_wall = Instant::now();
@@ -1611,6 +1701,10 @@ fn main() {
                     repaint_deadline = None;
                 }
                 if fb_shared.generation() != last_presented_gen
+                    // A deferred press (incl. chrome-hidden with an
+                    // unknown cursor position, audit M12) needs a
+                    // pass to resolve even with no new frame.
+                    || pending_press.is_some()
                     || (chrome.visible && console_in.dirty())
                     || (chrome.visible && repaint_due)
                     // Pending input must wake a pass (a click while
@@ -1845,5 +1939,60 @@ mod tests {
         assert_eq!(coalesced_delta(3, 10, 13, 9), 2);
         // Jump of 2 straddling exactly one blank: no content lost.
         assert_eq!(coalesced_delta(2, 10, 12, 11), 0);
+    }
+
+    #[test]
+    fn core_speed_pct_measures_same_interval() {
+        // Audit H1: 1000 ms of guest clock over 2000 ms of wall
+        // time is 50% of real time — not the ~800% the old
+        // per-pass baseline reset produced.
+        assert_eq!(core_speed_pct(10_000, 11_000, 2_000.0), Some(50.0));
+        assert_eq!(core_speed_pct(10_000, 12_000, 2_000.0), Some(100.0));
+        // First reading, unchanged, backwards (reset), and
+        // too-short wall intervals produce no sample.
+        assert_eq!(core_speed_pct(0, 11_000, 2_000.0), None);
+        assert_eq!(core_speed_pct(10_000, 10_000, 2_000.0), None);
+        assert_eq!(core_speed_pct(10_000, 500, 2_000.0), None);
+        assert_eq!(core_speed_pct(10_000, 11_000, 100.0), None);
+    }
+
+    #[test]
+    fn press_position_resolution() {
+        // Audit M12. Known position, no motion since: as recorded.
+        let known = PendingPress {
+            pos: (100.0, 50.0),
+            known: true,
+            cursor_seq: 3,
+        };
+        assert_eq!(
+            resolve_press_position(&known, (100.0, 50.0), 3, Some((9.0, 9.0))),
+            (100.0, 50.0)
+        );
+        // Motion arrived after the press (synthetic warp): the
+        // newer cursor position wins over the stale recording.
+        assert_eq!(
+            resolve_press_position(&known, (300.0, 200.0), 4, None),
+            (300.0, 200.0)
+        );
+        // Never-known position: egui's pointer beats the centre
+        // placeholder; with neither, the placeholder is the
+        // documented last resort.
+        let unknown = PendingPress {
+            pos: (640.0, 400.0),
+            known: false,
+            cursor_seq: 0,
+        };
+        assert_eq!(
+            resolve_press_position(&unknown, (640.0, 400.0), 0, Some((12.0, 34.0))),
+            (12.0, 34.0)
+        );
+        assert_eq!(
+            resolve_press_position(&unknown, (640.0, 400.0), 0, None),
+            (640.0, 400.0)
+        );
+        assert_eq!(
+            resolve_press_position(&unknown, (300.0, 200.0), 1, None),
+            (300.0, 200.0)
+        );
     }
 }
