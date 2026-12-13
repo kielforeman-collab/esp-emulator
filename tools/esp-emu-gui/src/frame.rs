@@ -50,7 +50,7 @@ struct SharedInner {
     /// A blank is published on geometry change and bumps the
     /// generation like a content frame, so a content present that
     /// skips over a blank generation must not count it as a
-    /// coalesced (lost) content frame — see main.rs.
+    /// coalesced (lost) content frame — see app.rs.
     blank_gen: u64,
 }
 

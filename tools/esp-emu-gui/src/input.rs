@@ -1,7 +1,7 @@
 //! Pointer → guest-coordinate mapping and scripted-input parsing.
 //!
 //! Pure functions, unit-tested on host: the winit event handlers in
-//! `main.rs` are thin wrappers over `window_to_guest`, and the
+//! `app.rs` are thin wrappers over `window_to_guest`, and the
 //! `--tap` / `--drag` scripted inputs go through the same `GuiInput`
 //! values a real pointer event produces.
 

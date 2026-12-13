@@ -15,7 +15,7 @@
 //! Phase 1/2 present path, unchanged. The chrome only ever *adds*
 //! presents (a console refresh or a button hover), never drops a
 //! guest frame: presents are still counted only when a new guest
-//! content frame goes out (see main.rs).
+//! content frame goes out (see app.rs).
 //!
 //! The settings panel lives in the left panel, so it hides with
 //! the rest of the chrome. It edits the same `Settings` the
@@ -64,7 +64,7 @@ impl ConsoleLog {
     }
 
     /// True if lines arrived since the last `take_dirty`, without
-    /// consuming the flag (for the redraw decision in main.rs,
+    /// consuming the flag (for the redraw decision in app.rs,
     /// which checks twice per cycle).
     pub fn dirty(&self) -> bool {
         self.dirty.load(Ordering::SeqCst)
@@ -89,7 +89,7 @@ impl ConsoleLog {
     }
 }
 
-/// What the HUD shows, assembled in main.rs each frame from the
+/// What the HUD shows, assembled in app.rs each frame from the
 /// shared stats. All plain data — no locks held while rendering.
 pub struct HudData {
     /// Guest frames per second over the run so far.
@@ -109,7 +109,7 @@ pub struct HudData {
     pub parts: Vec<(String, String)>,
 }
 
-/// Actions the chrome's buttons request. main.rs acts on them after
+/// Actions the chrome's buttons request. app.rs acts on them after
 /// the egui pass — the UI code itself never touches the emulator.
 #[derive(Default)]
 pub struct ChromeActions {
@@ -170,17 +170,17 @@ pub struct Chrome {
     /// Last action result, shown in the session panel.
     pub status: String,
     /// A rebind is in progress: the next physical keypress becomes
-    /// this action's binding (Escape cancels). main.rs routes the
+    /// this action's binding (Escape cancels). app.rs routes the
     /// key here before egui or the guest sees it.
     pub capturing: Option<BindingAction>,
     /// True after any settings edit since the last save — the panel
     /// shows an "unsaved changes" hint.
     pub settings_dirty: bool,
-    /// True after the scaling choice changed — main.rs applies it
+    /// True after the scaling choice changed — app.rs applies it
     /// to `pixels` (mode + surface resize) after the frame.
     scaling_dirty: bool,
     /// Earliest instant egui asked for a repaint by, via the
-    /// repaint callback. main.rs wakes for it in AboutToWait
+    /// repaint callback. app.rs wakes for it in AboutToWait
     /// instead of redrawing immediately: `has_requested_repaint`
     /// stays true while a delayed repaint (cursor blink,
     /// animation) is pending, so an immediate redraw on that flag
@@ -224,7 +224,7 @@ impl Chrome {
         // egui's repaint requests carry a delay (0 = now, e.g.
         // the settle repaint after a pass; >0 = cursor blink,
         // tooltip, animation). Record the earliest deadline so
-        // main.rs can sleep until it instead of busy-redrawing.
+        // app.rs can sleep until it instead of busy-redrawing.
         let repaint_deadline = Arc::new(Mutex::new(None::<Instant>));
         let deadline_in = repaint_deadline.clone();
         ctx.set_request_repaint_callback(move |info| {
@@ -283,7 +283,7 @@ impl Chrome {
 
     /// egui's latest known pointer position in physical pixels,
     /// if it has one (audit M12: fallback for a mouse press that
-    /// arrived with no prior `CursorMoved` for main.rs to record).
+    /// arrived with no prior `CursorMoved` for app.rs to record).
     /// egui works in logical points, hence `scale_factor`.
     pub fn pointer_latest_pos(&self, scale_factor: f64) -> Option<(f64, f64)> {
         self.ctx
@@ -304,14 +304,14 @@ impl Chrome {
     }
 
     /// Take the earliest pending repaint deadline, if egui asked
-    /// for one since the last call (consumes it). main.rs merges
+    /// for one since the last call (consumes it). app.rs merges
     /// it into its AboutToWait wake time.
     pub fn take_repaint_deadline(&self) -> Option<Instant> {
         self.repaint_deadline.lock().ok().and_then(|mut d| d.take())
     }
 
     /// True when the scaling choice changed since the last call
-    /// (consumes the flag). main.rs applies it to `pixels`.
+    /// (consumes the flag). app.rs applies it to `pixels`.
     pub fn take_scaling_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.scaling_dirty, false)
     }
