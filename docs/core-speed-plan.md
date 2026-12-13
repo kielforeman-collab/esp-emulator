@@ -169,30 +169,56 @@ ESP-IDF examples in widening rings (§6).
   Emitting `LcdEvent` over `--cosim-tcp` alone will therefore *not*
   drive an unchanged GUI in RGB mode — Phase 1a must answer `part
   display render` / `part display input redraw` over `--control-tcp`
-  (or Phase 1b hosts `rgb_panel.wasm`). Note also that the GUI's 500 ms
+  (or Phase 1b hosts `rgb_panel.wasm`). The reply format is exact
+  (`tools/esp-emu-gui/src/rgb.rs:144` `parse_render_reply`): `ok
+  <hex>`, where the hex decodes to an 8-byte header (`first_row`,
+  `rows`, `width`, `height`, u16 LE each) followed by RGBA rows;
+  `ok` alone (or a header with `rows=0`) means nothing new. A bridge
+  that sends the header+RGBA without the hex wrapper is rejected by
+  the GUI on every frame. Note also that the GUI's 500 ms
   RGB poll caps CrowPanel at **2 fps**; smooth >2 fps RGB later would
   need a small GUI update to consume `LcdEvent` over `--cosim-tcp`.
 - **control-tcp**: line-based commands (`tools/esp-emu-gui/src/control.rs`)
-  — touch input (`part touch input …`), `reset`, `part clock` (HUD),
-  `part list`, `part <name> state` (chrome parts panel), plus in RGB
-  mode `part display render` and `part display input redraw`.
+  — touch input (`part touch input …`), `reset`, `part clock` (HUD;
+  replies `ok <emulated_ms>`), `part list` (replies `ok` plus
+  whitespace-separated part names; `ok` alone = no parts), `part
+  <name> state` (chrome parts panel; replies `ok NAME=VALUE…`, `ok`
+  alone = no state, or `err`), plus in RGB mode `part display render`
+  (`ok <hex>` dirty band or `ok` alone, above) and `part display
+  input redraw` (forces the full static frame on the next render
+  poll). The bridge must match these reply formats byte-for-byte;
+  they are the contract, not an implementation detail.
 - **CLI surface**: GUI spawns `esp-emu --chip … --firmware …
   --cosim-tcp … --control-tcp … --net user [--cosim-board …]`
   (`tools/esp-emu-gui/src/emu.rs`). A replacement binary that honours
-  this contract slots in with zero GUI changes. For Track A the CLI
-  shim is **not** a bare flag rename; three concrete details:
-  (a) **image format** — `esp-emu --firmware` (`docs/guides/CLI.md:10`)
-  already passes a **merged whole-flash image** (`idf.py merge-bin`),
-  the same format `esp32sim --flash-image` expects (no app-splitting
-  needed); Phase 0 only needs to verify whether `esp32sim --flash-image`
-  handles images shorter than `--flash-mb` (padding if needed) and
-  whether Intel HEX input is ever used; (b) **networking** — `--net nat`
-  errors without `--wifi` and serves the Wi-Fi AP path, not muse's EMAC
-  (above); (c) **PSRAM** — esp32sim's P4 PSRAM defaults to **0 MB**
+  this contract slots in with zero GUI changes — with one qualification
+  in (a) below. For Track A the CLI shim is **not** a bare flag rename;
+  four concrete details:
+  (a) **image format and flash size** — `esp-emu --firmware`
+  (`docs/guides/CLI.md:10`) already passes a **merged whole-flash
+  image** (`idf.py merge-bin`), the same format `esp32sim
+  --flash-image` expects (no app-splitting needed). But our images are
+  **longer** than esp32sim's default flash, not shorter: muse-opt and
+  AGC are 32 MB images (muse-opt is 33,554,432 bytes) against a 16 MB
+  P4 default (`cli/src/lib.rs`: `o.flash_mb.unwrap_or(16)`), and the
+  CrowPanel S3 image is 4 MB against a 2 MB S3 default (unless the
+  mosaico board is selected). `--flash-image` writes the whole image
+  (`m.write_flash(0, &d).unwrap()`), so an undersized `--flash-mb`
+  panics. The shim must pass `--flash-mb` at least the image size
+  (32 for muse/AGC, 4 for CrowPanel; derive from image length, never
+  below the board's real flash). Intel HEX is the qualification:
+  `esp-emu --firmware` accepts it, esp32sim reads raw bytes and its
+  `check_flash_image` refuses HEX — so the shim **converts HEX to raw**
+  before handing over (small, testable), and only then does the
+  zero-GUI-changes claim hold for HEX inputs; if conversion is dropped,
+  HEX boards are explicitly unsupported and the claim narrows to raw
+  merged images. (b) **networking** — `--net nat` errors without
+  `--wifi` and serves the Wi-Fi AP path, not muse's EMAC (above);
+  (c) **PSRAM** — esp32sim's P4 PSRAM defaults to **0 MB**
   (`cli/src/lib.rs:41`) while muse framebuffers live in PSRAM, so the
-  shim must pass `--psram-mb` matching the board. The shim also maps
-  `--chip` (`esp32p4`/`esp32s3` → `p4`/`s3`) and auto-locates
-  `ESP32SIM_ROM_DIR`.
+  shim must pass `--psram-mb` matching the board; (d) **ROM dir** —
+  the shim auto-locates `ESP32SIM_ROM_DIR`. No `--chip` mapping is
+  needed: esp32sim accepts the `esp32p4`/`esp32s3` aliases directly.
 
 ## 3. Clean-room rules
 
@@ -250,9 +276,12 @@ exists to replace the widest ranges with measured ones.
 - Build esp32sim from source; run our three merged flash images
   (P4 muse, P4 AGC, S3 CrowPanel) via `--flash-image` with
   `--log-periph`. **Spike setup requirements, so the spike measures the
-  core and not the shim:** verify `--flash-image` accepts our merged
-  `esp-emu` flash `.bin`s directly (padding to `--flash-mb` only if
-  required); pass `--psram-mb` matching each board (P4 default is 0 MB
+  core and not the shim:** pass `--flash-mb` at least each image's
+  size — 32 for muse-opt/AGC (32 MB images vs esp32sim's 16 MB P4
+  default; undersized flash panics in `write_flash`), 4 for CrowPanel
+  (4 MB image vs 2 MB S3 default) — and verify `--flash-image` accepts
+  our merged `esp-emu` flash `.bin`s directly at that size; pass
+  `--psram-mb` matching each board (P4 default is 0 MB
   and muse framebuffers live in PSRAM); do not expect `--net nat` to
   serve muse — it requires `--wifi` and sits behind the Wi-Fi AP, so
   muse EMAC networking is out of the spike's scope and recorded as a
@@ -262,10 +291,19 @@ exists to replace the widest ranges with measured ones.
   missing DSI/EMAC registers (`--log-periph`), and capture
   `emulated_s / wall_s` plus a **`perf record` hotspot profile** on
   x86_64 (its RV32 and LX7 JITs currently target AArch64 + WASM, so
-  x86_64 runs the block interpreter) using muse (stubbing missing DSI
-  init via `--stub` if it halts) and/or a P4 compute workload that
-  already runs on esp32sim (`test_apps/coremark` or esp32sim's P4 demo)
-  so Phase 4 targets measured bottlenecks.
+  x86_64 runs the block interpreter) using muse and/or a P4 compute
+  workload, so Phase 4 targets measured bottlenecks. Two prep items
+  are explicit Phase 0 work, not day-one improvisation: (i) `--stub`
+  past DSI init needs a symbol name (symbols loaded from an ELF) or a
+  `0x` address plus a return value — identify the muse DSI-init
+  function/address/value from the muse ELF before the spike run; if it
+  cannot be identified in prep, muse halting at DSI init is an
+  acceptable spike outcome provided the halt point (PC, last
+  `--log-periph` registers) is recorded and the hotspot profile comes
+  from the compute workload instead. (ii) `test_apps/coremark` is
+  espressif/esp-emulator's test app, not something in esp32sim's tree
+  — fetching/building it for P4 is a prep step; esp32sim's own P4 demo
+  is the no-build fallback.
 - **Explicit Track A peripheral/ROM checklist.** Source inspection on
   Dec 13 already answered the depth question for the P4 display path —
   the spike's job is to size the implementation, not discover it:
@@ -283,7 +321,13 @@ exists to replace the widest ranges with measured ones.
      (esp32sim's P4 demo uses Wi-Fi over ESP-Hosted SDIO, muse uses
      EMAC). Spike determines whether muse reaches the panel without
      EMAC, and sizes an EMAC model if networking is in scope.
-  5. S3 **`LCD_CAM` RGB** scanout (check what `Touch-LCD-4B` already models).
+  5. S3 **`LCD_CAM` RGB** scanout: identify exactly where pixels live
+     in esp32sim's S3 model — the `waveshare-lcd4b` board model
+     (ST7701S over the LCD_CAM RGB bus) exposes display frames through
+     its `BoardModel` trait — and whether a CrowPanel-geometry board
+     model exists or the Phase 1a bridge must tap LCD_CAM scanout
+     directly and diff against the last sent frame to form the dirty
+     band. This sizes the RGB half of the bridge.
   6. `riscv-rv32` JIT seam structure (how clean an x86_64 backend drop-in is).
 - Freeze the cosim/control/parts contract as a written spec extracted
   from `proto/` + GUI code, so either track implements against paper,
@@ -296,22 +340,33 @@ exists to replace the widest ranges with measured ones.
   answer (DSI/GT911 missing); the spike confirms or revises it.
 
 ### Phase 1 — Interpreter core behind the GUI contract
-*Estimate: Track A 4–7 weeks (1a) + 3–6 weeks (1b); Track B 6–10 weeks.
+*Estimate: Track A 5–8 weeks (1a) + 3–6 weeks (1b); Track B 6–10 weeks.
 (1a was 1–2 weeks before the Dec 13 re-audit found the P4 display/touch
-models missing in esp32sim; the bridge alone is 1–2 weeks, the models
-are the rest.)*
+models missing in esp32sim; the bridge is 2–3 weeks once the RGB
+control-tcp surface below is priced honestly, the models are the rest.)*
 
-- **Track A, Phase 1a (GUI bring-up incl. missing P4 models — 4–7
+- **Track A, Phase 1a (GUI bring-up incl. missing P4 models — 5–8
   weeks):** three pieces. (i) Bridge esp32sim to `--cosim-tcp` (DSI
-  `DsiEvent` + RGB `LcdEvent`) and `--control-tcp` (`part clock`,
-  `reset`, `part list`, `part <name> state`, `part touch input …`, plus
-  in RGB mode `part display render` / `part display input redraw`
-  encoded directly as 8-byte header + RGBA rows so an unchanged
-  `esp-emu-gui` shows CrowPanel pixels right away — noting the GUI's
-  500 ms RGB poll caps CrowPanel at 2 fps until GUI later consumes
-  `LcdEvent` over `--cosim-tcp`), plus the CLI shim with its §2 details
-  (`--flash-image`, `--psram-mb`, `--chip`, ROM dir, networking
-  honesty) — 1–2 weeks. (ii) **Implement P4 MIPI-DSI DPI + GDMA/PSRAM
+  `DsiEvent` + RGB `LcdEvent`) and `--control-tcp` with the exact §2
+  reply formats (`part clock` → `ok <emulated_ms>`, `reset`, `part
+  list` → `ok` + names, `part <name> state` → `ok NAME=VALUE…`,
+  `part touch input …`, plus in RGB mode `part display render` →
+  `ok <hex>` wrapping the 8-byte header + RGBA dirty band, `ok` alone
+  when nothing is new, and `part display input redraw` forcing a full
+  frame on the next poll), so an unchanged `esp-emu-gui` shows
+  CrowPanel pixels right away — noting the GUI's 500 ms RGB poll caps
+  CrowPanel at 2 fps until GUI later consumes `LcdEvent` over
+  `--cosim-tcp`. RGB pixels come from esp32sim's S3 LCD_CAM scanout as
+  captured by its board model (`waveshare-lcd4b` `BoardModel` display
+  frames; if no CrowPanel-geometry board model exists, the bridge taps
+  LCD_CAM scanout directly — Phase 0 checklist item 5 decides), and
+  the bridge diffs each frame against the last sent frame to produce
+  the dirty band (`first_row`/`rows`) the GUI expects. Plus the CLI
+  shim with its §2 details (`--flash-image` + `--flash-mb` sizing,
+  HEX→raw conversion, `--psram-mb`, ROM dir, networking honesty) —
+  **2–3 weeks** (grown from 1–2 at re-audit: the RGB surface — hex
+  band encoding, dirty-band diffing, pixel tap, list/state/clock
+  formats — was previously unpriced). (ii) **Implement P4 MIPI-DSI DPI + GDMA/PSRAM
   scanout in esp32sim** — there is no DSI model to bridge from today —
   2–4 weeks. (iii) **P4 GT911 touch model** wired to control-tcp touch
   input — 0.5–1 week. (Reusing our `gt911.wasm` part instead would need
@@ -342,7 +397,13 @@ are the rest.)*
   exact; `emulated_s / wall_s` measured on VM and Dell to set the
   actual speedup target (`1.0 / phase1_dell_ratio`) for Phases 2+4.
   Correctness — not beating the closed core pre-JIT — is the Phase 1a
-  gate for both tracks, since Track A has no x86_64 JIT yet.
+  gate for both tracks, since Track A has no x86_64 JIT yet. But the
+  recorded `phase1_dell_ratio` is not just bookkeeping: it feeds the
+  Phase 2 speed floor and the Phase 4 estimate gate below, because the
+  multiplier the JIT must deliver is `1.0 / (phase1_dell_ratio ×
+  Phase 2 gain)` — if the interpreter lands at 0.25× on the Dell, the
+  JIT owes 4× before Phase 2 gains, not the 2.06× the closed-core
+  baseline suggests.
   **Exit (1b):** `examples/parts/*.wasm` run unchanged, panel parts
   included, at measured throughput.
 
@@ -357,15 +418,27 @@ TLB was found in `riscv-rv32/src` at re-audit); Track B 2–5 weeks.*
   **`wfi` (RV32) / `waiti` (Xtensa)** idle fast-forward to next timer
   deadline. Track A verifies esp32sim's existing block cache and
   `waiting`/`wfi` handling against muse's idle behaviour, hardens P4
-  peripherals, and — if Phase 0/1a `perf record` shows bus/memory
-  dispatch >30% of CPU — adds a fast RAM/PSRAM software TLB / window
-  lookup for `riscv-rv32` (reused by Phase 4's x86_64 JIT).
+  peripherals. The optional fast RAM/PSRAM software TLB / window
+  lookup for `riscv-rv32` is **explicitly unestimated optional work,
+  outside the 1–2 week Phase 2 estimate and the totals**: it triggers
+  only if Phase 0/1a `perf record` shows bus/memory dispatch >30% of
+  CPU, it is scoped and estimated at that gate before starting
+  (expect +1–2 weeks if taken), and its reuse by Phase 4's x86_64 JIT
+  is a design requirement to prove at that point, not an asserted
+  freebie.
 - **Exit:** Track B ≥2× Phase 1 emulated-seconds-per-wall-second on
   muse firmware. Track A: P4 peripherals green, zero idle spin (`wfi`
-  verified), and updated `emulated_s / wall_s` recorded against the
-  remaining `1.0 / phase2_dell_ratio` gap for Phase 4 (with any
-  software-TLB gain measured separately). Differential tests (§6) green
-  either way.
+  verified), **and ≥1.25× the Phase 1 Dell ratio**
+  (`phase2_dell_ratio ≥ 1.25 × phase1_dell_ratio`), leaving ~1.65×
+  for the JIT if Phase 1 lands near the closed core's 0.486. The
+  branch is priced explicitly: the Phase 4 multiplier owed is
+  `1.0 / phase2_dell_ratio` — e.g. interpreter at 0.25× with the
+  1.25× floor met leaves 0.3125×, so the JIT owes 3.2×, not 2.06×.
+  If the 1.25× floor is missed, or `phase2_dell_ratio` implies a JIT
+  multiplier materially above ~2×, Phase 4's 3–7 week estimate is
+  re-priced (and D1 revisited) at the Phase 2 gate before Phase 4
+  starts — the totals below do not silently absorb that branch.
+  Differential tests (§6) green either way.
 
 ### Phase 3 — Display fast path
 *Estimate: 1–3 weeks.*
@@ -421,12 +494,24 @@ also needed; Track B 4–12 weeks from scratch. (Track A widened from
   `h_load`/`h_store` helper rather than an inline fast path. Because
   1280×800 RGB565 Slint rendering is heavily load/store-bound on
   SRAM/PSRAM pixel loops, per-access C-ABI helper calls can cap JIT
-  speedup well below real-time. If Phase 0/4 profiling shows
-  `h_load`/`h_store` >30% of CPU (or if an optional ARM64 run of
-  esp32sim's existing AArch64 RV32 JIT confirms helper-call saturation),
-  add **inline fast-path DRAM/PSRAM loads & stores** (base+size window
-  check or small software TLB, falling back to `h_load`/`h_store` only
-  for MMIO/uncached addresses) as a first-class Phase 4 milestone.
+  speedup well below real-time. The gate must be measurable: Phase 0
+  cannot profile `h_load`/`h_store` (x86_64 runs the block
+  interpreter, which has no such helpers), so the trigger is
+  profiling **after the first x86_64 backend passes differential
+  tests** — if `h_load`/`h_store` then exceed 30% of CPU on muse
+  firmware (an AArch64 run of esp32sim's existing RV32 JIT, if a
+  machine is available, is supporting evidence, not the gate), add
+  **inline fast-path DRAM/PSRAM loads & stores** (base+size window
+  check or small software TLB, falling back to `h_load`/`h_store`
+  only for MMIO/uncached addresses) as a first-class Phase 4
+  milestone, estimated **1–2 weeks inside the 3–7 week Phase 4
+  range**; if profiling shows it cannot fit that range, Phase 4 is
+  re-priced at that gate. LX7 is not exempt: windowed-register
+  loads/stores interact with window overflow/underflow exceptions and
+  the stack spill area, so an LX7 inline fast path must preserve
+  exception semantics on every access that can fault — budget +1 week
+  inside the +3–6 week LX7 line if the same >30% trigger fires there,
+  and do not assume the RV32 design transfers unchanged.
 - **Backend choice (decide from Phase 0 `perf` profile):**
   - *Direct x86_64 machine-code emitter / `dynasmrt`* mirroring
     esp32sim's AArch64 partial JIT: microsecond block compile times,
@@ -457,11 +542,14 @@ one developer-agent pair, phases gated in order; Phase 5 excluded as
 conditional, LX7 JIT and Phase 1c EMAC excluded as gated extras):
 
 - **Track A to real-time on P4** (Phases 0+1a+2+3+4):
-  1–2 + 4–7 + 1–2 + 1–3 + 3–7 = **10–21 weeks ≈ 2.3–4.8 months**.
-  GUI bring-up (0+1a) lands at weeks 5–9.
+  1–2 + 5–8 + 1–2 + 1–3 + 3–7 = **11–22 weeks ≈ 2.5–5.1 months**.
+  GUI bring-up (0+1a) lands at weeks 6–10. (1a pieces: bridge 2–3 +
+  DSI scanout 2–4 + GT911 0.5–1 = 4.5–8, rounded to 5–8.)
 - **Track A complete incl. full parts host** (+1b 3–6):
-  **13–27 weeks ≈ 3.0–6.2 months**. Add 2–5 weeks if EMAC (1c) is in
-  scope, 3–6 if LX7 x86_64 JIT is needed.
+  **14–28 weeks ≈ 3.2–6.4 months**. Add 2–5 weeks if EMAC (1c) is in
+  scope, 3–6 if LX7 x86_64 JIT is needed, 1–2 if the optional Phase 2
+  TLB triggers. The unknown-multiplier branch (Phase 2 gate) is not in
+  these totals; it re-prices Phase 4 if it fires.
 - **Track B** (Phases 0+1+2+3+4): 1–2 + 6–10 + 2–5 + 1–3 + 4–12 =
   **14–32 weeks ≈ 3.2–7.4 months**.
 
@@ -511,7 +599,7 @@ spike is for.
 | Option | Cost | Ceiling | Verdict |
 |---|---|---|---|
 | Accept closed core | Zero | ~49% real-time (VM), RGB pixels never flow | Fine for UI iteration, not for timing-sensitive work |
-| **Track A: build on esp32sim** | Phase 0 spike, then staged bridge + missing P4 models (DSI/GT911, EMAC gated) + x86_64 JIT backend; 10–21 wks to P4 real-time | Real-time plausible; S3 + RV32 already have block cache & AArch64/WASM JIT | **Recommended**, pending spike |
+| **Track A: build on esp32sim** | Phase 0 spike, then staged bridge + missing P4 models (DSI/GT911, EMAC gated) + x86_64 JIT backend; 11–22 wks to P4 real-time | Real-time plausible; S3 + RV32 already have block cache & AArch64/WASM JIT | **Recommended**, pending spike |
 | Track B: own clean-room core | 14–32 weeks (≈3.2–7.4 months) | Full control, parts-native | Only if spike shows esp32sim can't host our parts/protocol or P4 model is too shallow |
 | QEMU-based (Espressif fork) | Low to start | TCG speed, but GPL-2.0, no P4, Wi-Fi/BLE unsupported, no parts model | Rejected: licence + missing P4 |
 | Ask Espressif | One email | RGB emitter maybe; core speed no | Separate track, already drafted; do it regardless, it doesn't block this |
@@ -587,18 +675,23 @@ Phase 0, day one: (1) re-baseline `open-solar-esp32-muse-opt.bin` on the
 **closed core** in a single 60 s run measuring both `emulated_s / wall_s`
 and `frames / emulated_s` directly; (2) build esp32sim from source on
 the VM, fetch the mask ROMs (including P4 rev ≥ 3), and pass our merged
-flash image (`open-solar-esp32-muse-opt.bin`) directly via
-`--flash-image` (padding to `--flash-mb` only if esp32sim requires it)
+flash image (`open-solar-esp32-muse-opt.bin`, 32 MB) directly via
+`--flash-image --flash-mb 32` (esp32sim's P4 flash defaults to 16 MB
+and an undersized flash panics — our images are longer than the
+default, not shorter)
 on the P4 model headless for 60 s with `--log-periph`, `--psram-mb`
 matching the board (default 0 MB would boot wrong for reasons unrelated
 to the spike question), and `perf record`. Do not pass `--net nat`
 expecting muse networking: it requires `--wifi` and serves the Wi-Fi AP
 path, not EMAC. Record boot progress, where boot stops/continues on the
 known-absent DSI DPI / P4 GT911 / EMAC registers, `emulated_s / wall_s`,
-and top CPU hotspots (using `--stub` past DSI init if muse halts, plus a
-P4 workload that already runs on esp32sim such as `test_apps/coremark`
-or its P4 demo). Same for the CrowPanel S3 merged flash binary (with its
-board's `--psram-mb` and `Touch-LCD-4B` RGB check). That single result —
+and top CPU hotspots (using the `--stub` symbol/address identified in
+Phase 0 prep if muse halts at DSI init — or recording the halt point if
+no stub was identified — plus a P4 compute workload: `test_apps/coremark`
+fetched/built from espressif/esp-emulator in prep, or esp32sim's own P4
+demo). Same for the CrowPanel S3 merged flash binary (`--flash-mb 4`
+for its 4 MB image against the 2 MB S3 default, its board's
+`--psram-mb`, and `Touch-LCD-4B` RGB check). That single result —
 closed-core guest fps, boots or not, missing blocks, real-time ratio,
 and hotspot profile — decides whether Track A is real before any larger
 commitment.
@@ -607,7 +700,7 @@ commitment.
 
 - This repo: `docs/guides/FEATURES.md`, `proto/esp_cosim.proto`,
   `proto/PART_ABI.md`, `esp-part/src/lib.rs`,
-  `tools/esp-emu-gui/src/{cosim,control,emu}.rs`,
+  `tools/esp-emu-gui/src/{cosim,control,emu,rgb}.rs`,
   `examples/boards/{dsi-touch,crowpanel}/board.json`
 - Native GUI plan §8 (`esp-emu-native-gui-plan.md`, workspace copy):
   original 60 fps analysis and 1–3 month JIT estimate
