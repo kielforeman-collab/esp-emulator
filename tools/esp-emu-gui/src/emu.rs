@@ -1,0 +1,433 @@
+//! The emulator child process: spawn, restart, pause (audit M8).
+//!
+//! The GUI spawns the prebuilt `esp-emu` binary and talks to it
+//! over cosim/control TCP; it does not touch the emulator core.
+//! [`restart_emu`] is the Reset button / Apply & restart path,
+//! with the spawn-first ordering from audit M10.
+
+use crate::chrome::ConsoleLog;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Everything needed to (re)spawn the emulator child.
+pub(crate) struct EmuConfig {
+    pub(crate) esp_emu: String,
+    pub(crate) chip: String,
+    pub(crate) cosim_addr: String,
+    pub(crate) control_addr: String,
+    pub(crate) log_path: String,
+}
+
+/// The running emulator child, shared with the event loop so the
+/// Reset button / Pause can reach it. Reader threads (spawned in
+/// `spawn_emu`) hold the pipes, not this struct.
+pub(crate) struct EmuProc {
+    pub(crate) child: Child,
+    // No pid field (audit L11): it was write-only. Pause/resume
+    // signal through the `emu_pid` atomic, which restart_emu
+    // updates; that atomic is the live pid.
+}
+
+/// One reader thread per child stream: every line goes to the log
+/// file *and* the chrome console — the two agree line for line.
+/// The thread exits on EOF (child killed / exited).
+fn spawn_tee_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    console: Arc<ConsoleLog>,
+    log_sink: Arc<Mutex<File>>,
+) {
+    std::thread::spawn(move || {
+        let mut br = BufReader::new(reader);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match br.read_line(&mut line) {
+                Ok(0) => break, // EOF: child gone
+                Ok(_) => {
+                    let text = line.trim_end_matches(['\n', '\r']).to_string();
+                    if let Ok(mut f) = log_sink.lock() {
+                        let _ = writeln!(f, "{text}");
+                        let _ = f.flush();
+                    }
+                    console.push(text);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Spawn the emulator with piped stdout/stderr. The caller owns
+/// the returned `Child` (in `EmuProc`); the pipes are owned by
+/// the tee-reader threads.
+pub(crate) fn spawn_emu(
+    cfg: &EmuConfig,
+    firmware: &str,
+    board: &str,
+    console: &Arc<ConsoleLog>,
+    log_sink: &Arc<Mutex<File>>,
+) -> std::io::Result<Child> {
+    println!(
+        "gui: spawning {} --chip {} --firmware {} --cosim-tcp {} --control-tcp {} --net user{}",
+        cfg.esp_emu,
+        cfg.chip,
+        firmware,
+        cfg.cosim_addr,
+        cfg.control_addr,
+        if board.is_empty() {
+            String::new()
+        } else {
+            format!(" --cosim-board {board}")
+        }
+    );
+    let mut cmd = Command::new(&cfg.esp_emu);
+    cmd.arg("--chip")
+        .arg(&cfg.chip)
+        .arg("--firmware")
+        .arg(firmware)
+        .arg("--cosim-tcp")
+        .arg(&cfg.cosim_addr)
+        .arg("--control-tcp")
+        .arg(&cfg.control_addr)
+        .arg("--net")
+        .arg("user");
+    if !board.is_empty() {
+        cmd.arg("--cosim-board").arg(board);
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let Some(out) = child.stdout.take() {
+        spawn_tee_reader(out, console.clone(), log_sink.clone());
+    }
+    if let Some(err) = child.stderr.take() {
+        spawn_tee_reader(err, console.clone(), log_sink.clone());
+    }
+    Ok(child)
+}
+
+/// Spawn a replacement emulator and give it a short grace
+/// period to prove it stays up. `Exited` is kept distinct from
+/// a spawn error: a child that starts but dies immediately is
+/// the expected shape of a port-bind failure while the old
+/// child still holds the cosim/control ports, whereas a spawn
+/// error (missing/non-executable binary) means no replacement
+/// is possible at all and the old session must be left alone.
+enum SpawnOutcome {
+    Up(Child),
+    Exited(String),
+}
+
+fn spawn_and_grace(
+    cfg: &EmuConfig,
+    firmware: &str,
+    board: &str,
+    console: &Arc<ConsoleLog>,
+    log_sink: &Arc<Mutex<File>>,
+) -> Result<SpawnOutcome, String> {
+    let mut child = spawn_emu(cfg, firmware, board, console, log_sink)
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    // ~300 ms: long enough for a startup bind/config failure to
+    // surface, short enough that Reset still feels immediate.
+    for _ in 0..12 {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(SpawnOutcome::Exited(status.to_string())),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot poll new emulator: {e}"));
+            }
+        }
+    }
+    Ok(SpawnOutcome::Up(child))
+}
+
+/// Full child-process restart (the Reset button / Apply & restart):
+/// respawn with the given firmware/board, then retire the old
+/// child. The cosim and control threads reconnect on their own
+/// (same ports); the old tee readers exit on EOF. Validates the
+/// paths first so a typo can never kill a running session. Also
+/// stores the new pid in `emu_pid` — `set_paused` signals
+/// through that atomic, and without this update Pause after a
+/// Reset SIGSTOPs the dead original pid (Phase 4 bug 1).
+///
+/// Ordering (audit M10): the replacement is spawned *before*
+/// the old child is killed and before the log is truncated, so
+/// a spawn failure (bad `esp-emu` path, missing binary) leaves
+/// the running session and its log untouched. The one wrinkle
+/// is ports: the old child still holds the cosim/control
+/// listeners, so a replacement that dies immediately is most
+/// likely a bind failure — in that case the old child is
+/// retired and the spawn retried once with the ports free.
+/// The log is truncated only once a replacement is actually
+/// up, so a failed restart keeps the old run's diagnostics.
+/// (Startup lines the new child prints during the grace poll
+/// land in the console but are truncated out of the log file;
+/// everything after the swap is logged as before.)
+pub(crate) fn restart_emu(
+    emu: &Arc<Mutex<EmuProc>>,
+    emu_pid: &Arc<AtomicU32>,
+    cfg: &EmuConfig,
+    firmware: &str,
+    board: &str,
+    console: &Arc<ConsoleLog>,
+    log_sink: &Arc<Mutex<File>>,
+) -> Result<(), String> {
+    if !std::path::Path::new(firmware).exists() {
+        return Err(format!("firmware {firmware} does not exist"));
+    }
+    if !board.is_empty() && !std::path::Path::new(board).exists() {
+        return Err(format!("board {board} does not exist"));
+    }
+    let mut proc = emu.lock().map_err(|e| format!("emu lock: {e}"))?;
+    // Spawn first: on a spawn error nothing has been touched.
+    let child = match spawn_and_grace(cfg, firmware, board, console, log_sink)? {
+        SpawnOutcome::Up(child) => child,
+        SpawnOutcome::Exited(status) => {
+            // Most likely the old child's ports. Retire it and
+            // retry once; the log is still not truncated, so if
+            // the retry also dies the old diagnostics survive.
+            console.push(format!(
+                "--- reset: replacement exited immediately ({status}); retiring old emulator and retrying ---"
+            ));
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            match spawn_and_grace(cfg, firmware, board, console, log_sink) {
+                Ok(SpawnOutcome::Up(child)) => child,
+                Ok(SpawnOutcome::Exited(status)) => {
+                    emu_pid.store(0, Ordering::SeqCst);
+                    return Err(format!(
+                        "new emulator exited immediately ({status}); log preserved at {}",
+                        cfg.log_path
+                    ));
+                }
+                Err(e) => {
+                    emu_pid.store(0, Ordering::SeqCst);
+                    return Err(format!("{e}; log preserved at {}", cfg.log_path));
+                }
+            }
+        }
+    };
+    // A replacement is up: truncate the log for the new run.
+    // If even that fails, kill the replacement; the old child
+    // (if it was not already retired for the retry) keeps its
+    // session and log.
+    let mut child = child;
+    match File::create(&cfg.log_path) {
+        Ok(f) => match log_sink.lock() {
+            Ok(mut sink) => *sink = f,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("log lock: {e}"));
+            }
+        },
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("cannot create log {}: {e}", cfg.log_path));
+        }
+    }
+    console.push("--- reset: emulator restarted ---".to_string());
+    // Retire the old child (a no-op if the retry path already
+    // did) and install the replacement.
+    let _ = proc.child.kill();
+    let _ = proc.child.wait();
+    emu_pid.store(child.id(), Ordering::SeqCst);
+    proc.child = child;
+    Ok(())
+}
+
+/// SIGSTOP (pause) / SIGCONT (resume) the emulator child. The
+/// core stops mid-tick; the cosim thread spins on its 500 ms read
+/// timeout and the control thread on its 2 s reply timeout, and
+/// both resume cleanly — no reconnect storm, no lost frames
+/// (the guest simply produces none while stopped).
+pub(crate) fn set_paused(paused: bool, pid: &Arc<AtomicU32>) -> String {
+    let pid = pid.load(Ordering::SeqCst);
+    if pid == 0 {
+        return "pause: no emulator running".to_string();
+    }
+    let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
+    let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+    if rc == 0 {
+        if paused {
+            "paused (SIGSTOP)".to_string()
+        } else {
+            "resumed (SIGCONT)".to_string()
+        }
+    } else {
+        format!("pause failed: {}", std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- restart_emu (audit M10) ---------------------------------
+    // Fake emulator scripts: one that stays up, one that exits
+    // immediately, and a missing binary. Unix-only (shell
+    // scripts + sleep), like the GUI's own pause signalling.
+
+    #[cfg(unix)]
+    struct RestartFixture {
+        dir: std::path::PathBuf,
+        firmware: String,
+        log_path: String,
+        emu: Arc<Mutex<EmuProc>>,
+        emu_pid: Arc<AtomicU32>,
+        console: Arc<ConsoleLog>,
+        log_sink: Arc<Mutex<File>>,
+        old_pid: u32,
+    }
+
+    #[cfg(unix)]
+    fn restart_fixture(name: &str) -> RestartFixture {
+        let dir =
+            std::env::temp_dir().join(format!("esp-emu-gui-restart-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let firmware = dir.join("fw.bin");
+        std::fs::write(&firmware, b"fake").unwrap();
+        let log_path = dir.join("emu.log");
+        std::fs::write(&log_path, "old run diagnostics\n").unwrap();
+        let log_sink = Arc::new(Mutex::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap(),
+        ));
+        // The "old session": a long sleep standing in for esp-emu.
+        let old = Command::new("sleep").arg("60").spawn().unwrap();
+        let old_pid = old.id();
+        RestartFixture {
+            firmware: firmware.to_string_lossy().into_owned(),
+            log_path: log_path.to_string_lossy().into_owned(),
+            emu: Arc::new(Mutex::new(EmuProc { child: old })),
+            emu_pid: Arc::new(AtomicU32::new(old_pid)),
+            console: Arc::new(ConsoleLog::new(100)),
+            log_sink,
+            old_pid,
+            dir,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn cfg_for(fx: &RestartFixture, esp_emu: String) -> EmuConfig {
+        EmuConfig {
+            esp_emu,
+            chip: "esp32p4".to_string(),
+            cosim_addr: "127.0.0.1:5597".to_string(),
+            control_addr: "127.0.0.1:5556".to_string(),
+            log_path: fx.log_path.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn old_child_running(fx: &RestartFixture) -> bool {
+        fx.emu.lock().unwrap().child.try_wait().unwrap().is_none()
+    }
+
+    #[cfg(unix)]
+    fn cleanup(fx: &RestartFixture) {
+        let mut proc = fx.emu.lock().unwrap();
+        let _ = proc.child.kill();
+        let _ = proc.child.wait();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_spawn_failure_leaves_old_session_and_log() {
+        // Audit M10: a missing binary must not kill the running
+        // session or truncate its log.
+        let fx = restart_fixture("spawn-fail");
+        let cfg = cfg_for(
+            &fx,
+            fx.dir
+                .join("no-such-esp-emu")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let err = restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap_err();
+        assert!(err.contains("spawn failed"), "{err}");
+        assert!(old_child_running(&fx), "old session must survive");
+        assert_eq!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert_eq!(
+            std::fs::read_to_string(&fx.log_path).unwrap(),
+            "old run diagnostics\n"
+        );
+        cleanup(&fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_success_swaps_child_and_truncates_log() {
+        let fx = restart_fixture("success");
+        let script = write_script(&fx.dir, "fake-esp-emu", "#!/bin/sh\nexec sleep 60\n");
+        let cfg = cfg_for(&fx, script);
+        restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap();
+        assert_ne!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert!(old_child_running(&fx), "replacement must be up");
+        // Log truncated for the new run (old diagnostics gone).
+        assert_eq!(std::fs::read_to_string(&fx.log_path).unwrap(), "");
+        cleanup(&fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_immediate_exit_preserves_log() {
+        // A replacement that dies at once (twice: probe + retry
+        // with ports free) fails the restart, but the old log
+        // is preserved for diagnosis.
+        let fx = restart_fixture("immediate-exit");
+        let script = write_script(&fx.dir, "dying-esp-emu", "#!/bin/sh\nexit 3\n");
+        let cfg = cfg_for(&fx, script);
+        let err = restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap_err();
+        assert!(err.contains("exited immediately"), "{err}");
+        assert!(err.contains("log preserved"), "{err}");
+        let log = std::fs::read_to_string(&fx.log_path).unwrap();
+        assert!(log.contains("old run diagnostics"), "log: {log:?}");
+        cleanup(&fx);
+    }
+}
