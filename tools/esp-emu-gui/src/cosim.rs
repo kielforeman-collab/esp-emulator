@@ -107,10 +107,13 @@ fn decode(buf: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
                     None => break,
                 };
                 i = ni;
-                let n = n as usize;
-                if i + n > buf.len() {
+                // Compare before casting/adding: a hostile or
+                // corrupt length near u64::MAX would overflow
+                // `i + n` (panic in debug, wrap in release).
+                if n > (buf.len() - i) as u64 {
                     break;
                 }
+                let n = n as usize;
                 out.push((num, wire, buf[i..i + n].to_vec()));
                 i += n;
             }
@@ -136,6 +139,70 @@ fn decode(buf: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
 
 fn varint_value(payload: &[u8]) -> u64 {
     read_varint(payload, 0).map(|(v, _)| v).unwrap_or(0)
+}
+
+/// Parsed `DpiFormat` (DsiEvent field 2): 1=streaming, 2=width,
+/// 3=height, 4=format (1=RGB565, 2=BGR888). `bpp` is 0 for an
+/// unknown format, which the caller treats as fatal.
+struct DpiFormat {
+    streaming: bool,
+    width: usize,
+    height: usize,
+    format: u64,
+    bpp: usize,
+}
+
+fn parse_dpi_format(ev: &[u8]) -> DpiFormat {
+    let mut f = DpiFormat {
+        streaming: false,
+        width: 0,
+        height: 0,
+        format: 0,
+        bpp: 0,
+    };
+    for (num, _w, v) in decode(ev) {
+        match num {
+            1 => f.streaming = varint_value(&v) != 0,
+            2 => f.width = varint_value(&v) as usize,
+            3 => f.height = varint_value(&v) as usize,
+            4 => f.format = varint_value(&v),
+            _ => {}
+        }
+    }
+    f.bpp = match f.format {
+        1 => 2, // RGB565
+        2 => 3, // BGR888
+        _ => 0,
+    };
+    f
+}
+
+/// Parsed `DpiRows` (DsiEvent field 3): 1=frame, 2=y, 3=rows,
+/// 4=pixels.
+struct DpiRows {
+    frame: u64,
+    y: usize,
+    rows: usize,
+    pixels: Vec<u8>,
+}
+
+fn parse_dpi_rows(ev: &[u8]) -> DpiRows {
+    let mut r = DpiRows {
+        frame: 0,
+        y: 0,
+        rows: 0,
+        pixels: Vec::new(),
+    };
+    for (num, _w, v) in decode(ev) {
+        match num {
+            1 => r.frame = varint_value(&v),
+            2 => r.y = varint_value(&v) as usize,
+            3 => r.rows = varint_value(&v) as usize,
+            4 => r.pixels = v,
+            _ => {}
+        }
+    }
+    r
 }
 
 fn read_exact(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
@@ -450,32 +517,16 @@ pub fn run_cosim(
                     }
                     2 => {
                         stats.format_events.fetch_add(1, Ordering::Relaxed);
-                        let mut streaming = false;
-                        let mut w = 0usize;
-                        let mut h = 0usize;
-                        let mut fmt = 0u64;
-                        for (fn_, _fw, fv) in decode(&ev) {
-                            match fn_ {
-                                1 => streaming = varint_value(&fv) != 0,
-                                2 => w = varint_value(&fv) as usize,
-                                3 => h = varint_value(&fv) as usize,
-                                4 => fmt = varint_value(&fv),
-                                _ => {}
-                            }
-                        }
-                        let new_bpp = match fmt {
-                            1 => 2, // RGB565
-                            2 => 3, // BGR888
-                            _ => 0,
-                        };
+                        let f = parse_dpi_format(&ev);
+                        let (streaming, fmt, new_bpp) = (f.streaming, f.format, f.bpp);
                         if new_bpp == 0 {
                             eprintln!("cosim: unknown pixel format {fmt}, stopping");
                             return;
                         }
                         stats.format.store(fmt, Ordering::Relaxed);
-                        if (w, h, new_bpp) != (width, height, bpp) {
-                            width = w;
-                            height = h;
+                        if (f.width, f.height, new_bpp) != (width, height, bpp) {
+                            width = f.width;
+                            height = f.height;
                             bpp = new_bpp;
                             // Publish the blank frame of the new
                             // geometry so the GUI resizes its buffer.
@@ -494,22 +545,10 @@ pub fn run_cosim(
                     }
                     3 => {
                         stats.rows_events.fetch_add(1, Ordering::Relaxed);
-                        let mut fno = 0u64;
-                        let mut y = 0usize;
-                        let mut rows = 0usize;
-                        let mut pixels: Vec<u8> = Vec::new();
-                        for (rn, _rw, rv) in decode(&ev) {
-                            match rn {
-                                1 => fno = varint_value(&rv),
-                                2 => y = varint_value(&rv) as usize,
-                                3 => rows = varint_value(&rv) as usize,
-                                4 => pixels = rv,
-                                _ => {}
-                            }
-                        }
+                        let r = parse_dpi_rows(&ev);
                         // Publish on completion (all rows covered),
                         // not on next-frame arrival (audit M2).
-                        for frame in assembler.apply_rows(fno, y, rows, &pixels) {
+                        for frame in assembler.apply_rows(r.frame, r.y, r.rows, &r.pixels) {
                             stats.frames.fetch_add(1, Ordering::Relaxed);
                             shared.publish(Arc::new(frame));
                             let _ = proxy.send_event(());
@@ -601,5 +640,349 @@ mod tests {
         assert!(a.apply_rows(1, 3, 2, &chunk(2, 0xffff)).is_empty());
         assert!(a.apply_rows(1, 0, 3, &chunk(3, 0xffff)).is_empty());
         assert_eq!(a.apply_rows(1, 3, 1, &chunk(1, 0xffff)).len(), 1);
+    }
+
+    // --- audit M7: decoder / converter tests ---
+
+    /// Wire-type 1 (64-bit) field with raw payload bytes.
+    fn fixed64(num: u64, payload: [u8; 8]) -> Vec<u8> {
+        let mut out = varint((num << 3) | 1);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Wire-type 5 (32-bit) field with raw payload bytes.
+    fn fixed32(num: u64, payload: [u8; 4]) -> Vec<u8> {
+        let mut out = varint((num << 3) | 5);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn varint_encoder_round_trips_boundaries() {
+        // Exact encodings at the 7-bit group boundaries.
+        assert_eq!(varint(0), [0x00]);
+        assert_eq!(varint(127), [0x7f]);
+        assert_eq!(varint(128), [0x80, 0x01]);
+        assert_eq!(varint(300), [0xac, 0x02]);
+        assert_eq!(varint(16_384), [0x80, 0x80, 0x01]);
+        assert_eq!(
+            varint(u64::MAX),
+            [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+        );
+        for v in [0, 1, 63, 127, 128, 300, 16_383, 16_384, 1 << 32, u64::MAX] {
+            let enc = varint(v);
+            assert_eq!(read_varint(&enc, 0), Some((v, enc.len())), "value {v}");
+        }
+    }
+
+    #[test]
+    fn read_varint_offset_and_truncation() {
+        let buf = [0xaa, 0xac, 0x02, 0xbb];
+        // Reads at an offset and reports the next index.
+        assert_eq!(read_varint(&buf, 1), Some((300, 3)));
+        // Empty input, offset past the end, and a continuation
+        // byte with nothing after it are all None, not a panic.
+        assert_eq!(read_varint(&[], 0), None);
+        assert_eq!(read_varint(&buf, buf.len()), None);
+        assert_eq!(read_varint(&buf, buf.len() + 10), None);
+        assert_eq!(read_varint(&[0x80], 0), None);
+        assert_eq!(read_varint(&[0xff, 0xff], 0), None);
+    }
+
+    #[test]
+    fn read_varint_rejects_overlong_beyond_64_bits() {
+        // Ten continuation bytes: the shift >= 70 guard fires.
+        assert_eq!(read_varint(&[0xff; 10], 0), None);
+        // Eleven bytes, even with a terminator, is rejected.
+        let mut eleven = vec![0xff; 10];
+        eleven.push(0x01);
+        assert_eq!(read_varint(&eleven, 0), None);
+        // But the canonical 10-byte u64::MAX is accepted.
+        let max = varint(u64::MAX);
+        assert_eq!(max.len(), 10);
+        assert_eq!(read_varint(&max, 0), Some((u64::MAX, 10)));
+    }
+
+    #[test]
+    fn decode_empty_and_mixed_fields_in_order() {
+        assert!(decode(&[]).is_empty());
+        let mut buf = field(1, 300);
+        buf.extend(ld(2, b"hi"));
+        buf.extend(field(1, 7)); // duplicate field, kept in order
+        buf.extend(ld(3, &[])); // empty length-delimited payload
+        buf.extend(field(536_870_911, 1)); // largest legal field no.
+        let out = decode(&buf);
+        assert_eq!(out.len(), 5);
+        assert_eq!((out[0].0, out[0].1), (1, 0));
+        assert_eq!(varint_value(&out[0].2), 300);
+        assert_eq!(out[1], (2, 2, b"hi".to_vec()));
+        assert_eq!((out[2].0, varint_value(&out[2].2)), (1, 7));
+        assert_eq!(out[3], (3, 2, Vec::new()));
+        assert_eq!((out[4].0, varint_value(&out[4].2)), (536_870_911, 1));
+    }
+
+    #[test]
+    fn decode_unknown_fields_do_not_disturb_known_ones() {
+        // Unknown fields of every wire type interleaved between
+        // known ones: the known fields still parse, in order.
+        let mut buf = field(1, 42);
+        buf.extend(field(50, 1));
+        buf.extend(ld(51, b"skip me"));
+        buf.extend(fixed64(52, [1, 2, 3, 4, 5, 6, 7, 8]));
+        buf.extend(fixed32(53, [9, 10, 11, 12]));
+        buf.extend(field(2, 43));
+        let known: Vec<(u64, u64)> = decode(&buf)
+            .iter()
+            .filter(|(num, _, _)| *num <= 2)
+            .map(|(num, _, v)| (*num, varint_value(v)))
+            .collect();
+        assert_eq!(known, [(1, 42), (2, 43)]);
+    }
+
+    #[test]
+    fn decode_wire_types_1_and_5_payloads() {
+        let mut buf = fixed64(4, [0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01]);
+        buf.extend(fixed32(5, [0xde, 0xad, 0xbe, 0xef]));
+        buf.extend(field(6, 1)); // parsing continues after them
+        let out = decode(&buf);
+        assert_eq!(out.len(), 3);
+        // Payloads are the raw bytes, order preserved.
+        assert_eq!(out[0], (4, 1, vec![8, 7, 6, 5, 4, 3, 2, 1]));
+        assert_eq!(out[1], (5, 5, vec![0xde, 0xad, 0xbe, 0xef]));
+        assert_eq!((out[2].0, varint_value(&out[2].2)), (6, 1));
+    }
+
+    #[test]
+    fn decode_unknown_wire_type_stops_but_keeps_prior() {
+        // Wire types 3/4 (deprecated groups) and 6/7 (invalid):
+        // decoding stops there; fields already read survive, and
+        // nothing after the bad tag is misparsed as a field.
+        for wire in [3u64, 4, 6, 7] {
+            let mut buf = field(1, 1);
+            buf.extend(varint((2 << 3) | wire));
+            buf.extend(field(3, 3));
+            let out = decode(&buf);
+            assert_eq!(out.len(), 1, "wire type {wire}");
+            assert_eq!((out[0].0, varint_value(&out[0].2)), (1, 1));
+        }
+    }
+
+    #[test]
+    fn decode_truncated_inputs_stop_cleanly() {
+        // Each tail is a truncated field of a different shape;
+        // after a valid field, decode keeps the valid one and
+        // stops — no panic, no phantom field.
+        let tails: Vec<Vec<u8>> = vec![
+            vec![0x80],                             // truncated tag varint
+            vec![0x08],                             // varint tag, no value
+            vec![0x08, 0x80],                       // truncated varint value
+            vec![(1 << 3) | 2],                     // ld tag, no length
+            vec![(1 << 3) | 2, 0x80],               // truncated ld length
+            [(1 << 3) | 2, 5, b'a', b'b'].to_vec(), // ld payload short
+            fixed64(1, [0; 8])[..8].to_vec(),       // 64-bit payload short
+            fixed32(1, [0; 4])[..4].to_vec(),       // 32-bit payload short
+        ];
+        for tail in tails {
+            assert!(decode(&tail).is_empty(), "tail {tail:02x?}");
+            let mut buf = field(9, 9);
+            buf.extend_from_slice(&tail);
+            let out = decode(&buf);
+            assert_eq!(out.len(), 1, "tail {tail:02x?}");
+            assert_eq!((out[0].0, varint_value(&out[0].2)), (9, 9));
+        }
+    }
+
+    #[test]
+    fn decode_huge_length_delimited_does_not_overflow() {
+        // A corrupt/hostile length near u64::MAX must be rejected
+        // as truncated, not overflow `i + n` (panic in debug,
+        // wrap-and-slice in release).
+        for len in [u64::MAX, u64::MAX - 1, 1 << 63, 6] {
+            let mut buf = field(9, 9);
+            buf.extend(varint((1 << 3) | 2));
+            buf.extend(varint(len));
+            buf.extend_from_slice(b"12345"); // 5 bytes available
+            let out = decode(&buf);
+            assert_eq!(out.len(), 1, "len {len}");
+            assert_eq!(out[0].0, 9);
+        }
+        // Exactly the available length is accepted.
+        let mut buf = varint((1 << 3) | 2);
+        buf.extend(varint(5));
+        buf.extend_from_slice(b"12345");
+        assert_eq!(decode(&buf), [(1, 2, b"12345".to_vec())]);
+    }
+
+    #[test]
+    fn varint_value_defaults_and_trailing_bytes() {
+        assert_eq!(varint_value(&[]), 0);
+        assert_eq!(varint_value(&[0x80]), 0); // truncated
+        assert_eq!(varint_value(&varint(300)), 300);
+        // Trailing bytes after the varint are ignored.
+        assert_eq!(varint_value(&[0x01, 0xff, 0xff]), 1);
+    }
+
+    #[test]
+    fn rgb565_known_pixels() {
+        // Black, white, primaries, and mid-tones checking the
+        // bit-replication expansion (not a plain shift, which
+        // would cap white at 248/252/248).
+        let cases: [(u16, [u8; 4]); 7] = [
+            (0x0000, [0, 0, 0, 255]),
+            (0xffff, [255, 255, 255, 255]),
+            (0xf800, [255, 0, 0, 255]),
+            (0x07e0, [0, 255, 0, 255]),
+            (0x001f, [0, 0, 255, 255]),
+            (0x4208, [66, 65, 66, 255]),
+            (0x1234, [16, 69, 165, 255]),
+        ];
+        for (v, want) in cases {
+            let mut dst = [0u8; 4];
+            rgb565_to_rgba(&v.to_le_bytes(), &mut dst);
+            assert_eq!(dst, want, "pixel {v:#06x}");
+        }
+    }
+
+    #[test]
+    fn rgb565_multiple_pixels_and_trailing_byte() {
+        let mut src = Vec::new();
+        src.extend(0xf800u16.to_le_bytes());
+        src.extend(0x001fu16.to_le_bytes());
+        src.push(0xaa); // trailing half-pixel: ignored
+        let mut dst = [0xeeu8; 12];
+        rgb565_to_rgba(&src, &mut dst);
+        assert_eq!(&dst[..4], &[255, 0, 0, 255]);
+        assert_eq!(&dst[4..8], &[0, 0, 255, 255]);
+        // Nothing written past the converted pixels.
+        assert_eq!(&dst[8..], &[0xee; 4]);
+    }
+
+    #[test]
+    fn bgr888_known_pixels_and_trailing_bytes() {
+        // Source order is B,G,R; destination R,G,B,A.
+        let src = [
+            0, 0, 0, // black
+            255, 255, 255, // white
+            0, 0, 255, // red
+            0, 255, 0, // green
+            255, 0, 0, // blue
+            30, 20, 10, // arbitrary: R=10 G=20 B=30
+            0xaa, 0xbb, // trailing partial pixel: ignored
+        ];
+        let mut dst = [0xeeu8; 28];
+        bgr888_to_rgba(&src, &mut dst);
+        assert_eq!(&dst[..4], &[0, 0, 0, 255]);
+        assert_eq!(&dst[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&dst[8..12], &[255, 0, 0, 255]);
+        assert_eq!(&dst[12..16], &[0, 255, 0, 255]);
+        assert_eq!(&dst[16..20], &[0, 0, 255, 255]);
+        assert_eq!(&dst[20..24], &[10, 20, 30, 255]);
+        assert_eq!(&dst[24..], &[0xee; 4]);
+    }
+
+    /// One EmulatorMessage carrying a DsiEvent (field 36) with a
+    /// single sub-field, as it arrives off the wire.
+    fn dsi_event(sub_field: u64, inner: &[u8]) -> Vec<u8> {
+        ld(36, &ld(sub_field, inner))
+    }
+
+    /// Feed one wire message through the same decode + parse +
+    /// assemble steps `run_cosim` performs (minus the socket),
+    /// returning any frames published.
+    fn feed(a: &mut FrameAssembler, msg: &[u8]) -> Vec<Frame> {
+        let mut out = Vec::new();
+        for (num, _w, v) in decode(msg) {
+            if num != 36 {
+                continue;
+            }
+            for (en, _ew, ev) in decode(&v) {
+                match en {
+                    2 => {
+                        let f = parse_dpi_format(&ev);
+                        assert_ne!(f.bpp, 0, "unknown format {}", f.format);
+                        a.set_geometry(f.width, f.height, f.bpp);
+                    }
+                    3 => {
+                        let r = parse_dpi_rows(&ev);
+                        out.extend(a.apply_rows(r.frame, r.y, r.rows, &r.pixels));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn synthetic_rgb565_format_and_rows_stream_publishes_frame() {
+        // Audit M7: a synthetic DpiFormat + DpiRows stream,
+        // encoded as real protobuf bytes, through decode, the
+        // field parsers, and frame assembly.
+        let mut format = field(1, 1); // streaming
+        format.extend(field(2, 2)); // width
+        format.extend(field(3, 2)); // height
+        format.extend(field(4, 1)); // RGB565
+        format.extend(field(99, 7)); // unknown field: skipped
+        let mut a = FrameAssembler::new();
+        assert!(feed(&mut a, &dsi_event(2, &format)).is_empty());
+
+        // Row 0: red, green. Row 1: blue, white. Sent as two
+        // DpiRows chunks; the frame publishes on the second.
+        let row = |y: u64, px: [u16; 2]| {
+            let mut pixels = Vec::new();
+            for p in px {
+                pixels.extend(p.to_le_bytes());
+            }
+            let mut rows = field(1, 1); // frame
+            rows.extend(field(2, y));
+            rows.extend(field(3, 1)); // rows
+            rows.extend(ld(4, &pixels));
+            rows.extend(ld(98, b"future")); // unknown field: skipped
+            dsi_event(3, &rows)
+        };
+        assert!(feed(&mut a, &row(0, [0xf800, 0x07e0])).is_empty());
+        let out = feed(&mut a, &row(1, [0x001f, 0xffff]));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].content);
+        assert_eq!((out[0].width, out[0].height), (2, 2));
+        assert_eq!(
+            out[0].rgba,
+            [
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                255, 255, 255, 255, // white
+            ]
+        );
+    }
+
+    #[test]
+    fn synthetic_bgr888_stream_and_unknown_format() {
+        let mut format = field(1, 1);
+        format.extend(field(2, 2));
+        format.extend(field(3, 1));
+        format.extend(field(4, 2)); // BGR888
+        let mut a = FrameAssembler::new();
+        assert!(feed(&mut a, &dsi_event(2, &format)).is_empty());
+
+        let mut rows = field(1, 5); // frame
+        rows.extend(field(2, 0));
+        rows.extend(field(3, 1));
+        rows.extend(ld(4, &[0, 0, 255, 255, 0, 0])); // red, blue in BGR
+        let out = feed(&mut a, &dsi_event(3, &rows));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
+
+        // Unknown pixel format parses to bpp 0, which run_cosim
+        // treats as fatal; missing fields default to zero.
+        let mut bad = field(4, 7);
+        bad.extend(field(2, 2));
+        let f = parse_dpi_format(&bad);
+        assert_eq!((f.format, f.bpp, f.width, f.height), (7, 0, 2, 0));
+        let f = parse_dpi_format(&[]);
+        assert_eq!((f.streaming, f.format, f.bpp), (false, 0, 0));
+        let r = parse_dpi_rows(&[]);
+        assert_eq!((r.frame, r.y, r.rows, r.pixels.len()), (0, 0, 0, 0));
     }
 }
