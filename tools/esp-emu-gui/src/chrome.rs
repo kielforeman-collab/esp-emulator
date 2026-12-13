@@ -50,7 +50,7 @@ impl ConsoleLog {
     }
 
     pub fn push(&self, line: String) {
-        let mut lines = self.lines.lock().unwrap();
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
         if lines.len() >= self.cap {
             lines.pop_front();
         }
@@ -71,15 +71,20 @@ impl ConsoleLog {
     }
 
     pub fn snapshot(&self) -> Vec<String> {
-        self.lines.lock().unwrap().iter().cloned().collect()
+        self.lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.lines.lock().unwrap().len()
+        self.lines.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn clear(&self) {
-        self.lines.lock().unwrap().clear();
+        self.lines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.dirty.store(true, Ordering::SeqCst);
     }
 }
@@ -158,6 +163,10 @@ pub struct Chrome {
     /// to 1000 `String`s on every chrome frame — the biggest
     /// GUI-side waste at low guest fps).
     console_cache: Vec<String>,
+    /// Lowercased twin of `console_cache` for the console filter,
+    /// rebuilt only when the cache refreshes (audit L7: the
+    /// filter used to lowercase up to 1000 lines on every pass).
+    console_cache_lower: Vec<String>,
     /// Last action result, shown in the session panel.
     pub status: String,
     /// A rebind is in progress: the next physical keypress becomes
@@ -202,6 +211,9 @@ impl Chrome {
             window,
             Some(window.scale_factor() as f32),
             None,
+            // max_texture_side: egui's own default cap; the guest
+            // frame never goes through egui textures, only the
+            // chrome's font atlas does (audit L7).
             Some(8192),
         );
         let renderer = egui_wgpu::Renderer::new(
@@ -232,6 +244,7 @@ impl Chrome {
             firmware_files,
             snapshot,
             console_cache: Vec::new(),
+            console_cache_lower: Vec::new(),
             status: String::new(),
             capturing: None,
             settings_dirty: false,
@@ -593,12 +606,21 @@ impl Chrome {
                     // got new ones — not on every chrome frame.
                     if console.take_dirty() || self.console_cache.is_empty() {
                         self.console_cache = console.snapshot();
+                        self.console_cache_lower = self
+                            .console_cache
+                            .iter()
+                            .map(|l| l.to_lowercase())
+                            .collect();
                     }
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
-                            for line in &self.console_cache {
-                                if filter.is_empty() || line.to_lowercase().contains(&filter) {
+                            for (line, lower) in self
+                                .console_cache
+                                .iter()
+                                .zip(self.console_cache_lower.iter())
+                            {
+                                if filter.is_empty() || lower.contains(&filter) {
                                     ui.monospace(line);
                                 }
                             }
@@ -636,14 +658,25 @@ impl Chrome {
                 .create_command_encoder(&pixels::wgpu::CommandEncoderDescriptor {
                     label: Some("egui_upload"),
                 });
-        let _cbs = self.renderer.update_buffers(
+        let cbs = self.renderer.update_buffers(
             pixels.device(),
             pixels.queue(),
             &mut encoder,
             &paint_jobs,
             &screen_descriptor,
         );
-        pixels.queue().submit(std::iter::once(encoder.finish()));
+        // Audit L7: if a future egui version starts returning
+        // real command buffers here, dropping them silently
+        // would corrupt rendering — say so loudly instead.
+        if !cbs.is_empty() {
+            eprintln!(
+                "gui: egui update_buffers returned {} command buffer(s); submitting them",
+                cbs.len()
+            );
+        }
+        pixels
+            .queue()
+            .submit(cbs.into_iter().chain(std::iter::once(encoder.finish())));
 
         Some(ChromeFrame {
             actions,

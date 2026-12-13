@@ -262,7 +262,9 @@ struct EmuConfig {
 /// `spawn_emu`) hold the pipes, not this struct.
 struct EmuProc {
     child: Child,
-    pid: u32,
+    // No pid field (audit L11): it was write-only. Pause/resume
+    // signal through the `emu_pid` atomic, which restart_emu
+    // updates; that atomic is the live pid.
 }
 
 /// One reader thread per child stream: every line goes to the log
@@ -341,15 +343,65 @@ fn spawn_emu(
     Ok(child)
 }
 
+/// Spawn a replacement emulator and give it a short grace
+/// period to prove it stays up. `Exited` is kept distinct from
+/// a spawn error: a child that starts but dies immediately is
+/// the expected shape of a port-bind failure while the old
+/// child still holds the cosim/control ports, whereas a spawn
+/// error (missing/non-executable binary) means no replacement
+/// is possible at all and the old session must be left alone.
+enum SpawnOutcome {
+    Up(Child),
+    Exited(String),
+}
+
+fn spawn_and_grace(
+    cfg: &EmuConfig,
+    firmware: &str,
+    board: &str,
+    console: &Arc<ConsoleLog>,
+    log_sink: &Arc<Mutex<File>>,
+) -> Result<SpawnOutcome, String> {
+    let mut child = spawn_emu(cfg, firmware, board, console, log_sink)
+        .map_err(|e| format!("spawn failed: {e}"))?;
+    // ~300 ms: long enough for a startup bind/config failure to
+    // surface, short enough that Reset still feels immediate.
+    for _ in 0..12 {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(SpawnOutcome::Exited(status.to_string())),
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("cannot poll new emulator: {e}"));
+            }
+        }
+    }
+    Ok(SpawnOutcome::Up(child))
+}
+
 /// Full child-process restart (the Reset button / Apply & restart):
-/// kill the old child, wait for it, truncate the log file for the
-/// new run, respawn with the given firmware/board. The cosim and
-/// control threads reconnect on their own (same ports); the old
-/// tee readers exit on EOF. Validates the paths first so a typo
-/// can never kill a running session. Also stores the new pid in
-/// `emu_pid` — `set_paused` signals through that atomic, and
-/// without this update Pause after a Reset SIGSTOPs the dead
-/// original pid (Phase 4 bug 1).
+/// respawn with the given firmware/board, then retire the old
+/// child. The cosim and control threads reconnect on their own
+/// (same ports); the old tee readers exit on EOF. Validates the
+/// paths first so a typo can never kill a running session. Also
+/// stores the new pid in `emu_pid` — `set_paused` signals
+/// through that atomic, and without this update Pause after a
+/// Reset SIGSTOPs the dead original pid (Phase 4 bug 1).
+///
+/// Ordering (audit M10): the replacement is spawned *before*
+/// the old child is killed and before the log is truncated, so
+/// a spawn failure (bad `esp-emu` path, missing binary) leaves
+/// the running session and its log untouched. The one wrinkle
+/// is ports: the old child still holds the cosim/control
+/// listeners, so a replacement that dies immediately is most
+/// likely a bind failure — in that case the old child is
+/// retired and the spawn retried once with the ports free.
+/// The log is truncated only once a replacement is actually
+/// up, so a failed restart keeps the old run's diagnostics.
+/// (Startup lines the new child prints during the grace poll
+/// land in the console but are truncated out of the log file;
+/// everything after the swap is logged as before.)
 fn restart_emu(
     emu: &Arc<Mutex<EmuProc>>,
     emu_pid: &Arc<AtomicU32>,
@@ -366,18 +418,59 @@ fn restart_emu(
         return Err(format!("board {board} does not exist"));
     }
     let mut proc = emu.lock().map_err(|e| format!("emu lock: {e}"))?;
-    let _ = proc.child.kill();
-    let _ = proc.child.wait();
-    match File::create(&cfg.log_path) {
-        Ok(f) => {
-            *log_sink.lock().map_err(|e| format!("log lock: {e}"))? = f;
+    // Spawn first: on a spawn error nothing has been touched.
+    let child = match spawn_and_grace(cfg, firmware, board, console, log_sink)? {
+        SpawnOutcome::Up(child) => child,
+        SpawnOutcome::Exited(status) => {
+            // Most likely the old child's ports. Retire it and
+            // retry once; the log is still not truncated, so if
+            // the retry also dies the old diagnostics survive.
+            console.push(format!(
+                "--- reset: replacement exited immediately ({status}); retiring old emulator and retrying ---"
+            ));
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            match spawn_and_grace(cfg, firmware, board, console, log_sink) {
+                Ok(SpawnOutcome::Up(child)) => child,
+                Ok(SpawnOutcome::Exited(status)) => {
+                    emu_pid.store(0, Ordering::SeqCst);
+                    return Err(format!(
+                        "new emulator exited immediately ({status}); log preserved at {}",
+                        cfg.log_path
+                    ));
+                }
+                Err(e) => {
+                    emu_pid.store(0, Ordering::SeqCst);
+                    return Err(format!("{e}; log preserved at {}", cfg.log_path));
+                }
+            }
         }
-        Err(e) => return Err(format!("cannot create log {}: {e}", cfg.log_path)),
+    };
+    // A replacement is up: truncate the log for the new run.
+    // If even that fails, kill the replacement; the old child
+    // (if it was not already retired for the retry) keeps its
+    // session and log.
+    let mut child = child;
+    match File::create(&cfg.log_path) {
+        Ok(f) => match log_sink.lock() {
+            Ok(mut sink) => *sink = f,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("log lock: {e}"));
+            }
+        },
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("cannot create log {}: {e}", cfg.log_path));
+        }
     }
     console.push("--- reset: emulator restarted ---".to_string());
-    let child = spawn_emu(cfg, firmware, board, console, log_sink)
-        .map_err(|e| format!("spawn failed: {e}"))?;
-    proc.pid = child.id();
+    // Retire the old child (a no-op if the retry path already
+    // did) and install the replacement.
+    let _ = proc.child.kill();
+    let _ = proc.child.wait();
     emu_pid.store(child.id(), Ordering::SeqCst);
     proc.child = child;
     Ok(())
@@ -406,9 +499,123 @@ fn set_paused(paused: bool, pid: &Arc<AtomicU32>) -> String {
     }
 }
 
+const USAGE: &str = "usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>]";
+
 fn usage() -> ! {
-    eprintln!("usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>]");
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+/// Parsed command line. Empty strings mean "not given" for the
+/// settings-backed fields (firmware/board/chip), so saved
+/// settings supply them; the rest carry their defaults here.
+#[derive(Debug, PartialEq)]
+struct Cli {
+    firmware: String,
+    board: String,
+    scaling: Option<settings::Scaling>,
+    chip: String,
+    window_size: Option<(u32, u32)>,
+    esp_emu: String,
+    cosim_addr: String,
+    control_addr: String,
+    touch_part: String,
+    taps: Vec<input::ScriptedTap>,
+    drags: Vec<input::ScriptedDrag>,
+    secs: u64,
+    screenshot: String,
+    log: String,
+}
+
+enum CliParse {
+    Run(Box<Cli>),
+    Help,
+}
+
+/// Strict CLI parsing (audit M9): an unknown flag, a flag with
+/// no value, or an unparsable value is an error, never a silent
+/// fallback. The old loop ignored unknown flags outright, so a
+/// typo (`--firmare`, `--sclae`) ran with the saved settings and
+/// no sign anything was wrong; `--secs abc` silently disabled
+/// the deadline the same way. A value that itself starts with
+/// `--` counts as missing (no legitimate value here does;
+/// `--board ""` remains the way to run without touch).
+fn parse_args(args: &[String]) -> Result<CliParse, String> {
+    let mut cli = Cli {
+        firmware: String::new(),
+        board: String::new(),
+        scaling: None,
+        chip: String::new(),
+        window_size: None,
+        esp_emu: "esp-emu".to_string(),
+        cosim_addr: "127.0.0.1:5597".to_string(),
+        control_addr: "127.0.0.1:5556".to_string(),
+        touch_part: "touch".to_string(),
+        taps: Vec::new(),
+        drags: Vec::new(),
+        secs: 0,
+        screenshot: String::new(),
+        log: "esp-emu-gui-emu.log".to_string(),
+    };
+    fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+        match args.get(*i + 1) {
+            Some(v) if !v.starts_with("--") => {
+                *i += 2;
+                Ok(v.as_str())
+            }
+            _ => Err(format!("{flag} needs a value")),
+        }
+    }
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--help" | "-h" => return Ok(CliParse::Help),
+            "--firmware" => cli.firmware = value(args, &mut i, "--firmware")?.to_string(),
+            "--esp-emu" => cli.esp_emu = value(args, &mut i, "--esp-emu")?.to_string(),
+            "--chip" => cli.chip = value(args, &mut i, "--chip")?.to_string(),
+            "--window-size" => {
+                let s = value(args, &mut i, "--window-size")?;
+                cli.window_size =
+                    Some(parse_window_size(s).ok_or_else(|| {
+                        format!("bad --window-size {s:?} (want WxH, e.g. 1920x800)")
+                    })?);
+            }
+            "--cosim-tcp" => cli.cosim_addr = value(args, &mut i, "--cosim-tcp")?.to_string(),
+            "--control-tcp" => cli.control_addr = value(args, &mut i, "--control-tcp")?.to_string(),
+            "--board" => cli.board = value(args, &mut i, "--board")?.to_string(),
+            "--touch-part" => cli.touch_part = value(args, &mut i, "--touch-part")?.to_string(),
+            "--scaling" => {
+                let s = value(args, &mut i, "--scaling")?;
+                cli.scaling = Some(match s {
+                    "nearest" => settings::Scaling::Nearest,
+                    "linear" => settings::Scaling::Linear,
+                    other => return Err(format!("bad --scaling {other:?} (want nearest|linear)")),
+                });
+            }
+            "--tap" => {
+                let s = value(args, &mut i, "--tap")?;
+                let tap =
+                    parse_tap(s).ok_or_else(|| format!("bad --tap {s:?} (want \"X,Y@SECS\")"))?;
+                cli.taps.push(tap);
+            }
+            "--drag" => {
+                let s = value(args, &mut i, "--drag")?;
+                let drag = parse_drag(s)
+                    .ok_or_else(|| format!("bad --drag {s:?} (want \"X1,Y1,X2,Y2@SECS\")"))?;
+                cli.drags.push(drag);
+            }
+            "--secs" => {
+                let s = value(args, &mut i, "--secs")?;
+                cli.secs = s
+                    .parse()
+                    .map_err(|_| format!("bad --secs {s:?} (want whole seconds, e.g. 60)"))?;
+            }
+            "--screenshot" => cli.screenshot = value(args, &mut i, "--screenshot")?.to_string(),
+            "--log" => cli.log = value(args, &mut i, "--log")?.to_string(),
+            other => return Err(format!("unknown argument {other:?}")),
+        }
+    }
+    Ok(CliParse::Run(Box::new(cli)))
 }
 
 fn parse_window_size(s: &str) -> Option<(u32, u32)> {
@@ -422,105 +629,51 @@ fn parse_window_size(s: &str) -> Option<(u32, u32)> {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let mut cli_firmware = String::new();
-    let mut cli_board = String::new();
-    let mut cli_scaling = String::new();
-    let mut cli_chip = String::new();
-    let mut cli_window_size: Option<(u32, u32)> = None;
-    let mut esp_emu = "esp-emu".to_string();
-    let mut cosim_addr = "127.0.0.1:5597".to_string();
-    let mut control_addr = "127.0.0.1:5556".to_string();
-    let mut touch_part = "touch".to_string();
-    let mut taps: Vec<input::ScriptedTap> = Vec::new();
-    let mut drags: Vec<input::ScriptedDrag> = Vec::new();
-    let mut secs: u64 = 0;
-    let mut screenshot_path = String::new();
-    let mut log_path = "esp-emu-gui-emu.log".to_string();
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--firmware" => {
-                cli_firmware = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--esp-emu" => {
-                esp_emu = args.get(i + 1).cloned().unwrap_or(esp_emu);
-                i += 2;
-            }
-            "--chip" => {
-                cli_chip = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--window-size" => {
-                let s = args.get(i + 1).cloned().unwrap_or_default();
-                match parse_window_size(&s) {
-                    Some(wh) => cli_window_size = Some(wh),
-                    None => {
-                        eprintln!("gui: bad --window-size {s:?} (want WxH, e.g. 1920x800)");
-                        std::process::exit(2);
-                    }
-                }
-                i += 2;
-            }
-            "--cosim-tcp" => {
-                cosim_addr = args.get(i + 1).cloned().unwrap_or(cosim_addr);
-                i += 2;
-            }
-            "--control-tcp" => {
-                control_addr = args.get(i + 1).cloned().unwrap_or(control_addr);
-                i += 2;
-            }
-            "--board" => {
-                cli_board = args.get(i + 1).cloned().unwrap_or(cli_board);
-                i += 2;
-            }
-            "--touch-part" => {
-                touch_part = args.get(i + 1).cloned().unwrap_or(touch_part);
-                i += 2;
-            }
-            "--scaling" => {
-                cli_scaling = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--tap" => {
-                let s = args.get(i + 1).cloned().unwrap_or_default();
-                match parse_tap(&s) {
-                    Some(t) => taps.push(t),
-                    None => {
-                        eprintln!("gui: bad --tap {s:?} (want \"X,Y@SECS\")");
-                        std::process::exit(2);
-                    }
-                }
-                i += 2;
-            }
-            "--drag" => {
-                let s = args.get(i + 1).cloned().unwrap_or_default();
-                match parse_drag(&s) {
-                    Some(d) => drags.push(d),
-                    None => {
-                        eprintln!("gui: bad --drag {s:?} (want \"X1,Y1,X2,Y2@SECS\")");
-                        std::process::exit(2);
-                    }
-                }
-                i += 2;
-            }
-            "--secs" => {
-                secs = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(0);
-                i += 2;
-            }
-            "--screenshot" => {
-                screenshot_path = args.get(i + 1).cloned().unwrap_or_default();
-                i += 2;
-            }
-            "--log" => {
-                log_path = args.get(i + 1).cloned().unwrap_or(log_path);
-                i += 2;
-            }
-            _ => i += 1,
+/// Send one control query, logging a drop instead of swallowing
+/// it (audit L9): a full query channel used to drop PartList /
+/// Clock silently, so the HUD could go stale with no sign why.
+fn send_query(tx: &std::sync::mpsc::SyncSender<ControlQuery>, query: ControlQuery, what: &str) {
+    use std::sync::mpsc::TrySendError;
+    match tx.try_send(query) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            eprintln!("gui: query channel full, dropping {what} query");
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            eprintln!("gui: control thread gone, dropping {what} query");
         }
     }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cli = match parse_args(&args[1..]) {
+        Ok(CliParse::Run(cli)) => *cli,
+        Ok(CliParse::Help) => {
+            println!("{USAGE}");
+            return;
+        }
+        Err(e) => {
+            eprintln!("gui: {e}");
+            usage();
+        }
+    };
+    let Cli {
+        firmware: cli_firmware,
+        board: cli_board,
+        scaling: cli_scaling,
+        chip: cli_chip,
+        window_size: cli_window_size,
+        esp_emu,
+        cosim_addr,
+        control_addr,
+        touch_part,
+        taps,
+        drags,
+        secs,
+        screenshot: screenshot_path,
+        log: log_path,
+    } = cli;
 
     // Settings: saved defaults first, CLI flags override when given.
     let (mut settings, settings_warning) = settings::load();
@@ -537,15 +690,8 @@ fn main() {
         settings.window_width = w;
         settings.window_height = h;
     }
-    if !cli_scaling.is_empty() {
-        settings.scaling = match cli_scaling.as_str() {
-            "nearest" => settings::Scaling::Nearest,
-            "linear" => settings::Scaling::Linear,
-            other => {
-                eprintln!("gui: bad --scaling {other:?} (want nearest|linear)");
-                std::process::exit(2);
-            }
-        };
+    if let Some(scaling) = cli_scaling {
+        settings.scaling = scaling;
     }
     let firmware = settings.firmware.clone();
     let board = settings.board.clone();
@@ -623,10 +769,7 @@ fn main() {
         }
     };
     let emu_pid = Arc::new(AtomicU32::new(child.id()));
-    let emu = Arc::new(Mutex::new(EmuProc {
-        pid: child.id(),
-        child,
-    }));
+    let emu = Arc::new(Mutex::new(EmuProc { child }));
 
     let shared = Arc::new(SharedFrame::new(board_display.width, board_display.height));
     let stats = Arc::new(CosimStats::default());
@@ -719,9 +862,13 @@ fn main() {
     // thread sends it on first connect.
     if is_rgb {
         if let Some(tx) = query_sender.as_ref() {
-            let _ = tx.try_send(ControlQuery::DisplayRedraw {
-                part: board_display.part_name.clone(),
-            });
+            send_query(
+                tx,
+                ControlQuery::DisplayRedraw {
+                    part: board_display.part_name.clone(),
+                },
+                "display redraw",
+            );
         }
     }
 
@@ -1070,16 +1217,41 @@ fn main() {
                 input_dirty = false;
                 if guest_dirty {
                     if f.width != pixels_width || f.height != pixels_height {
-                        let _ = pixels.resize_buffer(f.width, f.height);
-                        let zoom = chrome.settings.window_scale.clamp(0.25, 4.0);
-                        let _ = window.request_inner_size(LogicalSize::new(
-                            f.width as f64 * zoom as f64,
-                            f.height as f64 * zoom as f64,
-                        ));
-                        pixels_width = f.width;
-                        pixels_height = f.height;
+                        // Audit M11: a failed resize used to be
+                        // discarded and the copy below then
+                        // panicked on the length mismatch. Only
+                        // adopt the new geometry when the resize
+                        // actually happened.
+                        match pixels.resize_buffer(f.width, f.height) {
+                            Ok(()) => {
+                                let zoom = chrome.settings.window_scale.clamp(0.25, 4.0);
+                                let _ = window.request_inner_size(LogicalSize::new(
+                                    f.width as f64 * zoom as f64,
+                                    f.height as f64 * zoom as f64,
+                                ));
+                                pixels_width = f.width;
+                                pixels_height = f.height;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "gui: resize_buffer {}x{} failed: {e}; skipping frame copy",
+                                    f.width, f.height
+                                );
+                            }
+                        }
                     }
-                    pixels.frame_mut().copy_from_slice(&f.rgba);
+                    // Belt and braces for the same panic path:
+                    // never copy into a buffer of a different
+                    // size than the frame.
+                    if pixels.frame_mut().len() == f.rgba.len() {
+                        pixels.frame_mut().copy_from_slice(&f.rgba);
+                    } else {
+                        eprintln!(
+                            "gui: frame buffer {} bytes != guest frame {} bytes; skipping copy",
+                            pixels.frame_mut().len(),
+                            f.rgba.len()
+                        );
+                    }
                 }
                 if chrome.visible {
                     last_chrome_pass = Instant::now();
@@ -1406,12 +1578,18 @@ fn main() {
                     // position; the pass resolves it (see
                     // RedrawRequested above). Sending it now was
                     // the 0/6 chrome-click bug on the Dell.
-                    pending_press = Some(PendingPress {
-                        pos: cursor,
-                        known: cursor_known,
-                        cursor_seq,
-                    });
-                    pending_release = false;
+                    // Audit L8: a second press before the first
+                    // resolves must not overwrite it (lost press,
+                    // unmatched release). Ignore it; the pending
+                    // press still resolves on the next pass.
+                    if pending_press.is_none() {
+                        pending_press = Some(PendingPress {
+                            pos: cursor,
+                            known: cursor_known,
+                            cursor_seq,
+                        });
+                        pending_release = false;
+                    }
                 }
                 ElementState::Released => {
                     // Always release, even if egui consumed the
@@ -1466,12 +1644,16 @@ fn main() {
                         // press time. Resolve after the next pass.
                         // Touch carries its own location, so the
                         // position is always known.
-                        pending_press = Some(PendingPress {
-                            pos: cursor,
-                            known: true,
-                            cursor_seq,
-                        });
-                        pending_release = false;
+                        // Audit L8: as the mouse path — never
+                        // overwrite an unresolved press.
+                        if pending_press.is_none() {
+                            pending_press = Some(PendingPress {
+                                pos: cursor,
+                                known: true,
+                                cursor_seq,
+                            });
+                            pending_release = false;
+                        }
                     }
                     TouchPhase::Moved => {
                         cursor = (location.x, location.y);
@@ -1640,11 +1822,11 @@ fn main() {
                 if !chrome.paused && last_query.elapsed() >= Duration::from_secs(2) {
                     last_query = Instant::now();
                     if let Some(tx) = query_tx_in.as_ref() {
-                        let _ = tx.try_send(ControlQuery::PartList);
+                        send_query(tx, ControlQuery::PartList, "part list");
                         for (name, _) in part_info_in.snapshot() {
-                            let _ = tx.try_send(ControlQuery::PartState(name));
+                            send_query(tx, ControlQuery::PartState(name), "part state");
                         }
-                        let _ = tx.try_send(ControlQuery::Clock);
+                        send_query(tx, ControlQuery::Clock, "clock");
                     }
                 }
                 // RGB render polls, ~500 ms cadence, skipped while
@@ -1656,9 +1838,13 @@ fn main() {
                 {
                     last_rgb_poll = Instant::now();
                     if let Some(tx) = query_tx_in.as_ref() {
-                        let _ = tx.try_send(ControlQuery::DisplayRender {
-                            part: rgb_part.clone(),
-                        });
+                        send_query(
+                            tx,
+                            ControlQuery::DisplayRender {
+                                part: rgb_part.clone(),
+                            },
+                            "display render",
+                        );
                     }
                 }
                 // Core speed from `part clock` deltas vs wall time.
@@ -1788,7 +1974,7 @@ fn main() {
         let _ = h.join();
     }
     {
-        let mut proc = emu.lock().unwrap();
+        let mut proc = emu.lock().unwrap_or_else(|e| e.into_inner());
         match proc.child.try_wait() {
             Ok(Some(status)) => println!("gui: emulator exited: {status}"),
             _ => {
@@ -1847,7 +2033,14 @@ fn main() {
         chrome_passes.load(Ordering::Relaxed),
         chrome_passes.load(Ordering::Relaxed) as f64 / el
     );
-    println!("gui:   rows_events: {rows} dsi payload bytes: {bytes}");
+    // Audit L2: format/command events were counted but never
+    // shown; they are the first thing to check when a stream
+    // produces rows without formats (or vice versa).
+    println!(
+        "gui:   rows_events: {rows} format_events: {} command_events: {} dsi payload bytes: {bytes}",
+        stats.format_events.load(Ordering::Relaxed),
+        stats.command_events.load(Ordering::Relaxed)
+    );
     println!(
         "gui:   user_events: {} redraws_requested: {}",
         user_events.load(Ordering::Relaxed),
@@ -1874,7 +2067,7 @@ fn main() {
     }
     if is_rgb {
         if let Some(p) = &rgb_poller {
-            let p = p.lock().unwrap();
+            let p = p.lock().unwrap_or_else(|e| e.into_inner());
             println!(
                 "gui:   RGB render polls: {} rows applied: {} frames: {} errors: {}",
                 p.polls.load(Ordering::Relaxed),
@@ -1896,19 +2089,17 @@ fn main() {
     if packed != 0 {
         let w = (packed >> 32) as u32;
         let h = (packed & 0xffffffff) as u32;
-        let (mut s, _) = settings::load();
-        if let Ok(snap) = settings_snapshot.lock() {
-            s.window_scale = snap.window_scale;
-        }
-        s.window_width = w;
-        s.window_height = h;
-        match s.save() {
-            Ok(p) => println!(
+        let scale = settings_snapshot.lock().ok().map(|snap| snap.window_scale);
+        // Audit M5: exit_save_to refuses to overwrite an
+        // unparsable config with defaults (the old load+save
+        // here destroyed the saved settings in that case).
+        match settings::exit_save_to(&settings::config_path(), w, h, scale) {
+            Ok(s) => println!(
                 "gui: window size {w}x{h} (zoom {}) saved to {}",
                 s.window_scale,
-                p.display()
+                settings::config_path().display()
             ),
-            Err(e) => eprintln!("gui: window size save failed: {e}"),
+            Err(e) => eprintln!("gui: {e}"),
         }
     }
     if recv == 0 && !is_rgb {
@@ -1994,5 +2185,242 @@ mod tests {
             resolve_press_position(&unknown, (300.0, 200.0), 1, None),
             (300.0, 200.0)
         );
+    }
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn parse_ok(v: &[&str]) -> Cli {
+        match parse_args(&args(v)) {
+            Ok(CliParse::Run(cli)) => *cli,
+            Ok(CliParse::Help) => panic!("unexpected help for {v:?}"),
+            Err(e) => panic!("unexpected parse error for {v:?}: {e}"),
+        }
+    }
+
+    fn parse_err(v: &[&str]) -> String {
+        match parse_args(&args(v)) {
+            Err(e) => e,
+            Ok(_) => panic!("expected parse error for {v:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_defaults_and_full_parse() {
+        let cli = parse_ok(&[]);
+        assert_eq!(cli.esp_emu, "esp-emu");
+        assert_eq!(cli.cosim_addr, "127.0.0.1:5597");
+        assert_eq!(cli.secs, 0);
+        assert!(cli.firmware.is_empty());
+
+        let cli = parse_ok(&[
+            "--firmware",
+            "fw.bin",
+            "--board",
+            "",
+            "--scaling",
+            "linear",
+            "--window-size",
+            "1920x800",
+            "--tap",
+            "10,20@1.5",
+            "--drag",
+            "1,2,3,4@2",
+            "--secs",
+            "60",
+            "--log",
+            "run.log",
+        ]);
+        assert_eq!(cli.firmware, "fw.bin");
+        assert_eq!(cli.board, "");
+        assert_eq!(cli.scaling, Some(settings::Scaling::Linear));
+        assert_eq!(cli.window_size, Some((1920, 800)));
+        assert_eq!(cli.taps.len(), 1);
+        assert_eq!(cli.drags.len(), 1);
+        assert_eq!(cli.secs, 60);
+        assert_eq!(cli.log, "run.log");
+        assert!(matches!(parse_args(&args(&["--help"])), Ok(CliParse::Help)));
+    }
+
+    #[test]
+    fn cli_rejects_unknown_missing_and_unparsable() {
+        // Audit M9: every one of these used to be silently
+        // ignored or defaulted.
+        assert!(parse_err(&["--firmare", "fw.bin"]).contains("unknown argument"));
+        assert!(parse_err(&["--sclae", "linear"]).contains("unknown argument"));
+        assert!(parse_err(&["positional"]).contains("unknown argument"));
+        assert!(parse_err(&["--firmware"]).contains("needs a value"));
+        assert!(parse_err(&["--firmware", "--secs", "5"]).contains("needs a value"));
+        assert!(parse_err(&["--secs"]).contains("needs a value"));
+        assert!(parse_err(&["--secs", "abc"]).contains("bad --secs"));
+        assert!(parse_err(&["--secs", "-5"]).contains("bad --secs"));
+        assert!(parse_err(&["--secs", "1.5"]).contains("bad --secs"));
+        assert!(parse_err(&["--window-size", "big"]).contains("bad --window-size"));
+        assert!(parse_err(&["--scaling", "smooth"]).contains("bad --scaling"));
+        assert!(parse_err(&["--tap", "soon"]).contains("bad --tap"));
+        assert!(parse_err(&["--drag", "later"]).contains("bad --drag"));
+    }
+
+    // --- restart_emu (audit M10) ---------------------------------
+    // Fake emulator scripts: one that stays up, one that exits
+    // immediately, and a missing binary. Unix-only (shell
+    // scripts + sleep), like the GUI's own pause signalling.
+
+    #[cfg(unix)]
+    struct RestartFixture {
+        dir: std::path::PathBuf,
+        firmware: String,
+        log_path: String,
+        emu: Arc<Mutex<EmuProc>>,
+        emu_pid: Arc<AtomicU32>,
+        console: Arc<ConsoleLog>,
+        log_sink: Arc<Mutex<File>>,
+        old_pid: u32,
+    }
+
+    #[cfg(unix)]
+    fn restart_fixture(name: &str) -> RestartFixture {
+        let dir =
+            std::env::temp_dir().join(format!("esp-emu-gui-restart-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let firmware = dir.join("fw.bin");
+        std::fs::write(&firmware, b"fake").unwrap();
+        let log_path = dir.join("emu.log");
+        std::fs::write(&log_path, "old run diagnostics\n").unwrap();
+        let log_sink = Arc::new(Mutex::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .unwrap(),
+        ));
+        // The "old session": a long sleep standing in for esp-emu.
+        let old = Command::new("sleep").arg("60").spawn().unwrap();
+        let old_pid = old.id();
+        RestartFixture {
+            firmware: firmware.to_string_lossy().into_owned(),
+            log_path: log_path.to_string_lossy().into_owned(),
+            emu: Arc::new(Mutex::new(EmuProc { child: old })),
+            emu_pid: Arc::new(AtomicU32::new(old_pid)),
+            console: Arc::new(ConsoleLog::new(100)),
+            log_sink,
+            old_pid,
+            dir,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn cfg_for(fx: &RestartFixture, esp_emu: String) -> EmuConfig {
+        EmuConfig {
+            esp_emu,
+            chip: "esp32p4".to_string(),
+            cosim_addr: "127.0.0.1:5597".to_string(),
+            control_addr: "127.0.0.1:5556".to_string(),
+            log_path: fx.log_path.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn old_child_running(fx: &RestartFixture) -> bool {
+        fx.emu.lock().unwrap().child.try_wait().unwrap().is_none()
+    }
+
+    #[cfg(unix)]
+    fn cleanup(fx: &RestartFixture) {
+        let mut proc = fx.emu.lock().unwrap();
+        let _ = proc.child.kill();
+        let _ = proc.child.wait();
+        let _ = std::fs::remove_dir_all(&fx.dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_spawn_failure_leaves_old_session_and_log() {
+        // Audit M10: a missing binary must not kill the running
+        // session or truncate its log.
+        let fx = restart_fixture("spawn-fail");
+        let cfg = cfg_for(
+            &fx,
+            fx.dir
+                .join("no-such-esp-emu")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let err = restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap_err();
+        assert!(err.contains("spawn failed"), "{err}");
+        assert!(old_child_running(&fx), "old session must survive");
+        assert_eq!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert_eq!(
+            std::fs::read_to_string(&fx.log_path).unwrap(),
+            "old run diagnostics\n"
+        );
+        cleanup(&fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_success_swaps_child_and_truncates_log() {
+        let fx = restart_fixture("success");
+        let script = write_script(&fx.dir, "fake-esp-emu", "#!/bin/sh\nexec sleep 60\n");
+        let cfg = cfg_for(&fx, script);
+        restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap();
+        assert_ne!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert!(old_child_running(&fx), "replacement must be up");
+        // Log truncated for the new run (old diagnostics gone).
+        assert_eq!(std::fs::read_to_string(&fx.log_path).unwrap(), "");
+        cleanup(&fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_immediate_exit_preserves_log() {
+        // A replacement that dies at once (twice: probe + retry
+        // with ports free) fails the restart, but the old log
+        // is preserved for diagnosis.
+        let fx = restart_fixture("immediate-exit");
+        let script = write_script(&fx.dir, "dying-esp-emu", "#!/bin/sh\nexit 3\n");
+        let cfg = cfg_for(&fx, script);
+        let err = restart_emu(
+            &fx.emu,
+            &fx.emu_pid,
+            &cfg,
+            &fx.firmware,
+            "",
+            &fx.console,
+            &fx.log_sink,
+        )
+        .unwrap_err();
+        assert!(err.contains("exited immediately"), "{err}");
+        assert!(err.contains("log preserved"), "{err}");
+        let log = std::fs::read_to_string(&fx.log_path).unwrap();
+        assert!(log.contains("old run diagnostics"), "log: {log:?}");
+        cleanup(&fx);
     }
 }

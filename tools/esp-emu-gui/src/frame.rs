@@ -56,6 +56,12 @@ struct SharedInner {
 
 /// Triple-buffered handoff: the IO thread swaps in a fresh `Arc<Frame>`
 /// on each completed guest frame; the GUI thread reads the latest one.
+///
+/// Locks here (and in chrome.rs / control.rs) recover from
+/// poisoning with `into_inner()` instead of `unwrap()` (audit
+/// L1): no holder panics while holding these locks today, but if
+/// one ever did, the frame/console handoff should degrade to
+/// possibly-stale data, not take down the IO or GUI thread.
 pub struct SharedFrame {
     inner: Mutex<SharedInner>,
 }
@@ -75,7 +81,7 @@ impl SharedFrame {
     /// atomically with the frame swap (same lock hold).
     pub fn publish(&self, frame: Arc<Frame>) {
         let is_blank = !frame.content;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.frame = frame;
         inner.generation += 1;
         if is_blank {
@@ -85,18 +91,24 @@ impl SharedFrame {
 
     /// Latest frame plus its generation, as one snapshot.
     pub fn get(&self) -> (Arc<Frame>, u64) {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.frame.clone(), inner.generation)
     }
 
     pub fn generation(&self) -> u64 {
-        self.inner.lock().unwrap().generation
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
     }
 
     /// Generation of the most recently published blank frame
     /// (0 = none published yet).
     pub fn blank_gen(&self) -> u64 {
-        self.inner.lock().unwrap().blank_gen
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .blank_gen
     }
 }
 
@@ -160,5 +172,24 @@ mod tests {
         let (f, gen) = shared.get();
         assert_eq!(gen, 200);
         assert_eq!(f.rgba[0], 200);
+    }
+
+    #[test]
+    fn poisoned_lock_still_publishes_and_reads() {
+        // Audit L1: a panic while holding the lock must not take
+        // down every later publish/get.
+        let shared = SharedFrame::new(4, 4);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = shared.inner.lock().unwrap();
+            panic!("poison the lock");
+        }));
+        let mut f = Frame::blank(4, 4);
+        f.content = true;
+        shared.publish(Arc::new(f));
+        let (frame, gen) = shared.get();
+        assert!(frame.content);
+        assert_eq!(gen, 1);
+        assert_eq!(shared.generation(), 1);
+        assert_eq!(shared.blank_gen(), 0);
     }
 }

@@ -81,7 +81,7 @@ impl Default for PartInfo {
 
 impl PartInfo {
     pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.parts.lock().unwrap().clone()
+        self.parts.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -144,11 +144,11 @@ fn apply_query(
                     p.apply(reply);
                 }
             }
-            *part_info.updated.lock().unwrap() = Instant::now();
+            *part_info.updated.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             return;
         }
         ControlQuery::DisplayRedraw { .. } => {
-            *part_info.updated.lock().unwrap() = Instant::now();
+            *part_info.updated.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             return;
         }
         _ => {}
@@ -163,7 +163,7 @@ fn apply_query(
                 .split_whitespace()
                 .map(|n| (n.to_string(), String::new()))
                 .collect();
-            let mut parts = part_info.parts.lock().unwrap();
+            let mut parts = part_info.parts.lock().unwrap_or_else(|e| e.into_inner());
             // Keep state lines for parts that are still listed.
             let mut next = Vec::new();
             for (name, _) in names {
@@ -179,7 +179,7 @@ fn apply_query(
         ControlQuery::PartState(name) => {
             // `ok NAME=VALUE...`, `ok` alone (no state), or `err`.
             let state = reply.strip_prefix("ok").unwrap_or(reply).trim();
-            let mut parts = part_info.parts.lock().unwrap();
+            let mut parts = part_info.parts.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = parts.iter_mut().find(|(n, _)| n == name) {
                 slot.1 = if state.is_empty() {
                     "(no state)".to_string()
@@ -200,7 +200,7 @@ fn apply_query(
         // DisplayRender / DisplayRedraw are handled above.
         _ => {}
     }
-    *part_info.updated.lock().unwrap() = Instant::now();
+    *part_info.updated.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 }
 
 /// Send one input event, dropping it (and counting it) if the bounded
@@ -279,8 +279,13 @@ pub fn run_control(
         let reader_stream = match stream.try_clone() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("control: cannot clone stream: {e}");
-                return;
+                // Audit M4: reconnect like every other failure
+                // here. Returning would kill the input thread for
+                // the rest of the run over a transient error
+                // (e.g. fd exhaustion), stranding touch/reset.
+                eprintln!("control: cannot clone stream: {e}; reconnecting …");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
             }
         };
         let mut reader = BufReader::new(reader_stream);

@@ -365,18 +365,40 @@ impl Default for Settings {
 }
 
 /// `$XDG_CONFIG_HOME/esp-emu-gui/config.toml`, else
-/// `~/.config/esp-emu-gui/config.toml`.
+/// `~/.config/esp-emu-gui/config.toml`. With neither variable set
+/// (audit L10) the config goes next to the executable rather than
+/// into whatever directory the GUI happened to be launched from;
+/// `"."` is only the last resort when even the executable path is
+/// unknown.
 pub fn config_path() -> PathBuf {
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        if !x.is_empty() {
-            return PathBuf::from(x).join("esp-emu-gui").join("config.toml");
-        }
+    let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    config_path_from(xdg.as_deref(), home.as_deref(), exe_dir.as_deref())
+}
+
+/// Pure form of `config_path` (testable without touching the
+/// process environment).
+fn config_path_from(
+    xdg: Option<&str>,
+    home: Option<&str>,
+    exe_dir: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(x) = xdg.filter(|x| !x.is_empty()) {
+        return PathBuf::from(x).join("esp-emu-gui").join("config.toml");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .join(".config")
-        .join("esp-emu-gui")
-        .join("config.toml")
+    if let Some(h) = home.filter(|h| !h.is_empty()) {
+        return PathBuf::from(h)
+            .join(".config")
+            .join("esp-emu-gui")
+            .join("config.toml");
+    }
+    let base = exe_dir
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join(".config").join("esp-emu-gui").join("config.toml")
 }
 
 /// Load the saved settings. Returns defaults plus a warning string
@@ -414,15 +436,76 @@ impl Settings {
     /// Write the settings to an explicit path, creating the
     /// directory if needed (testable without touching the real
     /// config file; `save` delegates to this).
+    ///
+    /// Atomic (audit L6): the text goes to a temp file in the
+    /// same directory and is renamed over the target, so a crash
+    /// mid-write can never leave a truncated config behind for
+    /// `load_from` to treat as unparsable.
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<PathBuf> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, text)?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "config.toml".to_string());
+        let tmp = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+        let write_tmp = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            // Keep the replaced file's permissions, if it had any.
+            if let Ok(meta) = std::fs::metadata(path) {
+                let _ = f.set_permissions(meta.permissions());
+            }
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp().and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         Ok(path.to_path_buf())
     }
+}
+
+/// The automatic exit save (audit M5): remember only the window
+/// size (and zoom, when known) in the config at `path`, leaving
+/// every other saved field exactly as it was on disk.
+///
+/// If the file exists but cannot be read or parsed, this refuses
+/// to overwrite it and returns an error naming the path — the
+/// old behaviour loaded defaults for an unparsable file and then
+/// wrote those defaults back, silently destroying the saved
+/// firmware, board, scaling, and key bindings. A missing file is
+/// fine: defaults plus the window fields are written. Returns
+/// the settings that were written.
+pub fn exit_save_to(
+    path: &std::path::Path,
+    window_width: u32,
+    window_height: u32,
+    window_scale: Option<f32>,
+) -> Result<Settings, String> {
+    let mut s = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<Settings>(&text).map_err(|e| {
+            format!("config {path:?} unparsable ({e}); refusing to overwrite it on exit")
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => {
+            return Err(format!(
+                "cannot read config {path:?} ({e}); refusing to overwrite it on exit"
+            ));
+        }
+    };
+    if let Some(scale) = window_scale {
+        s.window_scale = scale;
+    }
+    s.window_width = window_width;
+    s.window_height = window_height;
+    s.save_to(path)
+        .map_err(|e| format!("window size save to {path:?} failed: {e}"))?;
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -582,5 +665,99 @@ mod tests {
         assert_eq!(back.keys.get(BindingAction::Screenshot), KeyCode::KeyX);
         assert_eq!(back.keys.short_name(BindingAction::HideChrome), "J");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("esp-emu-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn exit_save_preserves_unparsable_config() {
+        // Audit M5: a corrupt config must survive the exit save
+        // byte for byte — never be replaced with defaults.
+        let dir = test_dir("exit-save-corrupt");
+        let path = dir.join("config.toml");
+        let corrupt = "firmware = \"saved.bin\"\nthis is not toml [[[";
+        std::fs::write(&path, corrupt).unwrap();
+        let err = exit_save_to(&path, 1920, 800, Some(1.5)).unwrap_err();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_save_keeps_other_fields_and_creates_missing() {
+        let dir = test_dir("exit-save-valid");
+        let path = dir.join("config.toml");
+        // Missing file: defaults plus the window fields.
+        let s = exit_save_to(&path, 1280, 800, None).unwrap();
+        assert_eq!((s.window_width, s.window_height), (1280, 800));
+        // Existing valid file: only window fields change.
+        let saved = Settings {
+            firmware: "saved.bin".to_string(),
+            scaling: Scaling::Linear,
+            ..Default::default()
+        };
+        saved.save_to(&path).unwrap();
+        let s = exit_save_to(&path, 1920, 1013, Some(1.5)).unwrap();
+        assert_eq!(s.firmware, "saved.bin");
+        assert_eq!(s.scaling, Scaling::Linear);
+        assert_eq!((s.window_width, s.window_height), (1920, 1013));
+        assert_eq!(s.window_scale, 1.5);
+        let (back, warn) = load_from(&path);
+        assert!(warn.is_none());
+        assert_eq!(back.firmware, "saved.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_is_atomic_and_leaves_no_temp() {
+        // Audit L6: after a save the directory holds only the
+        // config — the temp file was renamed, not left behind —
+        // and a second save replaces the first cleanly.
+        let dir = test_dir("atomic-save");
+        let path = dir.join("config.toml");
+        let mut s = Settings {
+            firmware: "one.bin".to_string(),
+            ..Default::default()
+        };
+        s.save_to(&path).unwrap();
+        s.firmware = "two.bin".to_string();
+        s.save_to(&path).unwrap();
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["config.toml".to_string()]);
+        let (back, warn) = load_from(&path);
+        assert!(warn.is_none());
+        assert_eq!(back.firmware, "two.bin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_path_fallbacks() {
+        // Audit L10: no XDG and no HOME must not mean "./.config"
+        // in the launch directory when the exe dir is known.
+        let exe = std::path::Path::new("/opt/esp-emu-gui");
+        assert_eq!(
+            config_path_from(Some("/xdg"), Some("/home/u"), Some(exe)),
+            PathBuf::from("/xdg/esp-emu-gui/config.toml")
+        );
+        assert_eq!(
+            config_path_from(Some(""), Some("/home/u"), Some(exe)),
+            PathBuf::from("/home/u/.config/esp-emu-gui/config.toml")
+        );
+        assert_eq!(
+            config_path_from(None, None, Some(exe)),
+            PathBuf::from("/opt/esp-emu-gui/.config/esp-emu-gui/config.toml")
+        );
+        assert_eq!(
+            config_path_from(None, Some(""), None),
+            PathBuf::from("./.config/esp-emu-gui/config.toml")
+        );
     }
 }
