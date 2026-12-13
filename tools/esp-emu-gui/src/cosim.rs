@@ -214,8 +214,17 @@ fn read_exact(stream: &mut TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
 /// Counters shared with the GUI thread for the fps HUD / summary.
 #[derive(Default)]
 pub struct CosimStats {
-    /// Content frames published to the GUI (on completion, or
-    /// partial when the next frame starts / on shutdown).
+    /// Content frames published to the GUI for presentation (on
+    /// completion, partial when the next frame starts, or the
+    /// session-end flush when a Reset drops the connection —
+    /// the event loop is still running then and does present
+    /// it). The final-shutdown flush is deliberately NOT
+    /// counted: it is published after the event loop has
+    /// exited, so it can never be presented or coalesced, and
+    /// counting it broke the summary identity
+    /// `presents + coalesced == received` by 1 (Dec 13 live
+    /// run). It still lands in the shared framebuffer, so the
+    /// exit screenshot shows it. See `flush_counts_as_received`.
     pub frames: AtomicU64,
     pub rows_events: AtomicU64,
     pub format_events: AtomicU64,
@@ -223,6 +232,32 @@ pub struct CosimStats {
     pub dsi_bytes: AtomicU64,
     /// Pixel format of the current DSI stream (1=RGB565, 2=BGR888).
     pub format: AtomicU64,
+}
+
+/// Publish a content frame into the shared framebuffer.
+/// `count_as_received` is true for frames the GUI can still
+/// present or coalesce (they belong in `stats.frames` /
+/// `received`) and false only for the final-shutdown flush,
+/// which is published so the exit screenshot shows the latest
+/// content and must not enter the presents/coalesced
+/// accounting. The caller wakes the event loop.
+fn publish_frame(shared: &SharedFrame, stats: &CosimStats, frame: Frame, count_as_received: bool) {
+    if count_as_received {
+        stats.frames.fetch_add(1, Ordering::Relaxed);
+    }
+    shared.publish(Arc::new(frame));
+}
+
+/// Whether the session-end flush of the in-progress partial
+/// frame counts as `received`. A Reset drops the cosim
+/// connection while the event loop keeps running: the flush is
+/// presented like any other frame (verified live — excluding
+/// it made presents exceed received by 1), so it counts. Final
+/// shutdown sets `stop` after the event loop has exited: the
+/// flush can only reach the exit screenshot, never a present,
+/// so it must not count.
+fn flush_counts_as_received(stop_requested: bool) -> bool {
+    !stop_requested
 }
 
 /// Convert one RGB565 row-chunk into RGBA8, writing into `dst`.
@@ -260,8 +295,11 @@ fn bgr888_to_rgba(src: &[u8], dst: &mut [u8]) {
 /// stale pre-reset frame published after a guest reset. This
 /// assembler publishes as soon as every row of the current
 /// frame has been covered, and falls back to publishing the
-/// partial frame when the next frame starts (or on shutdown)
-/// so partial frames are still shown exactly once.
+/// partial frame when the next frame starts, so partial frames
+/// are still shown exactly once. At session end the unpublished
+/// partial is flushed to the shared framebuffer; whether it
+/// counts as received depends on why the session ended (see
+/// `flush_counts_as_received`).
 struct FrameAssembler {
     width: usize,
     height: usize,
@@ -549,8 +587,7 @@ pub fn run_cosim(
                         // Publish on completion (all rows covered),
                         // not on next-frame arrival (audit M2).
                         for frame in assembler.apply_rows(r.frame, r.y, r.rows, &r.pixels) {
-                            stats.frames.fetch_add(1, Ordering::Relaxed);
-                            shared.publish(Arc::new(frame));
+                            publish_frame(&shared, &stats, frame, true);
                             let _ = proxy.send_event(());
                         }
                     }
@@ -560,13 +597,16 @@ pub fn run_cosim(
         }
     }
 
-    // Publish the in-progress frame on shutdown so the final
-    // screenshot shows the latest content. Counted in `frames`
-    // like every other publish, so received/presents accounting
-    // stays closed.
+    // Publish the in-progress frame at session end. On final
+    // shutdown (`stop` set, event loop already exited) it only
+    // feeds the exit screenshot and is not counted in `frames`
+    // — counting it made `presents + coalesced == received`
+    // fail by 1 (Dec 13 live run). On a Reset connection drop
+    // the loop is still running and presents the flush, so it
+    // counts like any other frame.
     if let Some(frame) = assembler.take_unpublished() {
-        stats.frames.fetch_add(1, Ordering::Relaxed);
-        shared.publish(Arc::new(frame));
+        let count = flush_counts_as_received(stop.load(Ordering::SeqCst));
+        publish_frame(&shared, &stats, frame, count);
         let _ = proxy.send_event(());
     }
     eprintln!("cosim: io thread exiting");
@@ -640,6 +680,53 @@ mod tests {
         assert!(a.apply_rows(1, 3, 2, &chunk(2, 0xffff)).is_empty());
         assert!(a.apply_rows(1, 0, 3, &chunk(3, 0xffff)).is_empty());
         assert_eq!(a.apply_rows(1, 3, 1, &chunk(1, 0xffff)).len(), 1);
+    }
+
+    #[test]
+    fn shutdown_flush_accounting_depends_on_stop() {
+        // Dec 13 live run: the final-shutdown flush was counted
+        // in `frames` (received) but never presented or
+        // coalesced (event loop already exited), so
+        // `presents + coalesced == received` failed by 1. It
+        // must still reach the shared framebuffer (exit
+        // screenshot) without entering the accounting. A Reset
+        // connection drop is the opposite: the loop is running
+        // and presents the flush, so it must count — excluding
+        // it made presents exceed received by 1 in the fix's
+        // first live re-run.
+        assert!(!flush_counts_as_received(true));
+        assert!(flush_counts_as_received(false));
+
+        let shared = SharedFrame::new(2, 4);
+        let stats = CosimStats::default();
+        let mut a = assembler();
+
+        // In-session completed frame: counted.
+        let out = a.apply_rows(1, 0, 4, &chunk(4, 0xffff));
+        assert_eq!(out.len(), 1);
+        for frame in out {
+            publish_frame(&shared, &stats, frame, true);
+        }
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 1);
+        let gen_before_flush = shared.generation();
+
+        // Partial frame 2, flushed at final shutdown: published
+        // to the shared framebuffer, not counted as received.
+        assert!(a.apply_rows(2, 0, 2, &chunk(2, 0x0000)).is_empty());
+        let flush = a.take_unpublished().expect("partial frame flushed");
+        publish_frame(&shared, &stats, flush, flush_counts_as_received(true));
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.generation(), gen_before_flush + 1);
+        let (frame, _) = shared.get();
+        assert!(frame.content);
+        assert_eq!(&frame.rgba[..4], &[0, 0, 0, 255]);
+
+        // Partial frame 3, flushed on a Reset drop: counted,
+        // because the running event loop will present it.
+        assert!(a.apply_rows(3, 0, 2, &chunk(2, 0xffff)).is_empty());
+        let flush = a.take_unpublished().expect("partial frame flushed");
+        publish_frame(&shared, &stats, flush, flush_counts_as_received(false));
+        assert_eq!(stats.frames.load(Ordering::Relaxed), 2);
     }
 
     // --- audit M7: decoder / converter tests ---
