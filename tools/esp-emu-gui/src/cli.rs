@@ -1,9 +1,10 @@
 //! Command-line parsing (audit M8; strictness is audit M9).
 
 use crate::input::{self, parse_drag, parse_tap};
+use crate::log::Level;
 use crate::settings;
 
-pub(crate) const USAGE: &str = "usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>]";
+pub(crate) const USAGE: &str = "usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>] [--verbose] [--log-level error|warn|info|debug]";
 
 pub(crate) fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -29,6 +30,9 @@ pub(crate) struct Cli {
     pub(crate) secs: u64,
     pub(crate) screenshot: String,
     pub(crate) log: String,
+    /// Maximum log verbosity (audit L5): `--verbose` is
+    /// `--log-level debug`; if both are given the last wins.
+    pub(crate) log_level: Level,
 }
 
 pub(crate) enum CliParse {
@@ -60,6 +64,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliParse, String> {
         secs: 0,
         screenshot: String::new(),
         log: "esp-emu-gui-emu.log".to_string(),
+        log_level: Level::Info,
     };
     fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
         match args.get(*i + 1) {
@@ -116,6 +121,15 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliParse, String> {
             }
             "--screenshot" => cli.screenshot = value(args, &mut i, "--screenshot")?.to_string(),
             "--log" => cli.log = value(args, &mut i, "--log")?.to_string(),
+            "--verbose" => {
+                cli.log_level = Level::Debug;
+                i += 1;
+            }
+            "--log-level" => {
+                let s = value(args, &mut i, "--log-level")?;
+                cli.log_level = Level::parse(s)
+                    .ok_or_else(|| format!("bad --log-level {s:?} (want error|warn|info|debug)"))?;
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -190,7 +204,25 @@ mod tests {
         assert_eq!(cli.drags.len(), 1);
         assert_eq!(cli.secs, 60);
         assert_eq!(cli.log, "run.log");
+        assert_eq!(cli.log_level, Level::Info);
         assert!(matches!(parse_args(&args(&["--help"])), Ok(CliParse::Help)));
+    }
+
+    #[test]
+    fn cli_log_level_and_verbose() {
+        // Audit L5: default info, --verbose is debug, explicit
+        // level parses, last of the two wins.
+        assert_eq!(parse_ok(&[]).log_level, Level::Info);
+        assert_eq!(parse_ok(&["--verbose"]).log_level, Level::Debug);
+        assert_eq!(parse_ok(&["--log-level", "warn"]).log_level, Level::Warn);
+        assert_eq!(
+            parse_ok(&["--verbose", "--log-level", "error"]).log_level,
+            Level::Error
+        );
+        assert_eq!(
+            parse_ok(&["--log-level", "error", "--verbose"]).log_level,
+            Level::Debug
+        );
     }
 
     #[test]
@@ -210,5 +242,8 @@ mod tests {
         assert!(parse_err(&["--scaling", "smooth"]).contains("bad --scaling"));
         assert!(parse_err(&["--tap", "soon"]).contains("bad --tap"));
         assert!(parse_err(&["--drag", "later"]).contains("bad --drag"));
+        assert!(parse_err(&["--log-level", "verbose"]).contains("bad --log-level"));
+        assert!(parse_err(&["--log-level", "INFO"]).contains("bad --log-level"));
+        assert!(parse_err(&["--log-level"]).contains("needs a value"));
     }
 }

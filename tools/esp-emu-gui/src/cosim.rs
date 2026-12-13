@@ -442,12 +442,12 @@ pub fn run_cosim(
     let mut stream = match stream {
         Some(s) => s,
         None => {
-            eprintln!("cosim: nothing listening at {addr}: is esp-emu running with --cosim-tcp?");
+            log_warn!("cosim: nothing listening at {addr}: is esp-emu running with --cosim-tcp?");
             return;
         }
     };
     let _ = stream.set_nodelay(true);
-    eprintln!("cosim: connected to {addr}");
+    log_info!("cosim: connected to {addr}");
 
     // Register as "esp-emu-gui" with a DsiClaim vc 0.
     let dsi_claim = ld(20, &field(1, 0)); // Claim.dsi = DsiClaim{vc: 0}
@@ -458,7 +458,7 @@ pub fn run_cosim(
     let mut frame = (reg_msg.len() as u32).to_le_bytes().to_vec();
     frame.extend(&reg_msg);
     if stream.write_all(&frame).is_err() {
-        eprintln!("cosim: failed to send register");
+        log_warn!("cosim: failed to send register");
         return;
     }
 
@@ -466,7 +466,7 @@ pub fn run_cosim(
     let head = match read_exact(&mut stream, 4) {
         Ok(h) => h,
         Err(_) => {
-            eprintln!("cosim: no ack frame");
+            log_warn!("cosim: no ack frame");
             return;
         }
     };
@@ -474,17 +474,17 @@ pub fn run_cosim(
     let payload = match read_exact(&mut stream, n) {
         Ok(p) => p,
         Err(_) => {
-            eprintln!("cosim: short ack frame");
+            log_warn!("cosim: short ack frame");
             return;
         }
     };
     if payload.len() < 2 {
-        eprintln!("cosim: malformed ack frame");
+        log_warn!("cosim: malformed ack frame");
         return;
     }
     let tl = u16::from_le_bytes(payload[..2].try_into().unwrap()) as usize;
     if 2 + tl > payload.len() {
-        eprintln!("cosim: malformed ack frame");
+        log_warn!("cosim: malformed ack frame");
         return;
     }
     let msg = &payload[2 + tl..];
@@ -503,10 +503,10 @@ pub fn run_cosim(
         }
     }
     if !accepted {
-        eprintln!("cosim: registration refused: {reason}");
+        log_error!("cosim: registration refused: {reason}");
         return;
     }
-    eprintln!("cosim: registered ok");
+    log_info!("cosim: registered ok");
 
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
 
@@ -528,7 +528,7 @@ pub fn run_cosim(
         };
         let n = u32::from_le_bytes(head.try_into().unwrap()) as usize;
         if n == 0 || n > 16 * 1024 * 1024 {
-            eprintln!("cosim: implausible frame length {n}, stopping");
+            log_error!("cosim: implausible frame length {n}, stopping");
             break;
         }
         let payload = match read_exact(&mut stream, n) {
@@ -558,7 +558,7 @@ pub fn run_cosim(
                         let f = parse_dpi_format(&ev);
                         let (streaming, fmt, new_bpp) = (f.streaming, f.format, f.bpp);
                         if new_bpp == 0 {
-                            eprintln!("cosim: unknown pixel format {fmt}, stopping");
+                            log_error!("cosim: unknown pixel format {fmt}, stopping");
                             return;
                         }
                         stats.format.store(fmt, Ordering::Relaxed);
@@ -572,7 +572,7 @@ pub fn run_cosim(
                             shared.publish(Arc::new(blank));
                             let _ = proxy.send_event(());
                         }
-                        eprintln!(
+                        log_info!(
                             "cosim: stream {}: {}x{} fmt={} ({} bpp)",
                             if streaming { "on" } else { "off" },
                             width,
@@ -609,7 +609,7 @@ pub fn run_cosim(
         publish_frame(&shared, &stats, frame, count);
         let _ = proxy.send_event(());
     }
-    eprintln!("cosim: io thread exiting");
+    log_info!("cosim: io thread exiting");
 }
 
 #[cfg(test)]
