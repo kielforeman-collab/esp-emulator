@@ -57,7 +57,9 @@
 //! `--drag "X1,Y1,X2,Y2@SECS"` (repeatable), `--secs <n>`
 //! (auto-quit after n seconds, for scripted runs),
 //! `--screenshot <path>` (PNG written at exit),
-//! `--log <path>` (emulator stdout/stderr).
+//! `--log <path>` (emulator stdout/stderr plus the GUI's own
+//! levelled log lines), `--verbose` / `--log-level
+//! <error|warn|info|debug>` (default info; audit L5).
 //!
 //! Settings (Phase 4): firmware, board, scaling and key bindings
 //! persist to `$XDG_CONFIG_HOME/esp-emu-gui/config.toml`
@@ -65,6 +67,8 @@
 //! settings" is pressed in the chrome. CLI flags override saved
 //! values when given. The window size and zoom are saved on exit
 
+#[macro_use]
+mod log;
 mod app;
 mod chrome;
 mod cli;
@@ -105,7 +109,7 @@ fn main() {
             return;
         }
         Err(e) => {
-            eprintln!("gui: {e}");
+            log_error!("gui: {e}");
             usage();
         }
     };
@@ -124,12 +128,17 @@ fn main() {
         secs,
         screenshot: screenshot_path,
         log: log_path,
+        log_level,
     } = cli;
+    // Audit L5: levelled logging from here on; the file tee
+    // attaches when the log file is created below (earlier
+    // lines are buffered and flushed into it).
+    log::init(log_level);
 
     // Settings: saved defaults first, CLI flags override when given.
     let (mut settings, settings_warning) = settings::load();
     if let Some(w) = settings_warning {
-        eprintln!("gui: {w}");
+        log_warn!("gui: {w}");
     }
     if !cli_firmware.is_empty() {
         settings.firmware = cli_firmware;
@@ -163,21 +172,23 @@ fn main() {
     } else {
         chip_for_board(&board_display).to_string()
     };
-    println!(
+    log_info!(
         "gui: board {board} -> {:?} {}x{} (chip {chip})",
-        board_display.kind, board_display.width, board_display.height
+        board_display.kind,
+        board_display.width,
+        board_display.height
     );
     if is_rgb {
-        println!("gui: RGB mode: polling part display render (no DSI stream; frames=0 is the expected no-emitter result)");
+        log_info!("gui: RGB mode: polling part display render (no DSI stream; frames=0 is the expected no-emitter result)");
     }
     if firmware.is_empty() || !std::path::Path::new(&firmware).exists() {
-        eprintln!("gui: --firmware <bin> is required and must exist (or save one in Settings)");
+        log_error!("gui: --firmware <bin> is required and must exist (or save one in Settings)");
         usage();
     }
     // Fail loudly if the touch board is missing: without the GT911
     // part loaded, taps would be silently dropped by control-tcp.
     if !board.is_empty() && !std::path::Path::new(&board).exists() {
-        eprintln!("gui: --board {board} does not exist — touch needs the GT911 part; build it per examples/boards/dsi-touch/README.md (or pass --board \"\" to run without touch)");
+        log_error!("gui: --board {board} does not exist — touch needs the GT911 part; build it per examples/boards/dsi-touch/README.md (or pass --board \"\" to run without touch)");
         std::process::exit(1);
     }
 
@@ -199,23 +210,24 @@ fn main() {
     let log_file = match File::create(&log_path) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("gui: cannot create log file {log_path}: {e}");
+            log_error!("gui: cannot create log file {log_path}: {e}");
             std::process::exit(1);
         }
     };
     let log_sink = Arc::new(Mutex::new(log_file));
-    println!("gui: emulator log: {log_path}");
+    log::init_file(log_sink.clone());
+    log_info!("gui: emulator log: {log_path}");
     if board.is_empty() {
-        println!("gui: touch disabled: no --board (no GT911 part loaded)");
+        log_info!("gui: touch disabled: no --board (no GT911 part loaded)");
     } else {
-        println!(
+        log_info!(
             "gui: touch: part \"{touch_part}\" via control-tcp {control_addr} (board {board})"
         );
     }
     let child = match spawn_emu(&cfg, &firmware, &board, &console, &log_sink) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("gui: failed to spawn {}: {e}", cfg.esp_emu);
+            log_error!("gui: failed to spawn {}: {e}", cfg.esp_emu);
             std::process::exit(1);
         }
     };
@@ -242,7 +254,7 @@ fn main() {
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(e) => {
-            eprintln!("gui: event loop: {e}");
+            log_error!("gui: event loop: {e}");
             let _ = emu.lock().map(|mut p| p.child.kill());
             std::process::exit(1);
         }
@@ -285,6 +297,11 @@ fn main() {
     // queries over a second channel.
     let control_stats = Arc::new(ControlStats::default());
     let part_info = Arc::new(PartInfo::default());
+    // Audit L9: pause flag + session generation shared with
+    // the control thread (held input) and the App (toggle /
+    // restart).
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let session_gen = Arc::new(AtomicU64::new(0));
     let mut input_sender: Option<std::sync::mpsc::SyncSender<GuiInput>> = None;
     let mut query_sender: Option<std::sync::mpsc::SyncSender<ControlQuery>> = None;
     let input_handle = if board.is_empty() {
@@ -298,9 +315,12 @@ fn main() {
         let ctl_part = touch_part.clone();
         let ctl_info = part_info.clone();
         let ctl_rgb = rgb_poller.clone();
+        let ctl_paused = paused_flag.clone();
+        let ctl_gen = session_gen.clone();
         let handle = std::thread::spawn(move || {
             run_control(
-                &ctl_addr, &ctl_part, input_rx, query_rx, ctl_info, ctl_stop, ctl_stats, ctl_rgb,
+                &ctl_addr, &ctl_part, input_rx, query_rx, ctl_info, ctl_stop, ctl_paused, ctl_gen,
+                ctl_stats, ctl_rgb,
             );
         });
         input_sender = Some(input_tx);
@@ -363,7 +383,7 @@ fn main() {
     ) {
         Ok(w) => Arc::new(w),
         Err(e) => {
-            eprintln!("gui: window: {e}");
+            log_error!("gui: window: {e}");
             stop.store(true, Ordering::SeqCst);
             let _ = emu.lock().map(|mut p| p.child.kill());
             std::process::exit(1);
@@ -377,7 +397,7 @@ fn main() {
     ) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("gui: pixels surface: {e}");
+            log_error!("gui: pixels surface: {e}");
             stop.store(true, Ordering::SeqCst);
             let _ = emu.lock().map(|mut p| p.child.kill());
             std::process::exit(1);
@@ -442,7 +462,7 @@ fn main() {
     // "(H)" lied as soon as hide_chrome was rebound to KeyK).
     {
         let keys = &chrome.settings.keys;
-        println!(
+        log_info!(
             "gui: window open, presenting on new frames only ({} = guest reset, {} = screenshot, {} = quit, {} = hide chrome, {} = pause, {} = full reset, {} = fit window; chrome buttons do the same)",
             keys.short_name(BindingAction::GuestReset),
             keys.short_name(BindingAction::Screenshot),
@@ -469,6 +489,8 @@ fn main() {
         part_info: part_info.clone(),
         emu: emu.clone(),
         emu_pid: emu_pid.clone(),
+        paused_flag: paused_flag.clone(),
+        session_gen: session_gen.clone(),
         cfg,
         log_sink: log_sink.clone(),
         screenshot_path: screenshot_path.clone(),
@@ -509,7 +531,7 @@ fn main() {
     };
     let r = event_loop.run(move |event, elwt| app.handle_event(event, elwt));
     if let Err(e) = r {
-        eprintln!("gui: event loop error: {e}");
+        log_error!("gui: event loop error: {e}");
     }
 
     // Shutdown: stop the IO thread, kill the emulator, report.
@@ -523,12 +545,12 @@ fn main() {
     {
         let mut proc = emu.lock().unwrap_or_else(|e| e.into_inner());
         match proc.child.try_wait() {
-            Ok(Some(status)) => println!("gui: emulator exited: {status}"),
+            Ok(Some(status)) => log_info!("gui: emulator exited: {status}"),
             _ => {
                 let _ = proc.child.kill();
                 match proc.child.wait() {
-                    Ok(status) => println!("gui: emulator killed: {status}"),
-                    Err(e) => eprintln!("gui: emulator wait error: {e}"),
+                    Ok(status) => log_info!("gui: emulator killed: {status}"),
+                    Err(e) => log_error!("gui: emulator wait error: {e}"),
                 }
             }
         }
@@ -542,19 +564,19 @@ fn main() {
     let presents = presents.load(Ordering::Relaxed);
     let rows = stats.rows_events.load(Ordering::Relaxed);
     let bytes = stats.dsi_bytes.load(Ordering::Relaxed);
-    println!("gui: SUMMARY t={el:.1}s");
-    println!(
+    log_info!("gui: SUMMARY t={el:.1}s");
+    log_info!(
         "gui:   frames received: {recv} ({:.2} fps over {el:.1}s)",
         recv as f64 / el
     );
-    println!("gui:   frames presented: {presents}");
-    println!(
+    log_info!("gui:   frames presented: {presents}");
+    log_info!(
         "gui:   blank frames presented (content=false): {}",
         blanks.load(Ordering::Relaxed)
     );
     let coal = coalesced.load(Ordering::Relaxed);
-    println!("gui:   coalesced generations skipped between presents: {coal}");
-    println!(
+    log_info!("gui:   coalesced generations skipped between presents: {coal}");
+    log_info!(
         "gui:   presents == received: {}",
         if presents == recv {
             "yes"
@@ -567,7 +589,7 @@ fn main() {
     // requests). Blank generations are excluded from `coalesced`
     // via `coalesced_delta`, so a mismatch here is a real
     // discrepancy, not the blank-frame artefact.
-    println!(
+    log_info!(
         "gui:   presents + coalesced == received: {} ({} + {} = {} vs {})",
         if presents + coal == recv { "yes" } else { "NO" },
         presents,
@@ -575,7 +597,7 @@ fn main() {
         presents + coal,
         recv
     );
-    println!(
+    log_info!(
         "gui:   chrome passes: {} ({:.1}/s)",
         chrome_passes.load(Ordering::Relaxed),
         chrome_passes.load(Ordering::Relaxed) as f64 / el
@@ -583,24 +605,25 @@ fn main() {
     // Audit L2: format/command events were counted but never
     // shown; they are the first thing to check when a stream
     // produces rows without formats (or vice versa).
-    println!(
+    log_info!(
         "gui:   rows_events: {rows} format_events: {} command_events: {} dsi payload bytes: {bytes}",
         stats.format_events.load(Ordering::Relaxed),
         stats.command_events.load(Ordering::Relaxed)
     );
-    println!(
+    log_info!(
         "gui:   user_events: {} redraws_requested: {}",
         user_events.load(Ordering::Relaxed),
         redraws.load(Ordering::Relaxed)
     );
-    println!(
-        "gui:   input sent: {} acked: {} errors: {} dropped: {}",
+    log_info!(
+        "gui:   input sent: {} acked: {} errors: {} dropped: {} held: {}",
         control_stats.sent.load(Ordering::Relaxed),
         control_stats.acked.load(Ordering::Relaxed),
         control_stats.errors.load(Ordering::Relaxed),
-        control_stats.dropped.load(Ordering::Relaxed)
+        control_stats.dropped.load(Ordering::Relaxed),
+        control_stats.held.load(Ordering::Relaxed)
     );
-    println!(
+    log_info!(
         "gui:   queries answered: {} restarts: {} console lines: {}",
         control_stats.queries.load(Ordering::Relaxed),
         restarts.load(Ordering::Relaxed),
@@ -609,25 +632,25 @@ fn main() {
     if let Some(t0) = start_cpu_ticks {
         if let Some(t1) = proc_cpu_ticks() {
             let cpu = (t1.saturating_sub(t0)) as f64 / clk_tck() / el * 100.0;
-            println!("gui:   gui cpu: {cpu:.1}% of one core (avg over run)");
+            log_info!("gui:   gui cpu: {cpu:.1}% of one core (avg over run)");
         }
     }
     if is_rgb {
         if let Some(p) = &rgb_poller {
             let p = p.lock().unwrap_or_else(|e| e.into_inner());
-            println!(
+            log_info!(
                 "gui:   RGB render polls: {} rows applied: {} frames: {} errors: {}",
                 p.polls.load(Ordering::Relaxed),
                 p.rows_applied.load(Ordering::Relaxed),
                 p.frames.load(Ordering::Relaxed),
                 p.errors.load(Ordering::Relaxed)
             );
-            println!(
+            log_info!(
                 "gui:   RGB mode: 0 DSI frames is expected (no LcdEvent emitter in the core yet)"
             );
         }
     }
-    println!("gui:   config: {}", settings::config_path().display());
+    log_info!("gui:   config: {}", settings::config_path().display());
     // Window size + zoom are remembered on exit: the live size
     // from the run, the live zoom from the chrome's snapshot.
     // Only those fields are touched — everything else keeps its
@@ -641,16 +664,16 @@ fn main() {
         // unparsable config with defaults (the old load+save
         // here destroyed the saved settings in that case).
         match settings::exit_save_to(&settings::config_path(), w, h, scale) {
-            Ok(s) => println!(
+            Ok(s) => log_info!(
                 "gui: window size {w}x{h} (zoom {}) saved to {}",
                 s.window_scale,
                 settings::config_path().display()
             ),
-            Err(e) => eprintln!("gui: {e}"),
+            Err(e) => log_warn!("gui: {e}"),
         }
     }
     if recv == 0 && !is_rgb {
-        eprintln!("gui: no DSI frames arrived — check the emulator log {log_path}");
+        log_error!("gui: no DSI frames arrived — check the emulator log {log_path}");
         std::process::exit(2);
     }
 }

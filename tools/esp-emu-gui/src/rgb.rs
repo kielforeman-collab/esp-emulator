@@ -231,7 +231,7 @@ impl RgbPoller {
             Ok(None) => return false,
             Err(e) => {
                 self.errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("rgb: {e}");
+                log_warn!("rgb: {e}");
                 return false;
             }
         };
@@ -255,9 +255,11 @@ impl RgbPoller {
         let need = band.rows as usize * row_bytes;
         if at + need > self.work.len() || band.rgba.len() < need {
             self.errors.fetch_add(1, Ordering::Relaxed);
-            eprintln!(
+            log_warn!(
                 "rgb: band out of bounds (first_row={} rows={} width={})",
-                band.first_row, band.rows, band.width
+                band.first_row,
+                band.rows,
+                band.width
             );
             return false;
         }

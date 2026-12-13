@@ -669,7 +669,7 @@ impl Chrome {
         // real command buffers here, dropping them silently
         // would corrupt rendering — say so loudly instead.
         if !cbs.is_empty() {
-            eprintln!(
+            log_warn!(
                 "gui: egui update_buffers returned {} command buffer(s); submitting them",
                 cbs.len()
             );

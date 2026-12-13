@@ -71,7 +71,7 @@ pub(crate) fn spawn_emu(
     console: &Arc<ConsoleLog>,
     log_sink: &Arc<Mutex<File>>,
 ) -> std::io::Result<Child> {
-    println!(
+    log_info!(
         "gui: spawning {} --chip {} --firmware {} --cosim-tcp {} --control-tcp {} --net user{}",
         cfg.esp_emu,
         cfg.chip,
@@ -243,24 +243,27 @@ pub(crate) fn restart_emu(
 
 /// SIGSTOP (pause) / SIGCONT (resume) the emulator child. The
 /// core stops mid-tick; the cosim thread spins on its 500 ms read
-/// timeout and the control thread on its 2 s reply timeout, and
-/// both resume cleanly — no reconnect storm, no lost frames
-/// (the guest simply produces none while stopped).
-pub(crate) fn set_paused(paused: bool, pid: &Arc<AtomicU32>) -> String {
+/// timeout and the control thread holds input instead of
+/// transacting against the stopped child (audit L9 — see
+/// control.rs), and both resume cleanly — no reconnect storm,
+/// no lost frames (the guest simply produces none while
+/// stopped). Err carries the status-line message; the caller
+/// keeps the paused flag truthful on failure.
+pub(crate) fn set_paused(paused: bool, pid: &Arc<AtomicU32>) -> Result<String, String> {
     let pid = pid.load(Ordering::SeqCst);
     if pid == 0 {
-        return "pause: no emulator running".to_string();
+        return Err("pause: no emulator running".to_string());
     }
     let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if rc == 0 {
-        if paused {
+        Ok(if paused {
             "paused (SIGSTOP)".to_string()
         } else {
             "resumed (SIGCONT)".to_string()
-        }
+        })
     } else {
-        format!("pause failed: {}", std::io::Error::last_os_error())
+        Err(format!("pause failed: {}", std::io::Error::last_os_error()))
     }
 }
 

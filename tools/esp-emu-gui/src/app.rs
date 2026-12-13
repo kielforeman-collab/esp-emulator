@@ -20,7 +20,7 @@ use crate::settings::{self, BindingAction};
 use pixels::Pixels;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -49,11 +49,12 @@ fn write_png(frame: &Frame, path: &str) -> std::io::Result<()> {
 pub(crate) fn screenshot(shared: &SharedFrame, path: &str, context: &str) {
     let (f, _) = shared.get();
     match write_png(&f, path) {
-        Ok(()) => println!(
+        Ok(()) => log_info!(
             "gui: {context} screenshot {path} ({}x{})",
-            f.width, f.height
+            f.width,
+            f.height
         ),
-        Err(e) => eprintln!("gui: screenshot failed: {e}"),
+        Err(e) => log_error!("gui: screenshot failed: {e}"),
     }
 }
 
@@ -194,10 +195,10 @@ pub(crate) fn send_query(
     match tx.try_send(query) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
-            eprintln!("gui: query channel full, dropping {what} query");
+            log_warn!("gui: query channel full, dropping {what} query");
         }
         Err(TrySendError::Disconnected(_)) => {
-            eprintln!("gui: control thread gone, dropping {what} query");
+            log_error!("gui: control thread gone, dropping {what} query");
         }
     }
 }
@@ -265,6 +266,18 @@ pub(crate) struct App {
     pub(crate) part_info: Arc<PartInfo>,
     pub(crate) emu: Arc<Mutex<EmuProc>>,
     pub(crate) emu_pid: Arc<AtomicU32>,
+    /// Shared with the control thread (audit L9): set while
+    /// the child is SIGSTOP-paused, so input is held there
+    /// instead of transacted against a stopped process.
+    /// `chrome.paused` is the UI mirror; this flag is the
+    /// cross-thread truth and is only changed through
+    /// `toggle_pause` / the restart path, which keep the two
+    /// in agreement (including on signal failure).
+    pub(crate) paused_flag: Arc<AtomicBool>,
+    /// Bumped on every full-restart attempt; the control
+    /// thread discards held input from the old session when
+    /// it changes (audit L9).
+    pub(crate) session_gen: Arc<AtomicU64>,
     pub(crate) cfg: EmuConfig,
     pub(crate) log_sink: Arc<Mutex<File>>,
     pub(crate) screenshot_path: String,
@@ -351,6 +364,35 @@ pub(crate) struct App {
 }
 
 impl App {
+    /// Pause/resume toggle (button and key share this).
+    /// Ordering matters for audit L9: pausing sets the shared
+    /// flag *before* SIGSTOP so the control thread holds new
+    /// input instead of racing a transact into the stop;
+    /// resuming sends SIGCONT *before* clearing the flag so
+    /// held input is only released against a running child.
+    /// On signal failure both the UI state and the flag revert
+    /// to the truth (still running / still stopped).
+    fn toggle_pause(&mut self) {
+        let target = !self.chrome.paused;
+        if target {
+            self.paused_flag.store(true, Ordering::SeqCst);
+        }
+        match set_paused(target, &self.emu_pid) {
+            Ok(msg) => {
+                self.chrome.paused = target;
+                if !target {
+                    self.paused_flag.store(false, Ordering::SeqCst);
+                }
+                self.chrome.status = msg;
+            }
+            Err(msg) => {
+                self.chrome.paused = !target;
+                self.paused_flag.store(!target, Ordering::SeqCst);
+                self.chrome.status = msg;
+            }
+        }
+    }
+
     pub(crate) fn handle_event(&mut self, event: Event<()>, elwt: &ActiveEventLoop) {
         // Feed winit events to egui first, and route a keypress
         // to an in-progress rebind before anything else sees it.
@@ -450,7 +492,7 @@ impl App {
                 ..
             } => {
                 if let Err(e) = self.pixels.resize_surface(size.width, size.height) {
-                    eprintln!("gui: resize surface error: {e}");
+                    log_warn!("gui: resize surface error: {e}");
                 }
             }
             Event::WindowEvent {
@@ -683,7 +725,7 @@ impl App {
                     if let Some(tx) = self.input_tx.as_ref() {
                         send_input(tx, &self.control_stats, GuiInput::Reset);
                     } else {
-                        eprintln!("gui: reset unavailable (no control-tcp input thread)");
+                        log_warn!("gui: reset unavailable (no control-tcp input thread)");
                     }
                 } else if code == keys.get(BindingAction::Screenshot) {
                     let path = if self.screenshot_path.is_empty() {
@@ -696,8 +738,7 @@ impl App {
                     self.chrome.visible = !self.chrome.visible;
                     self.window.request_redraw();
                 } else if code == keys.get(BindingAction::Pause) {
-                    self.chrome.paused = !self.chrome.paused;
-                    self.chrome.status = set_paused(self.chrome.paused, &self.emu_pid);
+                    self.toggle_pause();
                 } else if code == keys.get(BindingAction::FullReset) {
                     self.restart_pending = Some((
                         self.chrome.settings.firmware.clone(),
@@ -777,9 +818,10 @@ impl App {
                         self.pixels_height = f.height;
                     }
                     Err(e) => {
-                        eprintln!(
+                        log_warn!(
                             "gui: resize_buffer {}x{} failed: {e}; skipping frame copy",
-                            f.width, f.height
+                            f.width,
+                            f.height
                         );
                     }
                 }
@@ -790,7 +832,7 @@ impl App {
             if self.pixels.frame_mut().len() == f.rgba.len() {
                 self.pixels.frame_mut().copy_from_slice(&f.rgba);
             } else {
-                eprintln!(
+                log_warn!(
                     "gui: frame buffer {} bytes != guest frame {} bytes; skipping copy",
                     self.pixels.frame_mut().len(),
                     f.rgba.len()
@@ -861,8 +903,7 @@ impl App {
                 }
             }
             if cf.actions.pause_toggle {
-                self.chrome.paused = !self.chrome.paused;
-                self.chrome.status = set_paused(self.chrome.paused, &self.emu_pid);
+                self.toggle_pause();
             }
             if cf.actions.save_settings {
                 match self.chrome.settings.save() {
@@ -995,7 +1036,7 @@ impl App {
                         // change): expected, rare, and NOT in
                         // `received`.
                         self.blanks.fetch_add(acc.blanks, Ordering::Relaxed);
-                        eprintln!("gui: blank frame presented (gen {gen})");
+                        log_debug!("gui: blank frame presented (gen {gen})");
                     }
                     if acc.coalesced > 0 {
                         self.coalesced.fetch_add(acc.coalesced, Ordering::Relaxed);
@@ -1004,7 +1045,7 @@ impl App {
                 }
             }
             Err(e) => {
-                eprintln!("gui: render error: {e} (resizing surface)");
+                log_warn!("gui: render error: {e} (resizing surface)");
                 let s = self.window.inner_size();
                 let _ = self.pixels.resize_surface(s.width, s.height);
             }
@@ -1029,6 +1070,12 @@ impl App {
         // the child blocks briefly and must not stall a
         // present.
         if let Some((fw, bd)) = self.restart_pending.take() {
+            // Session boundary (audit L9): held input was
+            // aimed at the old guest session; the control
+            // thread discards it when the generation changes.
+            // Bumped before the attempt, success or failure —
+            // the attempt itself is the boundary.
+            self.session_gen.fetch_add(1, Ordering::SeqCst);
             match restart_emu(
                 &self.emu,
                 &self.emu_pid,
@@ -1041,7 +1088,10 @@ impl App {
                 Ok(()) => {
                     self.restarts.fetch_add(1, Ordering::Relaxed);
                     self.chrome.status = format!("restarted with {fw}");
+                    // The replacement child is running even if
+                    // the old one was paused.
                     self.chrome.paused = false;
+                    self.paused_flag.store(false, Ordering::SeqCst);
                 }
                 Err(e) => {
                     self.chrome.status = format!("restart failed: {e}");
