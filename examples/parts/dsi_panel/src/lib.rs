@@ -21,7 +21,7 @@
 //! emulator, as for every part.
 
 use esp_part::prelude::*;
-use panel_common::{dpi_format_name, PanelCore};
+use panel_common::{dpi_format_bpp, dpi_format_name, PanelCore};
 
 /// Board settings, by name (see the plan §5.1). Defaults: 1280x800, VC 0,
 /// FORMAT 1 (RGB565_LE).
@@ -97,8 +97,13 @@ impl Device for DsiPanel {
         self.core.width = pin(W).unwrap_or(1280);
         self.core.height = pin(H).unwrap_or(800);
         self.vc = pin(VC).unwrap_or(0);
+        // An unknown FORMAT pin is ignored, matching rgb_panel
+        // (audit L3): the pre-boot hint must never leave the
+        // panel in a state its own `bpp()` does not understand,
+        // with `dpi_format_name` reporting "unknown".
         self.core.dpi_format = pin(FORMAT)
             .map(|v| v as i32)
+            .filter(|f| dpi_format_bpp(*f).is_some())
             .unwrap_or(DpiPixelFormat::Rgb565Le as i32);
     }
 
@@ -166,6 +171,23 @@ mod tests {
             ..Default::default()
         });
         p
+    }
+
+    #[test]
+    fn unknown_format_pin_is_ignored_at_configure() {
+        // Audit L3: same guard rgb_panel already had.
+        let mut p = DsiPanel::default();
+        p.configure(&PartConfig {
+            pins: [
+                ("W".to_string(), 1280),
+                ("H".to_string(), 800),
+                ("FORMAT".to_string(), 99),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        });
+        assert_eq!(p.core.dpi_format, DpiPixelFormat::Rgb565Le as i32);
     }
 
     fn format_event(width: u32, height: u32, format: i32) -> DsiEvent {

@@ -82,7 +82,14 @@ pub fn parse_board_text(text: &str) -> Option<BoardDisplay> {
     };
     let module = display.get("module").and_then(|m| m.as_str()).unwrap_or("");
     let pins = display.get("pins").cloned().unwrap_or_default();
-    if module.contains("rgb_panel") {
+    // Match the module's file stem exactly (audit L4): a
+    // substring test would also claim a hypothetical
+    // `my_rgb_panel_old.wasm` as the RGB panel.
+    let stem = std::path::Path::new(module)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if stem == "rgb_panel" {
         Some(BoardDisplay {
             kind: DisplayKind::Rgb,
             width: pin_u32(&pins, "W", 800),
@@ -358,6 +365,47 @@ mod tests {
         let (f, _) = shared.get();
         assert!(f.content);
         assert_eq!(&f.rgba[..8], &[9, 8, 7, 255, 6, 5, 4, 255]);
+    }
+
+    #[test]
+    fn board_text_rgb_stem_must_match_exactly() {
+        // Audit L4: substring lookalikes are not the RGB panel;
+        // a path prefix on the real module still is.
+        let b = parse_board_text(r#"{"parts":{"display":{"module":"my_rgb_panel_old.wasm"}}}"#)
+            .unwrap();
+        assert_eq!(b.kind, DisplayKind::Dsi);
+        let b = parse_board_text(
+            r#"{"parts":{"display":{"module":"parts/rgb_panel.wasm","pins":{"W":800,"H":480}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(b.kind, DisplayKind::Rgb);
+    }
+
+    #[test]
+    fn poller_geometry_change_resizes_and_publishes() {
+        // Audit L4: a band carrying new geometry (the firmware's
+        // DpiFormat overriding the board hint) resizes the work
+        // buffer, publishes a blank of the new size, then the
+        // content frame.
+        let shared = Arc::new(SharedFrame::new(2, 1));
+        let mut p = RgbPoller::new(shared.clone(), 2, 1);
+        let gen0 = shared.generation();
+        // 4x2 panel, one full-width row at first_row=1.
+        let mut raw = vec![1u8, 0, 1, 0, 4, 0, 2, 0];
+        raw.extend([1, 2, 3, 255].repeat(4));
+        assert!(p.apply(&format!("ok {}", hex_of(&raw))));
+        assert_eq!((p.width, p.height), (4, 2));
+        // Blank publish + content publish.
+        assert_eq!(shared.generation(), gen0 + 2);
+        let (f, _) = shared.get();
+        assert!(f.content);
+        assert_eq!((f.width, f.height), (4, 2));
+        assert_eq!(f.rgba.len(), 4 * 2 * 4);
+        // Row 0 is the blank, row 1 is the band.
+        assert_eq!(&f.rgba[..16], &[0u8; 16]);
+        assert_eq!(&f.rgba[16..20], &[1, 2, 3, 255]);
+        assert_eq!(p.frames.load(Ordering::Relaxed), 1);
+        assert_eq!(p.errors.load(Ordering::Relaxed), 0);
     }
 
     #[test]
