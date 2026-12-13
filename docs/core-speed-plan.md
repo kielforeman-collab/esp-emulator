@@ -19,10 +19,13 @@ Rust emulator that already has a mature ESP32-S3 model (block cache +
 AArch64 JIT, ~30× real-time on hello_world by its README; plus an S3
 RGB LCD board `Touch-LCD-4B`), a draft ESP32-P4 model (rev < 3 and
 rev ≥ 3, `Touch-LCD-3.5`), an **existing RV32 block cache + partial-JIT
-seam** (currently targeting AArch64 and WebAssembly), and user-mode NAT;
-our work becomes adding an x86_64 backend to its existing JIT seam, a P4
-peripheral hardening pass, and a bridge speaking our cosim/control
-protocol so the GUI and parts are reused unchanged. **Track B: write our
+seam** (currently targeting AArch64 and WebAssembly), and user-mode NAT
+(behind its Wi-Fi AP model — not muse's Ethernet path, see §2/Phase 0);
+our work becomes adding an x86_64 backend to its existing JIT seam,
+implementing the P4 display/touch models esp32sim does not have yet
+(MIPI-DSI DPI, GDMA/PSRAM scanout, P4 GT911 — verified absent Dec 13,
+see Phase 1a), and a bridge speaking our cosim/control protocol so the
+GUI and parts are reused unchanged. **Track B: write our
 own clean-room core** — full control, month-scale, highest correctness
 risk. The recommendation is a short Phase 0 spike that runs our actual
 firmware on esp32sim and re-baselines every machine, then a decision
@@ -40,22 +43,29 @@ and strengthens the case for not starting from zero. Source:
 
 | Machine | Firmware | Result |
 |---|---|---|
-| Muse VM (Xvfb + lavapipe) | `open-solar-esp32-muse-opt.bin`, Slint DSI 1280×800 RGB565, board `dsi-touch` | **3.74 wall fps** over 65.2 s; HUD core-speed ~46% at 30 s, ~51% at 45 s; independent probe (standalone emulator, `part clock` delta): 9.71 emulated s / 20.00 wall s = **48.6% of real-time** (**~7.7 frames / emulated s**) |
+| Muse VM (Xvfb + lavapipe) | `open-solar-esp32-muse-opt.bin`, Slint DSI 1280×800 RGB565, board `dsi-touch` | **3.74 wall fps** over 65.2 s; HUD core-speed ~46% at 30 s, ~51% at 45 s; independent probe (standalone emulator, `part clock` delta): 9.71 emulated s / 20.00 wall s = **48.6% of real-time** |
 
 The HUD number is trustworthy now: the H1 fix (PR #7) removed the
 8–20× inflation, and the independent probe agrees with the HUD.
 Presents accounting is exact after PR #11 (244+0=244 baseline,
 314+0=314 with one Reset).
 
-**Important math distinction (real-time ≠ 60 wall fps):** on the
-verified VM run, `3.74 wall fps / 0.486 = ~7.7 frames per emulated
-second`. At **100% real-time** (`1.0×`), a binary that only renders
+**Important math distinction (real-time ≠ 60 wall fps):** combining
+the two runs above, `3.74 wall fps / 0.486 = ~7.7 frames per emulated
+second`. That ~7.7 is a **derived estimate, not a measurement**: the
+3.74 fps comes from the 65.2 s GUI run and the 0.486 ratio from a
+separate 20 s standalone probe, and the division assumes frame
+production scales linearly with emulated time at steady state (boot is
+inside one run's window differently than the other's). Phase 0
+measures guest fps directly in a single run. The speedup needed to
+reach real-time from the verified baseline is `1 / 0.486 =` **2.06×** —
+that is the total Phases 2+4 must jointly deliver on this firmware. At **100% real-time** (`1.0×`), a binary that only renders
 7.7 frames per guest second still delivers **~7.7 wall fps**, not 60
 wall fps — reaching 60 wall fps would require either firmware/rendering
 optimization (partial redraws / PPA) or running unthrottled fast-forward
 (~7.8× real-time), unless the closed core's DPI/clock model is
 artificially depressing guest fps. Phase 0 must measure `frames /
-emulated_s` explicitly so we do not confuse hardware-accurate 1.0× speed
+emulated_s` explicitly, in one run, so we do not confuse hardware-accurate 1.0× speed
 with 60 wall fps.
 
 ### Stale — do not compare against these
@@ -104,8 +114,11 @@ phase. FreeRTOS SMP scheduling will find any shortcut.
 
 - Mask ROM + second-stage bootloader + app boot chain, exactly as
   firmware expects (the closed core runs all three; ROM ELFs are
-  Espressif's, Apache-2.0 via esp-rom-elfs — see §4). Note: OpenSolarPi
-  muse requires **P4 silicon rev ≥ 3.1** ROM/eFuse support.
+  Espressif's, via esp-rom-elfs — licence see §4). Note: muse is
+  believed to require **P4 silicon rev ≥ 3.1** ROM/eFuse support, but
+  that requirement was not verified in the firmware tree during the
+  Dec 13 re-audit; Phase 0 confirms it from source before it gates
+  anything.
 - Flash: SPI flash model, partition table, NVS, OTA slots, flash
   encryption scope question (decision point D4).
 - PSRAM: P4 in-package, S3 quad/octal; cache behaviour and the
@@ -121,8 +134,12 @@ RGB LCD_CAM (S3 CrowPanel), GT911 touch over I2C, UART console +
 RS485/Modbus UART, timers/watchdogs, interrupt controllers, GPIO/
 IO_MUX, GDMA, SPI flash, PSRAM controller, Ethernet MAC (P4 muse),
 Wi-Fi (S3; P4 only via ESP-Hosted co-processor), user-mode NAT
-networking (`--net user` for TCP/UDP/DNS/MQTT/HTTPS — already present
-in esp32sim's `nat.rs`), NVS. Scope questions, not assumed: BLE,
+networking, NVS. Networking caveat for Track A: esp32sim's NAT
+(`esp-soc/src/nat.rs`, `--net nat`) sits behind its Wi-Fi AP model and
+errors unless `--wifi` is also given; it does nothing for muse's P4
+Ethernet MAC path, and esp32sim's P4 EMAC is currently a register-block
+name/reset bit only. Muse networking on Track A therefore needs an
+EMAC model (gated in Phase 1a), not a flag. Scope questions, not assumed: BLE,
 USB-OTG/Serial-JTAG, SDMMC, camera CSI/DVP, JPEG/PPA/H.264, crypto
 accelerators beyond what boot/secure-boot needs, LP/ULP cores, sleep
 modes.
@@ -135,7 +152,7 @@ ESP-IDF examples in widening rings (§6).
 
 - **Parts ABI**: wasm parts (`examples/parts/`, incl. `dsi_panel`,
   `rgb_panel`, `panel_common`, `gt911`) register claims and exchange
-  protobuf messages per `proto/esp_cosim.proto` (1,940 lines) and
+  protobuf messages per `proto/esp_cosim.proto` (1,939 lines) and
   `proto/PART_ABI.md`; Rust side is `esp-part/src/lib.rs`. A new core
   must host the same parts with the same claim/message semantics, or
   the parts investment is stranded. (Staged in Phase 1a/1b so full
@@ -150,9 +167,17 @@ ESP-IDF examples in widening rings (§6).
 - **CLI surface**: GUI spawns `esp-emu --chip … --firmware …
   --cosim-tcp … --control-tcp … --net user [--cosim-board …]`
   (`tools/esp-emu-gui/src/emu.rs`). A replacement binary that honours
-  this contract slots in with zero GUI changes (for Track A, a thin
-  CLI shim maps `esp-emu` flags to esp32sim's `--chip p4/s3`,
-  `--flash-image`, `--net nat`, and `ESP32SIM_ROM_DIR`).
+  this contract slots in with zero GUI changes. For Track A the CLI
+  shim is **not** a flag rename; three concrete gaps (verified Dec 13):
+  (a) **image format** — the GUI passes an app `.bin` via `--firmware`
+  (`emu.rs:90`), esp32sim wants `--bootloader/--ptable/--app` or a
+  whole-flash `--flash-image` dump, so the shim must assemble/split
+  images; (b) **networking** — `--net nat` errors without `--wifi` and
+  serves the Wi-Fi AP path, not muse's EMAC (above); (c) **PSRAM** —
+  esp32sim's P4 PSRAM defaults to **0 MB** (`cli/src/lib.rs:41`) while
+  muse framebuffers live in PSRAM, so the shim must pass `--psram-mb`
+  matching the board. Shim also maps `--chip`, and auto-locates
+  `ESP32SIM_ROM_DIR`.
 
 ## 3. Clean-room rules
 
@@ -175,18 +200,20 @@ ESP-IDF examples in widening rings (§6).
 | QEMU (incl. Espressif fork) | GPL-2.0 | No — copying would GPL the result | Yes, semantics only, no code or structure lifted |
 | Xtensa ISA docs / IDF core config | Espressif docs/headers (Apache-2.0 for IDF) | Register definitions yes | Yes |
 | RISC-V spec | Open (CC-BY) | Yes | Yes |
-| Mask ROM ELFs (esp-rom-elfs) | Apache-2.0 | Downloaded, not vendored | Yes |
+| Mask ROM ELFs (esp-rom-elfs) | Apache-2.0 (asserted, not yet cited — Phase 0 verifies from the esp-rom-elfs repo before relying on it) | Downloaded, not vendored | Yes |
 | ESP-IDF | Apache-2.0 | Yes, with notice | Yes |
 
-Verified Dec 13, 2026: esp32sim is MIT, public, actively developed
-(~2,551 commits on `main`, created 2026-08-25), S3 marked mature
+Verified Dec 13, 2026: esp32sim is MIT (LICENSE file + API), public,
+actively developed (created 2026-08-25), S3 marked mature
 (including `Touch-LCD-4B` RGB board), P4 (rev < 3 and rev ≥ 3) draft,
 C3/C6 draft, classic ESP32 early, S31 draft; both `xtensa-lx7` and
 `riscv-rv32` already have block caches and AArch64 (plus WASM for RV32)
 partial JITs. Its README states it was written from IDF register
 headers, the Xtensa core configuration in IDF, the RISC-V spec, TRMs
 and observed firmware behaviour, QEMU consulted only for semantics —
-the same clean-room posture as §3. Source:
+the same clean-room posture as §3. That provenance is esp32sim's own
+README statement; we have not audited it, and Track A inherits that
+trust assumption explicitly. Source:
 https://github.com/mikroverk/esp32sim
 
 Keeping the fork clean: Track A code we write is ours (fork licence);
@@ -205,90 +232,164 @@ exists to replace the widest ranges with measured ones.
 - Re-baseline per §1 protocol on all four machines, explicitly recording
   both `emulated_s / wall_s` and **`frames / emulated_s`** (guest fps).
 - Build esp32sim from source; run our three firmware binaries on it
-  (P4 muse, P4 AGC, S3 CrowPanel) with `--log-periph`. Record: boots or
+  (P4 muse, P4 AGC, S3 CrowPanel) with `--log-periph`. **Spike setup
+  requirements, so the spike measures the core and not the shim:**
+  assemble bootloader/ptable/app (or a `--flash-image` dump) from our
+  app `.bin`s; pass `--psram-mb` matching each board (P4 default is
+  0 MB and muse framebuffers live in PSRAM); do not expect `--net nat`
+  to serve muse — it requires `--wifi` and sits behind the Wi-Fi AP,
+  so muse EMAC networking is out of the spike's scope and recorded as
+  a gap, not a failure. Record: boots or
   not, where it stops, `emulated_s / wall_s` and `frames / emulated_s`
   on x86_64 (its RV32 and LX7 JITs currently target AArch64 + WASM, so
   x86_64 runs the block interpreter), display/touch state, and a **`perf
   record` hotspot profile** of `esp32sim` running muse so Phase 4 targets
   measured bottlenecks.
-- **Explicit Track A peripheral/ROM checklist** (inspect `esp32sim/esp32p4`
-  and `esp32sim/esp32s3` directly during the spike):
-  1. P4 silicon **rev ≥ 3.1** mask ROM + eFuse boot compatibility (muse
-     refuses rev 0–1.99 ROMs).
-  2. P4 **MIPI-DSI DPI** controller depth (vs SPI LCD on its 3.5" board).
-  3. P4 internal **Ethernet MAC (EMAC)** (esp32sim's P4 demo uses Wi-Fi
-     over ESP-Hosted SDIO, whereas muse uses EMAC).
-  4. S3 **`LCD_CAM` RGB** scanout (check what `Touch-LCD-4B` already models).
-  5. `riscv-rv32` JIT seam structure (how clean an x86_64 backend drop-in is).
+- **Explicit Track A peripheral/ROM checklist.** Source inspection on
+  Dec 13 already answered the depth question for the P4 display path —
+  the spike's job is to size the implementation, not discover it:
+  1. P4 silicon **rev ≥ 3.1** mask ROM + eFuse boot compatibility —
+     first verify from firmware source that muse actually requires it
+     (unverified at re-audit), then test boot against rev ≥ 3 ROMs.
+  2. P4 **MIPI-DSI DPI**: **absent** in esp32sim — "DSI" appears only
+     as a register-block name string in `esp32p4/src/periph.rs`; its one
+     P4 board is an ST7796 on GPSPI2 (`esp32p4/src/board.rs`). Spike
+     sizes the DSI DPI + GDMA/PSRAM scanout implementation Phase 1a
+     must include.
+  3. P4 **GT911 touch**: exists only on esp32sim's S3 side
+     (`esp32s3/src/i2c.rs`), not P4. Spike sizes a P4 GT911 model.
+  4. P4 internal **Ethernet MAC (EMAC)**: name/reset bit only
+     (esp32sim's P4 demo uses Wi-Fi over ESP-Hosted SDIO, muse uses
+     EMAC). Spike determines whether muse reaches the panel without
+     EMAC, and sizes an EMAC model if networking is in scope.
+  5. S3 **`LCD_CAM` RGB** scanout (check what `Touch-LCD-4B` already models).
+  6. `riscv-rv32` JIT seam structure (how clean an x86_64 backend drop-in is).
 - Freeze the cosim/control/parts contract as a written spec extracted
   from `proto/` + GUI code, so either track implements against paper,
   not against the closed core's behaviour.
-- **Exit:** baseline table filled (with guest fps); esp32sim spike
-  report with exact numbers, peripheral gap list, and `perf` profile;
-  decision D1 taken with evidence.
+- **Exit:** baseline table filled (guest fps measured directly, not
+  derived); esp32sim spike report with exact numbers, peripheral gap
+  list **with implementation estimates for the missing P4 DSI/GT911/
+  EMAC models**, and `perf` profile; decision D1 taken with evidence.
+  The Phase 1a estimate below already prices the likely answer
+  (DSI/GT911 missing); the spike confirms or revises it.
 
 ### Phase 1 — Interpreter core behind the GUI contract
-*Estimate: Track A 1–2 weeks (1a) + 2–4 weeks (1b); Track B 6–10 weeks.*
+*Estimate: Track A 4–7 weeks (1a) + 3–6 weeks (1b); Track B 6–10 weeks.
+(1a was 1–2 weeks before the Dec 13 re-audit found the P4 display/touch
+models missing in esp32sim; the bridge alone is 1–2 weeks, the models
+are the rest.)*
 
-- **Track A, Phase 1a (fast path to GUI — 1–2 weeks):** bridge esp32sim
-  to `--cosim-tcp` (DSI `DsiEvent` + RGB `LcdEvent`), `--control-tcp`
-  (`part clock`, `reset`, and `part touch input …` wired to esp32sim's
-  GT911/I2C touch or a minimal `wasmi` I2C-only host), plus a thin CLI
-  shim (`--chip esp32p4`, `--firmware`, `--net user`, auto-locating
-  `ESP32SIM_ROM_DIR`). Unblocks `esp-emu-gui` (including CrowPanel RGB)
-  without waiting on a full WASM parts runtime.
-- **Track A, Phase 1b (full parts host — 2–4 weeks):** embed a
+- **Track A, Phase 1a (GUI bring-up incl. missing P4 models — 4–7
+  weeks):** three pieces. (i) Bridge esp32sim to `--cosim-tcp` (DSI
+  `DsiEvent` + RGB `LcdEvent`) and `--control-tcp` (`part clock`,
+  `reset`, `part touch input …`), plus the CLI shim with its three
+  gaps from §2 (image assembly, `--psram-mb`, networking honesty) —
+  1–2 weeks. (ii) **Implement P4 MIPI-DSI DPI + GDMA/PSRAM scanout in
+  esp32sim** — there is no DSI model to bridge from today — 2–4 weeks.
+  (iii) **P4 GT911 touch model** wired to control-tcp touch input —
+  0.5–1 week. (Reusing our `gt911.wasm` part instead would need a
+  `wasmi` host implementing gt911's `PART_ABI` subset —
+  configure/register/buffer/poll/input/message out of the 996-line
+  `proto/PART_ABI.md` — which is not obviously cheaper than a native
+  model; decide at 1a start.) **EMAC is explicitly gated:** if the
+  Phase 0 spike shows muse needs EMAC to reach the panel, or D1 puts
+  muse networking in scope, an EMAC model is a further 2–5 weeks
+  (Phase 1c) and the totals below grow accordingly; 1a's exit does
+  not claim muse networking. S3/CrowPanel RGB may demo earlier via
+  the existing `Touch-LCD-4B` model, but P4 is the exit gate.
+- **Track A, Phase 1b (full parts host — 3–6 weeks):** embed a
   `wasmi`-based `PART_ABI` host (`--cosim-board`, full claim router for
-  I2C/GPIO/SPI/UART/DSI/LCD) so `examples/parts/*.wasm` run unchanged
-  (`wasmi` preferred over `wasmtime` for fast builds, small binary, and
-  plenty of speed for I2C/GPIO parts).
+  I2C/GPIO/SPI/UART/DSI/LCD) so `examples/parts/*.wasm` run unchanged.
+  `wasmi` is preferred over `wasmtime` for fast builds and small
+  binary, and is plenty fast for I2C/GPIO parts — but the parts set
+  also includes `dsi_panel`/`rgb_panel` doing per-row conversion at
+  1280×800 under an interpreter, so panel-part throughput must be
+  benchmarked at 1b start, with `wasmtime` or a native fast path for
+  panel parts as the fallback. The full claim router is the long pole;
+  2–4 weeks was optimistic.
 - **Track B:** own RV32IMAFC + LX7 interpreters, memory system, boot
   chain, minimal peripheral set from §2, plus `wasmi` parts host.
-- **Exit:** muse firmware boots to the panel in our GUI on the new
-  core; touch works; accounting identity exact; speed ≥ closed core
-  on the VM baseline (Track B may exit slower and still pass — the
-  gate is correctness, speed is Phase 2+).
+- **Exit (1a):** muse firmware boots to the panel in our GUI on the
+  new core — which requires the new DSI DPI/GDMA scanout, not just the
+  bridge; touch works via the P4 GT911 model; accounting identity
+  exact; speed ≥ closed core on the VM baseline (Track B may exit
+  slower and still pass — the gate is correctness, speed is Phase 2+).
+  **Exit (1b):** `examples/parts/*.wasm` run unchanged, panel parts
+  included, at measured throughput.
 
 ### Phase 2 — Block cache, TLB, idle skipping
-*Estimate: Track A 1–2 weeks (P4 peripheral hardening + `wfi` check —
-esp32sim already has block caches, software TLB, and quantum idle
-skipping on both S3 and RV32); Track B 2–5 weeks.*
+*Estimate: Track A 1–2 weeks (P4 peripheral hardening + idle-skip
+verification — esp32sim already has block caches on both S3 and RV32
+and `waiting`/`wfi` handling; no software TLB was found in
+`riscv-rv32/src` at re-audit, so TLB claims are dropped until the
+spike verifies otherwise); Track B 2–5 weeks.*
 
-- Pre-decoded basic blocks with invalidation on flash/PSRAM writes,
-  software TLB for the memory windows, and **`wfi` (RV32) / `waiti`
-  (Xtensa)** idle fast-forward to next timer deadline.
-- **Exit:** ≥2× Phase 1 emulated-seconds-per-wall-second on muse
-  firmware (or, on Track A where block cache already exists in Phase 1,
-  P4 peripherals green with zero idle spin), differential tests (§6)
-  green.
+- Track B builds: pre-decoded basic blocks with invalidation on
+  flash/PSRAM writes, software TLB for the memory windows, and
+  **`wfi` (RV32) / `waiti` (Xtensa)** idle fast-forward to next timer
+  deadline. Track A verifies esp32sim's existing block cache and
+  `waiting`/`wfi` handling against muse's idle behaviour and hardens
+  P4 peripherals; it does not assume a TLB exists.
+- **Exit:** Track B ≥2× Phase 1 emulated-seconds-per-wall-second on
+  muse firmware. Track A (block cache already present in Phase 1):
+  **≥1.25× Phase 1 speed** from idle skipping + peripheral hardening,
+  P4 peripherals green, zero idle spin — a speed component is
+  required, not optional, because the total needed is 2.06× (§1) and
+  Phase 4 should not have to deliver all of it alone; 1.25× here
+  leaves ~1.65× for the JIT. If Track A cannot show 1.25×, that is
+  evidence Phase 4's estimate grows, and it must be reported as such
+  at the phase gate. Differential tests (§6) green either way.
 
 ### Phase 3 — Display fast path
 *Estimate: 1–3 weeks.*
 
 - **Keep the emulator out-of-process** to preserve §2's zero-GUI-change
   contract (including `SIGSTOP`/`SIGCONT` Pause and child kill+respawn
-  Full Reset; `esp-emu-gui` already sits at ~1.4% of one core).
+  Full Reset). Context, honestly scoped: `esp-emu-gui` measured ~1.4%
+  of one core at 0.94–3.79 fps (`tools/esp-emu-gui/PHASE5.md:81`) —
+  that says nothing about the 60 fps regime, where a 1280×800 RGB565
+  frame is 2.048 MB, i.e. ~123 MB/s through protobuf encoding plus
+  GUI-side RGBA conversion. Phase 3 measures that regime directly.
 - Emulator-side zero-copy PSRAM scanout + dirty-row tracking + SIMD
   (AVX2) row differencing and RGB565→RGBA conversion where measured,
   skipping unchanged rows before protobuf encoding.
-- Only if loopback `--cosim-tcp` itself profiles >10% of host CPU at
-  60 fps, add an optional `memfd`/shared-memory frame transport that
-  keeps process isolation intact (retaining cosim wire format for
-  external clients).
-- **Exit:** display path <10% of host CPU at 60 fps guest refresh;
-  frame identity vs Phase 1 output.
+- Only if loopback `--cosim-tcp` itself profiles >10% of host CPU in
+  the synthetic 60 fps benchmark below, add an optional
+  `memfd`/shared-memory frame transport that keeps process isolation
+  intact (retaining cosim wire format for external clients).
+- **Exit (testable even if guest fps is ~7.7):** (a) with muse
+  firmware at its highest sustained guest refresh, display path <10%
+  of host CPU; **and** (b) a synthetic frame-injection benchmark at
+  60 fps × 1280×800 RGB565 (~123 MB/s) showing transport + conversion
+  cost measured separately from guest speed, with the <10% target
+  applied to that benchmark. A "60 fps guest refresh" exit would be
+  untestable with firmware that renders ~7.7 frames per emulated
+  second. Frame identity vs Phase 1 output either way.
 
 ### Phase 4 — x86_64 JIT
-*Estimate: Track A 2–6 weeks for RV32 x86_64 (plugging into esp32sim's
+*Estimate: Track A 3–7 weeks for RV32 x86_64 (plugging into esp32sim's
 existing `riscv-rv32` partial-JIT seam), + 3–6 weeks if LX7 x86_64 is
-also needed; Track B 4–12 weeks from scratch.*
+also needed; Track B 4–12 weeks from scratch. (Track A widened from
+2–6 at re-audit: the seam is real but not a pure drop-in, see below.)*
 
 - x86_64 backend for RV32IMAFC first (P4 is the primary panel), then
   LX7 only if S3 block interpreter misses target on Dell (windowed
   registers make LX7 harder). Interpreter remains the oracle (`--no-jit`
-  bit-exact); JIT compiles ALU, branches, and TLB-hit loads/stores and
-  falls back per-instruction for FPU/PIE/`ee.*`/CSRs, matching
-  esp32sim's existing AArch64 JIT design.
+  bit-exact); JIT compiles ALU and branches and falls back
+  per-instruction for FPU/PIE/`ee.*`/CSRs, matching esp32sim's
+  existing AArch64 JIT design. Verified in source Dec 13:
+  `riscv-rv32/src/jit.rs` (1,025 lines) has AArch64 + WASM backends,
+  x86-64 builds front-end only, `--no-jit` oracle and `exec_insn`
+  fallback exist as claimed, and the AArch64 module is only ~390
+  lines. But loads/stores in the existing design call `h_load`/
+  `h_store` helpers — there are no inline TLB-hit loads/stores to
+  mirror, so helper-call overhead per memory access is part of the
+  design we inherit, and whether it still reaches real-time on the
+  Dell is a Phase 4 measurement, not an assumption. Region semantics
+  (budget, code-version, IRQ rules in the `jit.rs` header) are more
+  intricate than "drop-in backend" suggests; budget the first week
+  for understanding them before writing the emitter.
 - **Backend choice (decide from Phase 0 `perf` profile):**
   - *Direct x86_64 machine-code emitter / `dynasmrt`* mirroring
     esp32sim's AArch64 partial JIT: microsecond block compile times,
@@ -314,9 +415,25 @@ also needed; Track B 4–12 weeks from scratch.*
 - **Exit:** real-time on Dell with SMP differential tests green, or
   the phase is formally dropped with numbers.
 
-Total: Track A roughly **1.5–3 months** to real-time on P4 (with staged
-GUI bring-up in weeks 2–4); Track B roughly **4–8 months**. Uncertainty
-is dominated by P4 peripheral depth (DSI/EMAC) and Phase 4 JIT tuning.
+Totals (sequential sum of phase estimates; **no overlap assumed** —
+one developer-agent pair, phases gated in order; Phase 5 excluded as
+conditional, LX7 JIT and Phase 1c EMAC excluded as gated extras):
+
+- **Track A to real-time on P4** (Phases 0+1a+2+3+4):
+  1–2 + 4–7 + 1–2 + 1–3 + 3–7 = **10–21 weeks ≈ 2.3–4.8 months**.
+  GUI bring-up (0+1a) lands at weeks 5–9.
+- **Track A complete incl. full parts host** (+1b 3–6):
+  **13–27 weeks ≈ 3.0–6.2 months**. Add 2–5 weeks if EMAC (1c) is in
+  scope, 3–6 if LX7 x86_64 JIT is needed.
+- **Track B** (Phases 0+1+2+3+4): 1–2 + 6–10 + 2–5 + 1–3 + 4–12 =
+  **14–32 weeks ≈ 3.2–7.4 months**.
+
+(An earlier draft claimed Track A 1.5–3 months; that did not survive
+adding up its own phases, and 1a has since been re-scoped for the
+missing P4 models.) Uncertainty is dominated by P4 peripheral depth
+(DSI/EMAC) and Phase 4 JIT tuning. Track A remains the shorter path,
+but by less than first claimed — which is exactly what the Phase 0
+spike is for.
 
 ## 6. Correctness plan
 
@@ -341,7 +458,13 @@ is dominated by P4 peripheral depth (DSI/EMAC) and Phase 4 JIT tuning.
   (3) IDF peripheral examples for each modelled block; (4) boot-chain
   edge cases (corrupt image, OTA slot switch, NVS erase).
 - **Timing**: guest clock vs wall at matched points; timer interrupt
-  latency distribution; watchdog behaviour; frame timestamps.
+  latency distribution; watchdog behaviour; frame timestamps. Note
+  esp32sim's S3 side has `approximate_cache.rs` /
+  `approximate_timing.rs` — an approximation posture for cache/timing
+  behaviour. Track A inherits it; the corpus must include cases that
+  would catch approximation drift (DMA/DSI cache-coherency, timer
+  latency), and any place approximation is load-bearing gets listed
+  in the phase report rather than discovered by firmware.
 - **Regression gate per phase**: corpus green + baseline table
   re-measured + accounting identity exact. No phase merges on speed
   alone.
@@ -351,17 +474,20 @@ is dominated by P4 peripheral depth (DSI/EMAC) and Phase 4 JIT tuning.
 | Option | Cost | Ceiling | Verdict |
 |---|---|---|---|
 | Accept closed core | Zero | ~49% real-time (VM), RGB pixels never flow | Fine for UI iteration, not for timing-sensitive work |
-| **Track A: build on esp32sim** | Phase 0 spike, then staged bridge + x86_64 JIT backend | Real-time plausible; S3 + RV32 already have block cache & AArch64/WASM JIT | **Recommended**, pending spike |
-| Track B: own clean-room core | 4–8 months | Full control, parts-native | Only if spike shows esp32sim can't host our parts/protocol or P4 model is too shallow |
+| **Track A: build on esp32sim** | Phase 0 spike, then staged bridge + missing P4 models (DSI/GT911, EMAC gated) + x86_64 JIT backend; 10–21 wks to P4 real-time | Real-time plausible; S3 + RV32 already have block cache & AArch64/WASM JIT | **Recommended**, pending spike |
+| Track B: own clean-room core | 14–32 weeks (≈3.2–7.4 months) | Full control, parts-native | Only if spike shows esp32sim can't host our parts/protocol or P4 model is too shallow |
 | QEMU-based (Espressif fork) | Low to start | TCG speed, but GPL-2.0, no P4, Wi-Fi/BLE unsupported, no parts model | Rejected: licence + missing P4 |
 | Ask Espressif | One email | RGB emitter maybe; core speed no | Separate track, already drafted; do it regardless, it doesn't block this |
 
 Why Track A is the pick: the expensive parts (LX7 + RV32 semantics,
 windowed registers, boot chain, block cache, existing AArch64/WASM JIT
-seam, user-mode NAT networking in `nat.rs`, S3 RGB LCD, peripheral long
-tail) already exist under MIT with a stated clean-room provenance
-matching ours. The main missing piece — an x86_64 JIT backend — drops
-into an existing partial-JIT abstraction rather than starting from zero.
+seam, S3 RGB LCD, peripheral long tail) already exist under MIT with a
+stated clean-room provenance matching ours. The missing pieces are
+known and bounded: an x86_64 JIT backend into an existing partial-JIT
+abstraction, plus the P4 DSI DPI/GDMA scanout, P4 GT911, and possibly
+EMAC models esp32sim does not have yet (Phase 1a/1c). Its user-mode
+NAT (`esp-soc/src/nat.rs`) does not serve muse's EMAC path and is not
+counted as an asset for P4.
 The risk is dependency on a young project (created Aug 2026); mitigation
 is that MIT lets us fork and carry it ourselves if upstream stalls,
 which is still far cheaper than Track B.
@@ -371,9 +497,11 @@ which is still far cheaper than Track B.
 1. **Correctness long tail** — peripherals firmware touches in ways
    the TRM doesn't spell out. Mitigation: corpus rings, oracle diffs,
    real-hardware cross-checks.
-2. **P4 model depth (Track A)** — esp32sim marks P4 draft; MIPI-DSI
-   DPI, PPA, and EMAC Ethernet depth unknown until the spike. This is
-   the spike's main question.
+2. **P4 model depth (Track A)** — esp32sim marks P4 draft, and source
+   inspection Dec 13 confirmed MIPI-DSI DPI, P4 GT911, and EMAC are
+   absent (name strings/reset bits only), not merely shallow. Phase 1a
+   prices building DSI/GT911; EMAC is gated (1c). PPA depth remains
+   unknown until the spike.
 3. **Xtensa JIT complexity** — windowed registers + zero-overhead
    loops. Mitigation: RV32 x86_64 JIT first; LX7 interpreter + block
    cache may already suffice for CrowPanel.
@@ -385,7 +513,8 @@ which is still far cheaper than Track B.
    esp32sim's partial-JIT seam (fallback to `exec_insn` for rare ops),
    phase gates, real-time on Dell is the exit.
 7. **Guest FPS vs real-time ceiling** — if `muse-opt` truly only
-   renders ~7.7 frames per emulated second on a real 1.0× P4, hitting
+   renders ~7.7 frames per emulated second (derived estimate, §1;
+   Phase 0 measures it directly) on a real 1.0× P4, hitting
    100% real-time yields ~7.7 wall fps, not 60 wall fps. Mitigation:
    measure `frames / emulated_s` in Phase 0; decide whether the target
    is hardware-accurate 1.0×, unthrottled fast-forward, or firmware
@@ -394,8 +523,9 @@ which is still far cheaper than Track B.
 ## 9. Decision points for Kiel
 
 - **D1 (after Phase 0 spike): Track A or Track B?**
-  Recommendation: A, unless the spike fails on P4 depth (DSI/EMAC) or
-  parts hosting.
+  Recommendation: A, unless the spike shows the missing P4 models
+  (DSI/GT911/EMAC, now known absent and priced in Phase 1a/1c) cost
+  materially more than estimated, or parts hosting fails.
 - **D2: Chip order — P4 first or S3 first?**
   Recommendation: P4 (muse/AGC are the primary panels; RV32 x86_64 JIT
   is the easier first backend). S3 rides the existing esp32sim model.
@@ -409,17 +539,26 @@ which is still far cheaper than Track B.
 - **D5: Upstreaming — contribute the x86_64 JIT/bridge to esp32sim,
   or carry a fork?**
   Recommendation: contribute; a carried fork of a fast-moving project
-  is a maintenance tax. Kiel's call, and nothing goes upstream
-  without his explicit go-ahead, per standing rule.
+  is a maintenance tax. esp32sim's CLA/contribution terms are
+  unverified — check them before D5 is taken, since they decide what
+  contributing actually commits us to. Kiel's call, and nothing goes
+  upstream without his explicit go-ahead, per standing rule.
 
 ## 10. Exact first step if approved
 
 Phase 0, day one: build esp32sim from source on the VM, fetch the
-mask ROMs (including P4 rev ≥ 3), and run `open-solar-esp32-muse-opt.bin`
-on its P4 model headless for 60 s with `--log-periph` and `perf record`,
-recording boot progress, missing peripherals (especially DSI DPI and
-EMAC), `emulated_s / wall_s`, `frames / emulated_s`, and top CPU
-hotspots. Same for the CrowPanel S3 binary. That single result — boots
+mask ROMs (including P4 rev ≥ 3), assemble a bootable image from
+`open-solar-esp32-muse-opt.bin` (bootloader/ptable/app or
+`--flash-image` — esp32sim does not take a bare app `.bin`), and run
+it on the P4 model headless for 60 s with `--log-periph`,
+`--psram-mb` matching the board (default 0 MB would boot wrong for
+reasons unrelated to the spike question), and `perf record`. Do not
+pass `--net nat` expecting muse networking: it requires `--wifi` and
+serves the Wi-Fi AP path, not EMAC. Record boot progress, missing
+peripherals (DSI DPI, P4 GT911, and EMAC are already known absent —
+record where boot stops because of them), `emulated_s / wall_s`,
+`frames / emulated_s` measured in the same run, and top CPU hotspots.
+Same for the CrowPanel S3 binary (with its board's `--psram-mb`). That single result — boots
 or not, missing blocks, real-time ratio, guest fps, and hotspot profile
 — decides whether Track A is real before any larger commitment.
 
