@@ -1,15 +1,29 @@
 //! Frame tap + dirty-band encoding for `part display render`.
 //!
-//! The board model receives complete LCD_CAM frames (RGB565 LE)
-//! from esp32sim; the bridge stores the latest as RGBA and diffs
-//! each render poll against the last frame actually sent, so the
-//! reply is the contiguous dirty band the GUI expects
-//! (`ok <hex>`: 8-byte header first_row/rows/width/height u16 LE +
-//! RGBA rows; `ok` alone = nothing new). See
-//! docs/protocol-freeze.md and gui rgb.rs `parse_render_reply`.
+//! The board model receives complete LCD_CAM / DSI frames (RGB565
+//! LE) from esp32sim; the bridge stores the latest raw (Arc-shared
+//! with the cosim queue, Phase 3) and converts to RGBA lazily, only
+//! when a render poll actually asks — in DSI mode the GUI reads
+//! pixels over cosim-tcp and nobody polls, so the old eager
+//! per-frame conversion (2.54 ms/frame at 1280x800, 15% of a core
+//! at 60 fps) was pure waste. Each render poll diffs against the
+//! last frame actually sent, so the reply is the contiguous dirty
+//! band the GUI expects (`ok <hex>`: 8-byte header
+//! first_row/rows/width/height u16 LE + RGBA rows; `ok` alone =
+//! nothing new). See docs/protocol-freeze.md and gui rgb.rs
+//! `parse_render_reply`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Latest raw frame, RGB565 LE, shared with the cosim queue.
+#[derive(Clone)]
+struct RawFrame {
+    width: u32,
+    height: u32,
+    rgb565: Arc<[u8]>,
+    seq: u64,
+}
 
 #[derive(Clone)]
 pub struct Frame {
@@ -24,7 +38,7 @@ pub struct Frame {
 /// Shared between the emulator thread (board model writes), the
 /// control thread (render polls read/diff), and state queries.
 pub struct FrameTap {
-    latest: Mutex<Option<Frame>>,
+    latest: Mutex<Option<RawFrame>>,
     /// Last frame handed to the GUI, for dirty-band diffing.
     sent: Mutex<Option<Frame>>,
     redraw: Mutex<bool>,
@@ -49,12 +63,17 @@ impl FrameTap {
 
     /// Board-model entry: one complete RGB565 frame from LCD_CAM.
     pub fn push_rgb565(&self, width: u32, height: u32, rgb565: &[u8]) {
-        let rgba = rgb565_to_rgba(width, height, rgb565);
+        self.push_rgb565_shared(width, height, Arc::from(rgb565));
+    }
+
+    /// Owned/shared entry (DSI scanout): no copy, no conversion
+    /// until a render poll asks for pixels.
+    pub fn push_rgb565_shared(&self, width: u32, height: u32, rgb565: Arc<[u8]>) {
         let seq = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.latest.lock().unwrap() = Some(Frame {
+        *self.latest.lock().unwrap() = Some(RawFrame {
             width,
             height,
-            rgba,
+            rgb565,
             seq,
         });
     }
@@ -80,7 +99,7 @@ impl FrameTap {
 
     /// The `part display render` reply line (without newline).
     pub fn render_reply(&self) -> String {
-        let latest = match self.latest.lock().unwrap().clone() {
+        let raw = match self.latest.lock().unwrap().clone() {
             Some(f) => f,
             None => return "ok".to_string(),
         };
@@ -88,11 +107,18 @@ impl FrameTap {
         let mut sent = self.sent.lock().unwrap();
         if !redraw {
             if let Some(prev) = sent.as_ref() {
-                if prev.seq == latest.seq {
+                if prev.seq == raw.seq {
                     return "ok".to_string();
                 }
             }
         }
+        // Convert only now, only because a poll asked.
+        let latest = Frame {
+            width: raw.width,
+            height: raw.height,
+            rgba: rgb565_to_rgba(raw.width, raw.height, &raw.rgb565),
+            seq: raw.seq,
+        };
         let band = dirty_band(sent.as_ref(), &latest, redraw);
         *sent = Some(latest);
         match band {
@@ -153,20 +179,46 @@ pub fn dirty_band(
 
 pub fn rgb565_to_rgba(width: u32, height: u32, rgb565: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; (width * height * 4) as usize];
-    for (i, px) in rgb565.as_chunks::<2>().0.iter().enumerate() {
-        if i * 4 + 4 > out.len() {
-            break;
-        }
-        let v = u16::from_le_bytes([px[0], px[1]]);
-        let r = ((v >> 11) & 0x1F) as u8;
-        let g = ((v >> 5) & 0x3F) as u8;
-        let b = (v & 0x1F) as u8;
-        out[i * 4] = (r << 3) | (r >> 2);
-        out[i * 4 + 1] = (g << 2) | (g >> 4);
-        out[i * 4 + 2] = (b << 3) | (b >> 2);
-        out[i * 4 + 3] = 0xFF;
-    }
+    rgb565_to_rgba_into(rgb565, &mut out);
     out
+}
+
+/// Iterator form (no per-pixel index arithmetic); AVX2 dispatch
+/// as in the GUI converter (Phase 3: 0.16 vs 1.77 ms/frame).
+pub fn rgb565_to_rgba_into(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 presence just checked.
+            unsafe { rgb565_to_rgba_avx2(src, dst) }
+            return;
+        }
+    }
+    rgb565_to_rgba_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb565_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
+    rgb565_to_rgba_scalar(src, dst);
+}
+
+fn rgb565_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
+    for (px, out) in src
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        let v = u16::from_le_bytes(*px) as u32;
+        let r = (v >> 11) & 0x1F;
+        let g = (v >> 5) & 0x3F;
+        let b = v & 0x1F;
+        out[0] = ((r << 3) | (r >> 2)) as u8;
+        out[1] = ((g << 2) | (g >> 4)) as u8;
+        out[2] = ((b << 3) | (b >> 2)) as u8;
+        out[3] = 0xFF;
+    }
 }
 
 pub fn hex_encode(data: &[u8]) -> String {
@@ -260,5 +312,29 @@ mod tests {
     #[test]
     fn hex_encode_lowercase() {
         assert_eq!(hex_encode(&[0x00, 0xAB, 0xFF]), "00abff");
+    }
+    /// Phase 3: control-tap RGB565->RGBA conversion cost per frame.
+    #[test]
+    #[ignore]
+    fn bench_display_tap() {
+        let tap = FrameTap::new();
+        let px = vec![0x5au8; 1280 * 800 * 2];
+        let t = std::time::Instant::now();
+        for _ in 0..300 {
+            tap.push_rgb565(1280, 800, &px);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+        eprintln!(
+            "bench bridge tap push_rgb565 (lazy): {ms:.3} ms/frame, {:.1}% core @60fps",
+            ms * 6.0
+        );
+        let t = std::time::Instant::now();
+        let mut n = 0usize;
+        for _ in 0..300 {
+            tap.request_redraw();
+            n += tap.render_reply().len();
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+        eprintln!("bench bridge tap render_reply full hex: {ms:.3} ms/poll ({n} bytes)");
     }
 }

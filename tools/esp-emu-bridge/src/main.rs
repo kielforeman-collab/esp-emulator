@@ -100,17 +100,21 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         "dsi-panel-bridge"
     }
     fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
+        self.dsi_frame_owned(w, h, raw_type, pixels.to_vec());
+    }
+    fn dsi_frame_owned(&mut self, w: u32, h: u32, raw_type: u32, pixels: Vec<u8>) {
+        // One allocation, shared between cosim queue and the
+        // control-tcp render tap; conversion is lazy (frame.rs).
+        let pixels: Arc<[u8]> = Arc::from(pixels);
+        if raw_type == 2 {
+            self.state.tap.push_rgb565_shared(w, h, pixels.clone());
+        }
         self.state.dsi.push(DsiQueued::Frame {
             width: w,
             height: h,
             raw_type,
-            pixels: pixels.to_vec(),
+            pixels,
         });
-        // Also feed the control-tcp render tap (RGB565 only) so
-        // `part display render` works for DSI panels too.
-        if raw_type == 2 {
-            self.state.tap.push_rgb565(w, h, pixels);
-        }
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)

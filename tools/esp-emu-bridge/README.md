@@ -1,4 +1,4 @@
-# esp-emu-bridge — Phase 1a bridge + DSI slices
+# esp-emu-bridge — Phase 1a bridge + DSI slices, Phase 3 display fast path
 
 Track A core-speed work (`docs/core-speed-plan.md`): a drop-in
 replacement core process for `esp-emu-gui`, running firmware on
@@ -102,3 +102,12 @@ Unit tests cover the shim (spawn contract, flash/PSRAM sizing,
 HEX conversion, P4 rev detection), dirty-band encoding, the
 control-tcp contract replies, and the cosim handshake + DsiEvent
 encoding (format/whole-first-frame/changed-rows/64 KiB chunking).
+
+## Display fast path (Phase 3)
+
+Scanout bytes move guest PSRAM -> cosim queue as one `Arc<[u8]>`
+(patch 0004 owned scanout), shared with the control-tcp tap;
+tap RGB565->RGBA conversion is lazy (render poll only). The
+DsiEvent encoder appends framed messages into one buffer, bands
+up to 256 KiB, one socket write per drain. Benchmarks and exit
+numbers: `docs/core-speed-phase3-report.md`.

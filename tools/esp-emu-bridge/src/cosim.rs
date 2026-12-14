@@ -104,12 +104,15 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
         }
         match state.dsi.pop() {
             Some(ev) => {
-                for frame in enc.encode(ev) {
-                    if writer.write_all(&frame).is_err() {
-                        return;
-                    }
+                // One buffer, one write per drain (Phase 3): encode
+                // appends framed messages directly, no per-message
+                // allocation or copy.
+                let mut buf = Vec::with_capacity(256 * 1024);
+                enc.encode_into(ev, &mut buf);
+                while let Some(ev) = state.dsi.pop() {
+                    enc.encode_into(ev, &mut buf);
                 }
-                if writer.flush().is_err() {
+                if !buf.is_empty() && (writer.write_all(&buf).is_err() || writer.flush().is_err()) {
                     return;
                 }
             }
@@ -119,11 +122,15 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
 }
 
 /// Stateful DsiEvent encoder: format tracking + changed-rows diff.
+/// Phase 3: messages are appended framed into one caller buffer
+/// (pixel bytes copied exactly once, into the socket buffer), the
+/// RGB565 wire frame is the scanout Arc itself (no copy), and the
+/// row diff is slice equality (memcmp) against the last Arc.
 pub struct DsiEncoder {
     /// (width, height, wire format) last announced.
     announced: Option<(u32, u32, u64)>,
     /// Last frame sent, in wire-format bytes, for the row diff.
-    last: Vec<u8>,
+    last: std::sync::Arc<[u8]>,
     frame_no: u64,
 }
 
@@ -137,26 +144,43 @@ impl DsiEncoder {
     pub fn new() -> Self {
         DsiEncoder {
             announced: None,
-            last: Vec::new(),
+            last: std::sync::Arc::from([] as [u8; 0]),
             frame_no: 0,
         }
     }
 
-    /// One queued event -> zero or more framed wire messages.
-    pub fn encode(&mut self, ev: DsiQueued) -> Vec<Vec<u8>> {
+    /// One queued event -> zero or more framed wire messages,
+    /// appended to `out`.
+    pub fn encode_into(&mut self, ev: DsiQueued, out: &mut Vec<u8>) {
         match ev {
             DsiQueued::Command { dt, data } => {
                 let mut cmd = field(1, dt as u64);
                 cmd.extend(ld(2, &data));
-                vec![wrap(&ld(36, &ld(1, &cmd)))]
+                out.extend_from_slice(&wrap(&ld(36, &ld(1, &cmd))));
             }
             DsiQueued::Frame {
                 width,
                 height,
                 raw_type,
                 pixels,
-            } => self.encode_frame(width, height, raw_type, &pixels),
+            } => self.encode_frame(width, height, raw_type, pixels, out),
         }
+    }
+
+    /// Test/bench convenience: split the framed stream back into
+    /// per-message buffers.
+    #[cfg(test)]
+    pub fn encode(&mut self, ev: DsiQueued) -> Vec<Vec<u8>> {
+        let mut buf = Vec::new();
+        self.encode_into(ev, &mut buf);
+        let mut msgs = Vec::new();
+        let mut i = 0;
+        while i + 4 <= buf.len() {
+            let n = u32::from_le_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
+            msgs.push(buf[i..i + 4 + n].to_vec());
+            i += 4 + n;
+        }
+        msgs
     }
 
     fn encode_frame(
@@ -164,44 +188,44 @@ impl DsiEncoder {
         width: u32,
         height: u32,
         raw_type: u32,
-        pixels: &[u8],
-    ) -> Vec<Vec<u8>> {
+        pixels: std::sync::Arc<[u8]>,
+        out: &mut Vec<u8>,
+    ) {
         // Wire format: 1 = RGB565_LE, 2 = BGR888 (protocol freeze).
-        let (format, wire): (u64, Vec<u8>) = match raw_type {
-            2 => (1, pixels.to_vec()), // RGB565 in, RGB565 out
+        let (format, wire): (u64, std::sync::Arc<[u8]>) = match raw_type {
+            2 => (1, pixels), // RGB565 in, RGB565 out: zero copy
             0 => {
                 // RGB888 in -> BGR888 out (swap R and B).
-                let mut out = Vec::with_capacity(pixels.len());
+                let mut buf = Vec::with_capacity(pixels.len());
                 for px in pixels.as_chunks::<3>().0 {
-                    out.extend_from_slice(&[px[2], px[1], px[0]]);
+                    buf.extend_from_slice(&[px[2], px[1], px[0]]);
                 }
-                (2, out)
+                (2, std::sync::Arc::from(buf))
             }
             12 => {
                 // GRAY8 in -> RGB565 out.
-                let mut out = Vec::with_capacity(pixels.len() * 2);
-                for &g in pixels {
+                let mut buf = Vec::with_capacity(pixels.len() * 2);
+                for &g in pixels.iter() {
                     let v = ((g as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (g as u16 >> 3);
-                    out.extend_from_slice(&v.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
                 }
-                (1, out)
+                (1, std::sync::Arc::from(buf))
             }
-            _ => return Vec::new(),
+            _ => return,
         };
         let bpp = if format == 1 { 2usize } else { 3 };
         let row_bytes = width as usize * bpp;
         if row_bytes == 0 || wire.len() < row_bytes * height as usize {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::new();
         if self.announced != Some((width, height, format)) {
             self.announced = Some((width, height, format));
-            self.last = Vec::new(); // first frame at new geometry is whole
+            self.last = std::sync::Arc::from([] as [u8; 0]); // first frame whole
             let mut f = field(1, 1); // streaming
             f.extend(field(2, width as u64));
             f.extend(field(3, height as u64));
             f.extend(field(4, format));
-            out.push(wrap(&ld(36, &ld(2, &f))));
+            out.extend_from_slice(&wrap(&ld(36, &ld(2, &f))));
         }
         // Changed-row bands vs the last frame sent.
         let whole = self.last.len() != wire.len();
@@ -217,26 +241,81 @@ impl DsiEncoder {
             }
         }
         if bands.is_empty() {
-            return out; // unchanged frame: no rows events
+            return; // unchanged frame: no rows events
         }
         self.frame_no += 1;
-        let max_rows = (64 * 1024 / row_bytes).max(1);
+        let max_rows = (256 * 1024 / row_bytes).max(1); // Phase 3: was 64 KiB
         for (y, rows) in bands {
             let mut done = 0;
             while done < rows {
                 let n = (rows - done).min(max_rows);
                 let px = &wire[(y + done) * row_bytes..(y + done + n) * row_bytes];
-                let mut r = field(1, self.frame_no);
-                r.extend(field(2, (y + done) as u64));
-                r.extend(field(3, n as u64));
-                r.extend(ld(4, px));
-                out.push(wrap(&ld(36, &ld(3, &r))));
+                append_rows_message(out, self.frame_no, (y + done) as u64, n as u64, px);
                 done += n;
             }
         }
         self.last = wire;
-        out
     }
+}
+
+fn varint_len(mut n: u64) -> usize {
+    let mut len = 1;
+    while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+    }
+    len
+}
+
+fn append_varint(out: &mut Vec<u8>, mut n: u64) {
+    loop {
+        let mut b = (n & 0x7F) as u8;
+        n >>= 7;
+        if n != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if n == 0 {
+            return;
+        }
+    }
+}
+
+fn append_field(out: &mut Vec<u8>, num: u64, value: u64) {
+    append_varint(out, num << 3);
+    append_varint(out, value);
+}
+
+fn append_ld_header(out: &mut Vec<u8>, num: u64, len: usize) {
+    append_varint(out, (num << 3) | 2);
+    append_varint(out, len as u64);
+}
+
+/// Append one framed DpiRows message: length + topic(0) +
+/// EmulatorMessage{36: DsiEvent{3: DpiRows{1,2,3,4:pixels}}}.
+/// Sizes are computed up front so pixels copy exactly once.
+fn append_rows_message(out: &mut Vec<u8>, frame: u64, y: u64, rows: u64, px: &[u8]) {
+    let r_len = varint_len(1 << 3)
+        + varint_len(frame)
+        + varint_len(2 << 3)
+        + varint_len(y)
+        + varint_len(3 << 3)
+        + varint_len(rows)
+        + varint_len((4 << 3) | 2)
+        + varint_len(px.len() as u64)
+        + px.len();
+    let ev_len = varint_len((3 << 3) | 2) + varint_len(r_len as u64) + r_len;
+    let msg_len = varint_len((36 << 3) | 2) + varint_len(ev_len as u64) + ev_len;
+    out.reserve(4 + 2 + msg_len);
+    out.extend_from_slice(&((2 + msg_len) as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // empty topic
+    append_ld_header(out, 36, ev_len);
+    append_ld_header(out, 3, r_len);
+    append_field(out, 1, frame);
+    append_field(out, 2, y);
+    append_field(out, 3, rows);
+    append_ld_header(out, 4, px.len());
+    out.extend_from_slice(px);
 }
 
 /// Frame one EmulatorMessage for the consumer: length + topic + msg.
@@ -373,7 +452,7 @@ mod tests {
             width: w,
             height: h,
             raw_type: 2,
-            pixels: vec![fill; (w * h * 2) as usize],
+            pixels: std::sync::Arc::from(vec![fill; (w * h * 2) as usize]),
         }
     }
 
@@ -391,19 +470,19 @@ mod tests {
             width: 4,
             height: 2,
             raw_type: 2,
-            pixels: px,
+            pixels: std::sync::Arc::from(px),
         });
         assert_eq!(msgs.len(), 1);
     }
 
     #[test]
-    fn rows_chunked_to_64kib() {
+    fn rows_chunked_to_256kib() {
         let mut enc = DsiEncoder::new();
-        // 1280x800 RGB565: row 2560 B, max 25 rows/message, 800 rows.
+        // 1280x800 RGB565: row 2560 B, max 102 rows/message, 800 rows.
         let msgs = enc.encode(frame_ev(1280, 800, 0x11));
-        assert_eq!(msgs.len(), 1 + 32);
+        assert_eq!(msgs.len(), 1 + 8);
         for m in &msgs[1..] {
-            assert!(m.len() <= 64 * 1024 + 64, "rows message {} bytes", m.len());
+            assert!(m.len() <= 256 * 1024 + 64, "rows message {} bytes", m.len());
         }
     }
 
@@ -421,5 +500,140 @@ mod tests {
         assert_eq!(&m[4..6], &[0, 0]); // topic
                                        // field 36 tag varint: (36<<3)|2 = 290 = 0xA2 0x02
         assert_eq!(&m[6..8], &[0xA2, 0x02]);
+    }
+    /// Phase 3 synthetic display benchmark (docs/core-speed-plan.md):
+    /// 1280x800 RGB565 encode cost at full / partial / no change.
+    /// Run: cargo test --release bench_display -- --ignored --nocapture
+    /// ms/frame x 60 / 10 = % of one core at 60 fps.
+    #[test]
+    #[ignore]
+    fn bench_display_encode() {
+        let (w, h) = (1280u32, 800u32);
+        let mk = |fill: u8| DsiQueued::Frame {
+            width: w,
+            height: h,
+            raw_type: 2,
+            pixels: std::sync::Arc::from(vec![fill; (w * h * 2) as usize]),
+        };
+        for (name, frames) in [
+            (
+                "full-change",
+                (0..300)
+                    .map(|i| mk(if i % 2 == 0 { 0x11 } else { 0x22 }))
+                    .collect::<Vec<_>>(),
+            ),
+            ("unchanged", (0..300).map(|_| mk(0x11)).collect::<Vec<_>>()),
+        ] {
+            let mut enc = DsiEncoder::new();
+            let t = std::time::Instant::now();
+            let mut bytes = 0usize;
+            let mut buf = Vec::new();
+            for f in frames {
+                buf.clear();
+                enc.encode_into(f, &mut buf);
+                bytes += buf.len();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+            eprintln!("bench bridge encode {name}: {ms:.3} ms/frame, {:.1}% core @60fps, {bytes} wire bytes", ms * 6.0);
+        }
+        // Partial: 80 of 800 rows change each frame (muse-like UI update).
+        let mut enc = DsiEncoder::new();
+        let mut buf = Vec::new();
+        let mut px = vec![0x11u8; (w * h * 2) as usize];
+        let t = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for i in 0..300 {
+            let row = (i % 10) * 80;
+            px[row * 2560..(row + 80) * 2560].fill(if i % 2 == 0 { 0x22 } else { 0x33 });
+            let f = DsiQueued::Frame {
+                width: w,
+                height: h,
+                raw_type: 2,
+                pixels: std::sync::Arc::from(px.clone()),
+            };
+            buf.clear();
+            enc.encode_into(f, &mut buf);
+            bytes += buf.len();
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+        eprintln!("bench bridge encode partial-80rows: {ms:.3} ms/frame, {:.1}% core @60fps, {bytes} wire bytes", ms * 6.0);
+    }
+
+    fn cpu_ms() -> f64 {
+        // utime+stime from /proc/self/stat (fields 14,15; 100 Hz).
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        let f: Vec<&str> = stat
+            .rsplit(')')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect();
+        // f[0] is field 3 (state); utime is field 14 -> f[11].
+        let ticks: u64 = f.get(11).and_then(|v| v.parse().ok()).unwrap_or(0)
+            + f.get(12).and_then(|v| v.parse().ok()).unwrap_or(0);
+        ticks as f64 * 10.0
+    }
+
+    /// Phase 3 transport gate: loopback cosim-tcp at synthetic
+    /// 60 fps x 1280x800 full-change, encode + socket + read
+    /// discard, process CPU (both threads). Plan: add memfd
+    /// transport only if this profiles >10% of host CPU.
+    #[test]
+    #[ignore]
+    fn bench_display_tcp_loopback() {
+        use std::io::{Read, Write};
+        let state = std::sync::Arc::new(crate::state::BridgeState::new("bench"));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let _ = serve("127.0.0.1:18777", st);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut client = std::net::TcpStream::connect("127.0.0.1:18777").unwrap();
+        let _ = client.set_nodelay(true);
+        let reg = gui_register();
+        client.write_all(&(reg.len() as u32).to_le_bytes()).unwrap();
+        client.write_all(&reg).unwrap();
+        let frames = 300usize;
+        let msgs_expected = 1 + 1 + frames * 8; // ack + format + rows (256 KiB bands)
+        let reader = std::thread::spawn(move || {
+            let mut msgs = 0usize;
+            let mut bytes = 0usize;
+            let mut head = [0u8; 4];
+            let mut buf = vec![0u8; 256 * 1024];
+            while msgs < msgs_expected {
+                client.read_exact(&mut head).unwrap();
+                let mut n = u32::from_le_bytes(head) as usize;
+                bytes += 4 + n;
+                while n > 0 {
+                    let take = n.min(buf.len());
+                    client.read_exact(&mut buf[..take]).unwrap();
+                    n -= take;
+                }
+                msgs += 1;
+            }
+            bytes
+        });
+        let cpu0 = cpu_ms();
+        let t = std::time::Instant::now();
+        for i in 0..frames {
+            state.dsi.push(DsiQueued::Frame {
+                width: 1280,
+                height: 800,
+                raw_type: 2,
+                pixels: std::sync::Arc::from(vec![
+                    if i % 2 == 0 { 0x11 } else { 0x22 };
+                    1280 * 800 * 2
+                ]),
+            });
+            // Pace injection to 60 fps like the synthetic benchmark.
+            let target = std::time::Duration::from_micros(16_667 * (i as u64 + 1));
+            if t.elapsed() < target {
+                std::thread::sleep(target - t.elapsed());
+            }
+        }
+        let bytes = reader.join().unwrap();
+        let wall = t.elapsed().as_secs_f64();
+        let cpu = cpu_ms() - cpu0;
+        eprintln!("bench tcp loopback 60fps full-change: {bytes} bytes in {wall:.2}s, process CPU {cpu:.0} ms = {:.1}% of one core", cpu / (wall * 10.0));
     }
 }

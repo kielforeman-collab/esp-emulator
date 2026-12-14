@@ -1,0 +1,143 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index 6b17c45..a4e16e4 100644
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -100,6 +100,13 @@ pub trait BoardModel {
+             _ => {}
+         }
+     }
++    /// Owned variant of `dsi_frame`: the scanout buffer moves to the
++    /// board with no copy (Phase 3 display fast path). Default
++    /// forwards to `dsi_frame`; boards that queue frames override
++    /// this and share the allocation.
++    fn dsi_frame_owned(&mut self, w: u32, h: u32, raw_type: u32, pixels: Vec<u8>) {
++        self.dsi_frame(w, h, raw_type, &pixels);
++    }
+     /// The board's display for the UI/PNG: (width, height, RGB565 pixels, change counter).
+     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
+     /// Panels besides `display()`: a bare board can carry several at once and the page lays them
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index d15433f..fcd7022 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -681,7 +681,7 @@ impl SocBus {
+                     if self.periph.dw_gdma.log {
+                         eprintln!("[dwgdma] ch{ch} {bytes} bytes {sar:#010x} -> bridge");
+                     }
+-                    self.periph.dsi.scanout(&data);
++                    self.periph.dsi.scanout_owned(data);
+                     self.periph.dw_gdma.ch[ch].int_raw |= (1 << 0) | (1 << 1);
+                 }
+                 Err(_) => { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; } // SRC_DEC_ERR
+@@ -690,7 +690,7 @@ impl SocBus {
+         }
+         let frames = std::mem::take(&mut self.periph.dsi.frames);
+         for f in frames {
+-            self.board.dsi_frame(f.width, f.height, f.raw_type, &f.pixels);
++            self.board.dsi_frame_owned(f.width, f.height, f.raw_type, f.pixels);
+         }
+     }
+ 
+diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
+index 43e8159..fd0e38d 100644
+--- a/esp32p4/src/dsi.rs
++++ b/esp32p4/src/dsi.rs
+@@ -119,26 +119,62 @@ impl Dsi {
+     /// DW-GDMA delivered `bytes` into the bridge window: accumulate toward a frame.
+     /// A frame completes at width*height*bpp; surplus starts the next frame.
+     pub fn scanout(&mut self, bytes: &[u8]) {
++        if self.accum.is_empty() {
++            self.scanout_owned(bytes.to_vec());
++            return;
++        }
++        let Some((w, h, raw_type, dpi_type, frame_bytes)) = self.frame_shape() else { return };
++        self.accum.extend_from_slice(bytes);
++        self.complete_frames(w, h, raw_type, dpi_type, frame_bytes);
++    }
++
++    /// Owned scanout (Phase 3): the DMA buffer becomes the frame
++    /// allocation directly when it aligns to whole frames — the
++    /// common case is one block per frame, so guest PSRAM -> board
++    /// is a single copy (the DMA read itself).
++    pub fn scanout_owned(&mut self, mut data: Vec<u8>) {
++        let Some((w, h, raw_type, dpi_type, frame_bytes)) = self.frame_shape() else { return };
++        if !self.accum.is_empty() {
++            self.accum.extend_from_slice(&data);
++            self.complete_frames(w, h, raw_type, dpi_type, frame_bytes);
++            return;
++        }
++        while data.len() >= frame_bytes {
++            let rest = data.split_off(frame_bytes);
++            let pixels = std::mem::replace(&mut data, rest);
++            self.push_frame(w, h, raw_type, dpi_type, pixels);
++        }
++        self.accum = data;
++    }
++
++    fn frame_shape(&self) -> Option<(u32, u32, u32, u32, usize)> {
+         let (w, h) = self.geometry();
+         if w == 0 || h == 0 {
+-            if self.log { eprintln!("[dsi] scanout {} bytes before DPI geometry set; dropped", bytes.len()); }
+-            return;
++            if self.log { eprintln!("[dsi] scanout before DPI geometry set; dropped"); }
++            return None;
+         }
+         let (raw_type, dpi_type) = self.pixel_type();
+         let bpp = match raw_type { 0 => 3, 12 => 1, _ => 2 };
+-        let frame_bytes = w as usize * h as usize * bpp;
+-        self.accum.extend_from_slice(bytes);
++        Some((w, h, raw_type, dpi_type, w as usize * h as usize * bpp))
++    }
++
++    fn complete_frames(&mut self, w: u32, h: u32, raw_type: u32, dpi_type: u32, frame_bytes: usize) {
+         while self.accum.len() >= frame_bytes {
+-            let pixels: Vec<u8> = self.accum.drain(..frame_bytes).collect();
+-            self.frames_total += 1;
+-            if self.log {
+-                eprintln!("[dsi] frame {} {}x{} raw_type={} dpi_type={} nonzero={}",
+-                          self.frames_total, w, h, raw_type, dpi_type,
+-                          pixels.iter().filter(|&&b| b != 0).count());
+-            }
+-            self.frames.push(DsiFrame { width: w, height: h, raw_type, dpi_type, pixels });
+-            self.int_raw |= 1 << 1; // vsync
++            let rest = self.accum.split_off(frame_bytes);
++            let pixels = std::mem::replace(&mut self.accum, rest);
++            self.push_frame(w, h, raw_type, dpi_type, pixels);
++        }
++    }
++
++    fn push_frame(&mut self, w: u32, h: u32, raw_type: u32, dpi_type: u32, pixels: Vec<u8>) {
++        self.frames_total += 1;
++        if self.log {
++            eprintln!("[dsi] frame {} {}x{} raw_type={} dpi_type={} nonzero={}",
++                      self.frames_total, w, h, raw_type, dpi_type,
++                      pixels.iter().filter(|&&b| b != 0).count());
+         }
++        self.frames.push(DsiFrame { width: w, height: h, raw_type, dpi_type, pixels });
++        self.int_raw |= 1 << 1; // vsync
+     }
+ 
+     fn phy_status(&self) -> u32 {
+@@ -401,6 +437,22 @@ mod tests {
+         assert_eq!(d.read(0x854) & 2, 0, "vsync cleared");
+     }
+ 
++    #[test]
++    fn scanout_owned_aligns_whole_frames_and_keeps_surplus() {
++        let mut d = Dsi::new();
++        d.write(0x838, (4 << 16) | 6);
++        d.write(0x830, (2 << 16) | 3);
++        d.write(0x818, 2); // RGB565, frame = 16 B
++        d.scanout_owned(vec![0xaa; 40]); // 2 frames + 8 B surplus
++        assert_eq!(d.frames.len(), 2);
++        assert!(d.frames.iter().all(|f| f.pixels == [0xaa; 16]));
++        d.scanout_owned(vec![0xbb; 8]); // completes frame 3 from surplus
++        assert_eq!(d.frames.len(), 3);
++        assert_eq!(&d.frames[2].pixels[..8], &[0xaa; 8]);
++        assert_eq!(&d.frames[2].pixels[8..], &[0xbb; 8]);
++        assert_eq!(d.frames_total, 3);
++    }
++
+     #[test]
+     fn dw_gdma_chen_and_llp() {
+         let mut g = DwGdma::new();
