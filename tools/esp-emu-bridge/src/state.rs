@@ -3,7 +3,7 @@
 use crate::frame::FrameTap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TouchEvent {
@@ -33,11 +33,36 @@ pub enum DsiQueued {
     },
 }
 
+/// Outcome of [`DsiTap::wait_event`].
+#[derive(Debug)]
+pub enum DsiWait {
+    /// Next queued event for the active consumer.
+    Event(DsiQueued),
+    /// A newer consumer claimed the stream; this writer must exit
+    /// (single active consumer — audit M1).
+    Superseded,
+    /// Woken without an event (reset, consumer claim, or an
+    /// explicit [`DsiTap::wake`], e.g. the reader hit EOF): the
+    /// writer re-checks its alive/reset state and waits again.
+    Woken,
+}
+
 /// DSI frame/command tap shared with the cosim server. Bounded:
 /// if no consumer is registered (or it falls behind), oldest frames
 /// drop — a panel consumer wants the latest frame, not a backlog.
+///
+/// The writer waits on `wake` instead of polling (audit M1):
+/// `push`, `reset`, `claim_consumer`, and `wake` all notify.
+/// `reset_gen` advances on every guest reset so the writer can
+/// drop its encoder state (audit H5); `wake_gen` lets a waiter
+/// tell a bare wake-up apart from a spurious one.
 pub struct DsiTap {
     pub queue: Mutex<VecDeque<DsiQueued>>,
+    wake: Condvar,
+    reset_gen: AtomicU64,
+    wake_gen: AtomicU64,
+    next_consumer: AtomicU64,
+    active_consumer: AtomicU64,
     pub frames: AtomicU64,
     pub commands: AtomicU64,
     pub dropped: AtomicU64,
@@ -47,6 +72,11 @@ impl DsiTap {
     fn new() -> Self {
         DsiTap {
             queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+            reset_gen: AtomicU64::new(0),
+            wake_gen: AtomicU64::new(0),
+            next_consumer: AtomicU64::new(0),
+            active_consumer: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             commands: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -78,12 +108,72 @@ impl DsiTap {
             self.dropped.fetch_add(1, Ordering::SeqCst);
         }
         q.push_back(ev);
+        drop(q);
+        self.wake.notify_all();
     }
-    pub fn pop(&self) -> Option<DsiQueued> {
-        self.queue.lock().unwrap().pop_front()
+    /// Claim the stream for a newly registered consumer (audit
+    /// M1): any previous writer is superseded and wakes to exit,
+    /// so two connections can never steal events from each other.
+    /// Returns this consumer's id, passed to [`Self::wait_event`].
+    pub fn claim_consumer(&self) -> u64 {
+        let id = self.next_consumer.fetch_add(1, Ordering::SeqCst) + 1;
+        // Under the queue lock, so a waiter's active-check + pop
+        // is atomic against the claim (no steal in the window).
+        {
+            let _q = self.queue.lock().unwrap();
+            self.active_consumer.store(id, Ordering::SeqCst);
+        }
+        self.wake();
+        id
+    }
+    /// Drain pop for the active consumer only: a superseded
+    /// writer gets `None` and leaves queued events untouched.
+    pub fn pop_for(&self, consumer: u64) -> Option<DsiQueued> {
+        let mut q = self.queue.lock().unwrap();
+        if self.active_consumer.load(Ordering::SeqCst) != consumer {
+            return None;
+        }
+        q.pop_front()
+    }
+    pub fn reset_gen(&self) -> u64 {
+        self.reset_gen.load(Ordering::SeqCst)
+    }
+    pub fn wake_gen(&self) -> u64 {
+        self.wake_gen.load(Ordering::SeqCst)
+    }
+    /// Wake the writer without queueing an event (reader EOF,
+    /// shutdown): it re-checks its own alive state.
+    pub fn wake(&self) {
+        self.wake_gen.fetch_add(1, Ordering::SeqCst);
+        self.wake.notify_all();
+    }
+    /// Block until an event is queued, this consumer is
+    /// superseded, or a bare wake-up lands after `seen_wake_gen`.
+    /// Returns the outcome plus the wake generation to pass next
+    /// time. No polling: `push`/`reset`/`claim_consumer`/`wake`
+    /// notify the condvar.
+    pub fn wait_event(&self, consumer: u64, seen_wake_gen: u64) -> (DsiWait, u64) {
+        let mut q = self.queue.lock().unwrap();
+        loop {
+            if self.active_consumer.load(Ordering::SeqCst) != consumer {
+                return (DsiWait::Superseded, self.wake_gen());
+            }
+            if let Some(ev) = q.pop_front() {
+                return (DsiWait::Event(ev), self.wake_gen());
+            }
+            let gen = self.wake_gen();
+            if gen != seen_wake_gen {
+                return (DsiWait::Woken, gen);
+            }
+            q = self.wake.wait(q).unwrap();
+        }
     }
     pub fn reset(&self) {
         self.queue.lock().unwrap().clear();
+        // Advance the generation even if the queue was empty: the
+        // writer's encoder state is stale either way (audit H5).
+        self.reset_gen.fetch_add(1, Ordering::SeqCst);
+        self.wake();
     }
 }
 
@@ -132,5 +222,71 @@ impl BridgeState {
 
     pub fn clock_ms(&self) -> u64 {
         self.clock_ms.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cmd() -> DsiQueued {
+        DsiQueued::Command {
+            dt: 0x39,
+            data: vec![1],
+        }
+    }
+
+    #[test]
+    fn wait_event_returns_queued_event() {
+        let tap = DsiTap::new();
+        let consumer = tap.claim_consumer();
+        tap.push(cmd());
+        let (wait, _) = tap.wait_event(consumer, tap.wake_gen());
+        assert!(matches!(wait, DsiWait::Event(DsiQueued::Command { .. })));
+        assert_eq!(tap.commands.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn new_claim_supersedes_previous_consumer() {
+        // Audit M1: the old writer must not steal queued events.
+        let tap = DsiTap::new();
+        let first = tap.claim_consumer();
+        let second = tap.claim_consumer();
+        tap.push(cmd());
+        let (wait, _) = tap.wait_event(first, tap.wake_gen());
+        assert!(matches!(wait, DsiWait::Superseded));
+        // The event is still there for the active consumer.
+        assert!(tap.pop_for(first).is_none());
+        let (wait, _) = tap.wait_event(second, tap.wake_gen());
+        assert!(matches!(wait, DsiWait::Event(_)));
+    }
+
+    #[test]
+    fn reset_clears_queue_and_advances_generation() {
+        // Audit H5: generation advances even on an empty queue.
+        let tap = DsiTap::new();
+        let consumer = tap.claim_consumer();
+        assert_eq!(tap.reset_gen(), 0);
+        tap.push(cmd());
+        tap.reset();
+        assert_eq!(tap.reset_gen(), 1);
+        assert!(tap.pop_for(consumer).is_none());
+        tap.reset();
+        assert_eq!(tap.reset_gen(), 2);
+        // The reset wake-up is observable without blocking.
+        let (wait, gen) = tap.wait_event(consumer, 0);
+        assert!(matches!(wait, DsiWait::Woken));
+        assert_eq!(gen, tap.wake_gen());
+    }
+
+    #[test]
+    fn bare_wake_is_observable() {
+        let tap = DsiTap::new();
+        let consumer = tap.claim_consumer();
+        let seen = tap.wake_gen();
+        tap.wake();
+        let (wait, gen) = tap.wait_event(consumer, seen);
+        assert!(matches!(wait, DsiWait::Woken));
+        assert_eq!(gen, seen + 1);
     }
 }

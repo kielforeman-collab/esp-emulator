@@ -1,0 +1,583 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index a4e16e4..be4bf16 100644
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -103,9 +103,14 @@ pub trait BoardModel {
+     /// Owned variant of `dsi_frame`: the scanout buffer moves to the
+     /// board with no copy (Phase 3 display fast path). Default
+     /// forwards to `dsi_frame`; boards that queue frames override
+-    /// this and share the allocation.
+-    fn dsi_frame_owned(&mut self, w: u32, h: u32, raw_type: u32, pixels: Vec<u8>) {
++    /// this and share the allocation. The returned buffer, when the
++    /// board is done with the pixels synchronously, goes back into
++    /// the bus's scanout pool so the next frame reuses the allocation
++    /// instead of allocating (and zero-filling) a fresh frame buffer;
++    /// a board that keeps the pixels returns `None`.
++    fn dsi_frame_owned(&mut self, w: u32, h: u32, raw_type: u32, pixels: Vec<u8>) -> Option<Vec<u8>> {
+         self.dsi_frame(w, h, raw_type, &pixels);
++        Some(pixels)
+     }
+     /// The board's display for the UI/PNG: (width, height, RGB565 pixels, change counter).
+     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
+diff --git a/esp-soc/src/devices/gt911.rs b/esp-soc/src/devices/gt911.rs
+index 9629273..0b85fcf 100644
+--- a/esp-soc/src/devices/gt911.rs
++++ b/esp-soc/src/devices/gt911.rs
+@@ -16,7 +16,12 @@ pub const GT911_ADDRESS_B: u8 = 0x14;
+ /// Config block 0x8047..=0x80FE; the checksum byte sits at 0x80FF.
+ const CONFIG_LEN: usize = 0x80ff - 0x8047;
+ 
+-pub struct Gt911 { addr: u16, phase: u8, touch: Arc<Mutex<TouchState>>, pub reads: u64, config: [u8; CONFIG_LEN] }
++pub struct Gt911 { addr: u16, phase: u8, touch: Arc<Mutex<TouchState>>, pub reads: u64, config: [u8; CONFIG_LEN],
++    /// Touch state latched by the last status (0x814E) read: the point registers
++    /// 0x814F..=0x8156 are served from it, so a host update landing between the
++    /// low and high byte of a 16-bit coordinate cannot tear the pair (the real
++    /// part likewise holds one report buffer until the status is cleared).
++    snapshot: Option<TouchState> }
+ impl Gt911 {
+     pub fn new(touch: Arc<Mutex<TouchState>>, w: u16, h: u16) -> Self {
+         let mut config = [0u8; CONFIG_LEN];
+@@ -24,12 +29,21 @@ impl Gt911 {
+         config[1] = w as u8; config[2] = (w >> 8) as u8;
+         config[3] = h as u8; config[4] = (h >> 8) as u8;
+         config[5] = 5; // touch number
+-        Gt911 { addr: 0, phase: 0, touch, reads: 0, config }
++        Gt911 { addr: 0, phase: 0, touch, reads: 0, config, snapshot: None }
+     }
+-    fn reg(&self, a: u16) -> u8 {
+-        let mut tl = self.touch.lock().unwrap();
+-        if a == 0x814e { tl.observe(); }
+-        let t = *tl;
++    fn reg(&mut self, a: u16) -> u8 {
++        // One lock per report, not per byte: reading the status latches the
++        // snapshot the point registers then serve. A point read with no
++        // preceding status read takes a fresh copy (still one lock, so the
++        // bytes of that read cannot tear against each other either).
++        let t = if a == 0x814e {
++            let mut tl = self.touch.lock().unwrap();
++            tl.observe();
++            self.snapshot = Some(*tl);
++            *tl
++        } else if (0x814f..=0x8156).contains(&a) {
++            match self.snapshot { Some(t) => t, None => *self.touch.lock().unwrap() }
++        } else { TouchState::default() };
+         match a {
+             0x8140 => b'9', 0x8141 => b'1', 0x8142 => b'1', 0x8143 => 0, 0x8144 => 0x60, 0x8145 => 0x10, // "911", firmware 0x1060
+             0x8047..=0x80fe => self.config[(a - 0x8047) as usize],
+@@ -50,6 +64,7 @@ impl I2cDevice for Gt911 {
+                 // Data byte at the current register: config writes stick, everything
+                 // else (command 0x8040, status clear 0x814E) is accepted and ignored.
+                 if (0x8047..=0x80fe).contains(&self.addr) { self.config[(self.addr - 0x8047) as usize] = b; }
++                if self.addr == 0x814e { self.snapshot = None; } // status clear: report consumed
+                 self.addr = self.addr.wrapping_add(1);
+             }
+         }
+@@ -99,6 +114,28 @@ mod tests {
+         assert_eq!(read_regs(&mut d, 0x814e, 1), [0x80]); // then the release
+     }
+ 
++    /// H6: the point registers serve the snapshot latched at the status read,
++    /// so a host update between coordinate bytes cannot tear a 16-bit pair.
++    #[test]
++    fn point_registers_serve_the_status_snapshot() {
++        let touch = Arc::new(Mutex::new(TouchState::default()));
++        let mut d = Gt911::new(touch.clone(), 1280, 800);
++        touch.lock().unwrap().update(0x01ff, 0x02ff, true);
++        assert!(d.start(false));
++        assert!(d.write(0x81) && d.write(0x4e));
++        assert!(d.start(true));
++        assert_eq!(d.read(), 0x81); // status: snapshot latched
++        assert_eq!(d.read(), 0); // track id
++        assert_eq!(d.read(), 0xff); // x low
++        touch.lock().unwrap().update(0x0200, 0x0300, true); // host moves mid-report
++        assert_eq!(d.read(), 0x01, "x high from the snapshot, not torn");
++        assert_eq!([d.read(), d.read()], [0xff, 0x02], "y from the snapshot");
++        // Clearing the status drops the snapshot; the next report is fresh.
++        assert!(d.start(false));
++        assert!(d.write(0x81) && d.write(0x4e) && d.write(0));
++        assert_eq!(read_regs(&mut d, 0x814e, 6), [0x81, 0, 0x00, 0x02, 0x00, 0x03]);
++    }
++
+     #[test]
+     fn config_writes_read_back_and_checksum_tracks() {
+         let mut d = Gt911::new(Arc::default(), 800, 480);
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 88a45cb..6004a21 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -115,6 +115,28 @@ impl DmaView<'_> {
+         }
+     }
+ }
++impl DmaView<'_> {
++    /// Append `count` bytes at `addr` to `out` span by span, extending from
++    /// the source slices: the destination is never zero-filled first, unlike
++    /// a `vec![0; count]` staging buffer read into afterwards. On a fault
++    /// `out` is truncated back to its entry length.
++    fn append(&mut self, mut addr: u32, count: usize, out: &mut Vec<u8>) -> Result<(), Fault> {
++        let start = out.len();
++        let mut left = count;
++        while left > 0 {
++            match self.span(addr) {
++                Ok((s, _, _)) => {
++                    let n = s.len().min(left);
++                    out.extend_from_slice(&s[..n]);
++                    left -= n;
++                    addr = addr.wrapping_add(n as u32);
++                }
++                Err(f) => { out.truncate(start); return Err(f); }
++            }
++        }
++        Ok(())
++    }
++}
+ impl esp_periph::sdmmc::SdmmcMemory for DmaView<'_> {
+     fn read(&mut self, mut addr: u32, mut buf: &mut [u8]) -> Result<(), Fault> {
+         while !buf.is_empty() {
+@@ -192,6 +214,10 @@ pub struct SocBus {
+     /// registers always show exact time and interrupts land at their deadline.
+     tick_pending: u32,
+     tick_budget: u32,
++    /// Frame buffers the board handed back (`BoardModel::dsi_frame_owned`),
++    /// reused as DW-GDMA scanout staging so a steady frame stream neither
++    /// allocates nor zero-fills ~2 MiB per frame. Capped at two.
++    scanout_pool: Vec<Vec<u8>>,
+     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
+     pub debug: esp_soc::DebugFlags,
+     /// the core the machine is running, for the core-local CLIC window (`Soc::select_core`)
+@@ -218,7 +244,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -611,15 +637,20 @@ impl SocBus {
+     }
+ 
+     /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
+-    /// period: a started channel's block completes when its due cycle arrives, the
+-    /// bytes are gathered from guest memory into the bridge assembler, the channel
+-    /// raises BLOCK_TFR_DONE | DMA_TFR_DONE (dw_gdma_ll.h channel events) and
+-    /// disables itself, as the DPI driver's ISR expects (it re-arms the next frame).
+-    /// A block whose destination is not the bridge window, or whose LLI is invalid,
+-    /// completes with the matching error event instead. Frames the assembler
+-    /// completes go to the board model.
++    /// period: a started channel completes when its due cycle arrives, following its
++    /// LLI chain (each item's `llp` field, until `ctl1` shadowreg_or_lli_last or a
++    /// null next pointer; dw_gdma_ll.h) and gathering every block's bytes from guest
++    /// memory into the bridge assembler. Each block raises BLOCK_TFR_DONE, the chain
++    /// end also DMA_TFR_DONE (dw_gdma_ll.h channel events), and the channel disables
++    /// itself, as the DPI driver's ISR expects (it re-arms the next frame). The chain
++    /// executes atomically at the due cycle: pacing is per enable, not per block,
++    /// which matches the single-block-per-frame DPI flow and keeps a multi-block
++    /// frame landing in one vsync period. A block whose destination is not the
++    /// bridge window, or whose LLI is invalid, completes with the matching error
++    /// event instead (blocks before it in the chain have already landed). Frames
++    /// the assembler completes go to the board model; buffers it hands back are
++    /// pooled for the next scanout.
+     fn dw_gdma_pump(&mut self) {
+-        use esp_periph::sdmmc::SdmmcMemory;
+         for ch in 0..4 {
+             let c = self.periph.dw_gdma.ch[ch];
+             if !c.enabled || !c.started { continue; }
+@@ -637,65 +668,98 @@ impl SocBus {
+             let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
+             let word = |mem: &mut DmaView, a: u32| -> Option<u32> {
+                 let mut b = [0u8; 4];
++                use esp_periph::sdmmc::SdmmcMemory;
+                 mem.read(a, &mut b).ok().map(|_| u32::from_le_bytes(b))
+             };
+-            // LLI (64 B): sar, sar_hi, dar, dar_hi, block_ts, reserved, llp, llp_hi,
+-            // ctl0, ctl1 (dw_gdma_ll.h dw_gdma_link_list_item_t). Shadow-register
+-            // transfers (llp == 0) read the channel registers instead.
+-            let (sar, dar, block_ts, ctl0, ctl1) = if c.llp != 0 {
+-                let mut f = |o: u32| word(&mut mem, c.llp + o);
+-                match (f(0), f(8), f(16), f(32), f(36)) {
+-                    (Some(a), Some(d), Some(t), Some(c0), Some(c1)) => (a, d, t, c0, c1),
+-                    _ => {
+-                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 9; // LLI_RD_DEC_ERR
+-                        self.irq_dirty = true;
+-                        continue;
++            // Follow the chain. Guards: at most 1024 blocks and 16 MiB per
++            // enable, so a cyclic or runaway chain errors instead of looping
++            // or allocating without bound.
++            let mut llp = c.llp;
++            let mut blocks = 0usize;
++            let mut total = 0usize;
++            'chain: loop {
++                // LLI (64 B): sar, sar_hi, dar, dar_hi, block_ts, reserved, llp, llp_hi,
++                // ctl0, ctl1 (dw_gdma_ll.h dw_gdma_link_list_item_t). The llp field
++                // holds the next item's address in bits 31:6 (lms in bit 0), as the
++                // channel LLP register does. Shadow-register transfers (llp == 0)
++                // read the channel registers and are always the last block.
++                let (sar, dar, block_ts, next, ctl0, ctl1) = if llp != 0 {
++                    let mut f = |o: u32| word(&mut mem, llp.wrapping_add(o));
++                    match (f(0), f(8), f(16), f(24), f(32), f(36)) {
++                        (Some(a), Some(d), Some(t), Some(n), Some(c0), Some(c1)) => (a, d, t, n & !0x3f, c0, c1),
++                        _ => {
++                            self.periph.dw_gdma.ch[ch].int_raw |= 1 << 9; // LLI_RD_DEC_ERR
++                            break 'chain;
++                        }
+                     }
++                } else {
++                    let g = &self.periph.dw_gdma;
++                    (g.channel_reg(ch, 0x00), g.channel_reg(ch, 0x08), g.channel_reg(ch, 0x10), 0,
++                     g.channel_reg(ch, 0x18), g.channel_reg(ch, 0x1c))
++                };
++                // ctl1: shadowreg_or_lli_valid bit31, shadowreg_or_lli_last bit30.
++                if llp != 0 && ctl1 >> 31 & 1 == 0 {
++                    self.periph.dw_gdma.ch[ch].int_raw |= 1 << 13; // SHADOWREG_OR_LLI_INVALID_ERR
++                    break 'chain;
+                 }
+-            } else {
+-                let g = &self.periph.dw_gdma;
+-                (g.channel_reg(ch, 0x00), g.channel_reg(ch, 0x08), g.channel_reg(ch, 0x10),
+-                 g.channel_reg(ch, 0x18), g.channel_reg(ch, 0x1c))
+-            };
+-            let valid = ctl1 >> 31 & 1 != 0;
+-            if c.llp != 0 && !valid {
+-                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 13; // SHADOWREG_OR_LLI_INVALID_ERR
+-                self.irq_dirty = true;
+-                continue;
+-            }
+-            if dar != crate::dsi::BRG_MEM_BASE {
+-                if self.periph.dw_gdma.log {
+-                    eprintln!("[dwgdma] ch{ch} dst {dar:#010x} is not the DSI bridge window; not modelled");
+-                }
+-                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 6; // DST_DEC_ERR
+-                self.irq_dirty = true;
+-                continue;
+-            }
+-            // block_ts is items-1; item width from ctl0 src_tr_width[10:8] (3 = 64-bit).
+-            let width = 1usize << ((ctl0 >> 8) & 7);
+-            let bytes = (block_ts as usize + 1) * width;
+-            if bytes > 16 * 1024 * 1024 {
+-                // Guest-programmed size beyond any panel frame: error, never allocate it.
+-                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
+-                self.irq_dirty = true;
+-                continue;
+-            }
+-            let mut data = vec![0u8; bytes];
+-            match mem.read(sar, &mut data) {
+-                Ok(()) => {
++                let last = llp == 0 || ctl1 >> 30 & 1 != 0 || next == 0;
++                if dar != crate::dsi::BRG_MEM_BASE {
+                     if self.periph.dw_gdma.log {
+-                        eprintln!("[dwgdma] ch{ch} {bytes} bytes {sar:#010x} -> bridge");
++                        eprintln!("[dwgdma] ch{ch} dst {dar:#010x} is not the DSI bridge window; not modelled");
++                    }
++                    self.periph.dw_gdma.ch[ch].int_raw |= 1 << 6; // DST_DEC_ERR
++                    break 'chain;
++                }
++                // block_ts is items-1; item width from ctl0 src_tr_width[10:8] (3 = 64-bit).
++                let width = 1usize << ((ctl0 >> 8) & 7);
++                let bytes = (block_ts as usize + 1) * width;
++                total += bytes;
++                if bytes > 16 * 1024 * 1024 || total > 16 * 1024 * 1024 {
++                    // Guest-programmed size beyond any panel frame: error, never allocate it.
++                    self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
++                    break 'chain;
++                }
++                // Staging from the recycle pool when a buffer is waiting;
++                // `append` extends from guest memory, so neither path
++                // zero-fills the frame before overwriting it.
++                let mut data = self.scanout_pool.pop().unwrap_or_default();
++                data.clear();
++                if data.capacity() < bytes { data.reserve(bytes - data.capacity()); }
++                match mem.append(sar, bytes, &mut data) {
++                    Ok(()) => {
++                        if self.periph.dw_gdma.log {
++                            eprintln!("[dwgdma] ch{ch} {bytes} bytes {sar:#010x} -> bridge");
++                        }
++                        self.periph.dsi.scanout_owned(data);
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 0; // BLOCK_TFR_DONE
++                        if last { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 1; } // DMA_TFR_DONE
+                     }
+-                    self.periph.dsi.scanout_owned(data);
+-                    self.periph.dw_gdma.ch[ch].int_raw |= (1 << 0) | (1 << 1);
++                    Err(_) => {
++                        if self.scanout_pool.len() < 2 { self.scanout_pool.push(data); }
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
++                        break 'chain;
++                    }
++                }
++                blocks += 1;
++                if last { break 'chain; }
++                if blocks >= 1024 {
++                    if self.periph.dw_gdma.log { eprintln!("[dwgdma] ch{ch} LLI chain over 1024 blocks; stopped"); }
++                    self.periph.dw_gdma.ch[ch].int_raw |= 1 << 9; // LLI_RD_DEC_ERR
++                    break 'chain;
+                 }
+-                Err(_) => { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; } // SRC_DEC_ERR
++                llp = next;
++                self.periph.dw_gdma.ch[ch].llp = llp;
+             }
+             self.irq_dirty = true;
+         }
+         let frames = std::mem::take(&mut self.periph.dsi.frames);
+         for f in frames {
+-            self.board.dsi_frame_owned(f.width, f.height, f.raw_type, f.pixels);
++            if let Some(mut buf) = self.board.dsi_frame_owned(f.width, f.height, f.raw_type, f.pixels) {
++                if self.scanout_pool.len() < 2 {
++                    buf.clear();
++                    self.scanout_pool.push(buf);
++                }
++            }
+         }
+     }
+ 
+@@ -716,8 +780,25 @@ impl SocBus {
+     /// deadline (timers, DSI vsync, DW-GDMA completion — `cycles_until_timer`
+     /// covers every device with a deadline), queued UART input, a timed SD
+     /// event, or the board's deadline, capped by the cadence above.
++    ///
++    /// Deferred time is flushed first, so every deadline below is derived
++    /// from device state at the current cycle — callers that arrive with
++    /// time still owed (host UART input, board attach) must not compute a
++    /// budget against stale state. (The register-access path has already
++    /// flushed, so there this is a zero test.)
++    ///
++    /// The quiet cap is 4,194,304 cycles (~11.6 ms at 360 MHz), just past a
++    /// 10 ms FreeRTOS tick: with no cadence device active, every timed
++    /// change is bounded by a deadline in the minimum below, so sleeping
++    /// cores skip to the true earliest deadline instead of waking every
++    /// 32,768 cycles (~110 times per tick). The cap remains as a backstop
++    /// for a bus with nothing armed at all, and because `next_deadline`
++    /// (this budget) is also what bounds the machine's idle step, lifting
++    /// it here lifts idle skipping and tick deferral together — they must
++    /// not disagree.
+     pub fn refresh_tick_budget(&mut self) {
+-        let cap: u64 = if self.cadence_active() { 256 } else { 32768 };
++        self.flush_ticks_unbudgeted();
++        let cap: u64 = if self.cadence_active() { 256 } else { 4_194_304 };
+         let mut budget = (self.periph.cycles_until_timer() as u64).clamp(1, cap);
+         if self.uart_busy {
+             if let Some(d) = self.uart_deadline() { budget = budget.min(d.clamp(1, cap)); }
+@@ -726,8 +807,7 @@ impl SocBus {
+             if let Some(d) = self.timed_sd_deadline(u32::MAX) { budget = budget.min(d.clamp(1, cap)); }
+         }
+         if let Some(d) = self.board.next_deadline() {
+-            let until = u64::from(self.tick_pending).saturating_add(d.saturating_sub(self.cycles)).clamp(1, cap);
+-            budget = budget.min(until);
++            budget = budget.min(d.saturating_sub(self.cycles).clamp(1, cap));
+         }
+         self.tick_budget = budget as u32;
+     }
+@@ -1358,6 +1438,19 @@ mod tests {
+         let _ = b.read32(0x500e_2000).unwrap();   // SYSTIMER: exact time
+         assert_eq!(b.tick_pending, 0);
+         assert!(b.periph.now_ns() > 0, "the read flushed device time");
++        // Refreshing the budget flushes owed time first (host-input path).
++        assert_eq!(b.tick(64), 0);
++        assert_eq!(b.tick_pending, 64);
++        b.refresh_tick_budget();
++        assert_eq!(b.tick_pending, 0, "refresh flushes before deriving deadlines");
++        // Quiet bus: the cap is past a 10 ms tick, so idle cores skip to the
++        // true deadline; a cadence device pulls it back to 256.
++        assert!(b.tick_budget > 32768, "quiet cap lifted: {}", b.tick_budget);
++        assert!(esp_soc::SocBus::idle_skip_limit(&b) > 32768);
++        b.periph.spi_exec = true;
++        b.refresh_tick_budget();
++        assert!(b.tick_budget <= 256, "cadence cap: {}", b.tick_budget);
++        b.periph.spi_exec = false;
+         // The deadline bounds the batch: ticking past it flushes in `tick`.
+         b.refresh_tick_budget();
+         let budget = b.tick_budget;
+@@ -1365,6 +1458,54 @@ mod tests {
+         assert_eq!(b.tick_pending, 0);
+     }
+ 
++    /// M2: a multi-LLI DW-GDMA chain lands every block (in order) before
++    /// DMA_TFR_DONE, a cyclic chain is stopped by the block guard, and the
++    /// frame buffer the board hands back is pooled for the next scanout.
++    #[test]
++    fn dw_gdma_lli_chain_and_scanout_pool() {
++        use esp_periph::Device;
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        // 4x2 RGB565 frame = 16 B, split across two 8 B blocks.
++        b.periph.dsi.write(0x838, (4 << 16) | 6);
++        b.periph.dsi.write(0x830, (2 << 16) | 3);
++        b.periph.dsi.write(0x818, 2);
++        let lli = |b: &mut SocBus, at: usize, sar: u32, next: u32, last: bool| {
++            let w = |b: &mut SocBus, o: usize, v: u32| b.l2mem[at + o..at + o + 4].copy_from_slice(&v.to_le_bytes());
++            w(b, 0, sar); w(b, 8, crate::dsi::BRG_MEM_BASE);
++            w(b, 16, 7); // block_ts: 8 items of 1 B (ctl0 src_tr_width 0)
++            w(b, 24, next);
++            w(b, 32, 0);
++            w(b, 36, (1 << 31) | if last { 1 << 30 } else { 0 });
++        };
++        b.l2mem[0x1000..0x1008].copy_from_slice(&[0x11; 8]);
++        b.l2mem[0x1100..0x1108].copy_from_slice(&[0x22; 8]);
++        lli(&mut b, 0x2000, L2MEM_LOW + 0x1000, L2MEM_LOW + 0x2040, false);
++        lli(&mut b, 0x2040, L2MEM_LOW + 0x1100, 0, true);
++        let run = |b: &mut SocBus| {
++            b.periph.dw_gdma.write(0x128, L2MEM_LOW + 0x2000); // ch0 LLP
++            b.periph.dw_gdma.write(0x18, 0x101); // enable ch0
++            b.dw_gdma_pump(); // first sight: sets the due cycle
++            b.periph.dw_gdma.cycles = b.periph.dw_gdma.ch[0].due;
++            b.dw_gdma_pump(); // due: the whole chain lands
++        };
++        run(&mut b);
++        assert_eq!(b.periph.dsi.frames_total, 1, "two blocks assembled one frame");
++        assert_eq!(b.periph.dw_gdma.ch[0].int_raw & 0b11, 0b11, "BLOCK_TFR_DONE | DMA_TFR_DONE");
++        assert!(!b.periph.dw_gdma.ch[0].enabled);
++        assert_eq!(b.scanout_pool.len(), 1, "board handed the frame buffer back");
++        assert!(b.scanout_pool[0].capacity() >= 16);
++        // Second run reuses the pooled buffer and still assembles correctly.
++        run(&mut b);
++        assert_eq!(b.periph.dsi.frames_total, 2);
++        assert_eq!(b.scanout_pool.len(), 1);
++        // A chain that loops to itself is stopped by the guard, with an error.
++        lli(&mut b, 0x2000, L2MEM_LOW + 0x1000, L2MEM_LOW + 0x2000, false);
++        b.periph.dw_gdma.ch[0].int_raw = 0;
++        run(&mut b);
++        assert_eq!(b.periph.dw_gdma.ch[0].int_raw & (1 << 9), 1 << 9, "LLI_RD_DEC_ERR on cyclic chain");
++        assert_eq!(b.periph.dw_gdma.ch[0].int_raw & (1 << 1), 0, "no DMA_TFR_DONE for a stopped chain");
++    }
++
+     #[test]
+     fn byte_writes_merge_into_clic_control_words() {
+         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
+index fd0e38d..ea8f36c 100644
+--- a/esp32p4/src/dsi.rs
++++ b/esp32p4/src/dsi.rs
+@@ -60,7 +60,10 @@ pub struct Dsi {
+     /// Frames completed by scanout, waiting for the bus to hand to the board.
+     pub frames: Vec<DsiFrame>,
+     pub frames_total: u64,
+-    /// Bridge interrupt raw bits: bit0 underrun, bit1 vsync.
++    /// Bridge interrupt raw bits: bit0 underrun, bit1 vsync. Vsync is raised
++    /// only by the `tick` cadence (the DPI timing), never by frame completion:
++    /// one source, as on silicon, where the bridge raises it from its timing
++    /// generator whether or not the DMA kept up.
+     int_raw: u32,
+     /// Host interrupt status (INT_ST0/1), never raised by this model.
+     host_int: [u32; 2],
+@@ -174,7 +177,7 @@ impl Dsi {
+                       pixels.iter().filter(|&&b| b != 0).count());
+         }
+         self.frames.push(DsiFrame { width: w, height: h, raw_type, dpi_type, pixels });
+-        self.int_raw |= 1 << 1; // vsync
++        // No vsync here: `tick` owns it (see `int_raw`).
+     }
+ 
+     fn phy_status(&self) -> u32 {
+@@ -220,8 +223,14 @@ impl Device for Dsi {
+     }
+     fn write(&mut self, off: u32, v: u32) -> WriteEffect {
+         if self.log { eprintln!("[dsi] W +{off:#05x} <- {v:#010x}"); }
++        let was_enabled = self.dpi_enabled();
++        let old = self.reg(off);
+         match off {
+-            0x070 => { self.payload_fifo.push(v); } // GEN_PLD_DATA
++            // GEN_PLD_DATA. A long packet's length field is 16 bits, so no
++            // packet can consume more than 16384 payload words; words past
++            // that (firmware writing payload with no GEN_HDR) are dropped
++            // rather than buffered without bound.
++            0x070 => { if self.payload_fifo.len() < 16384 { self.payload_fifo.push(v); } }
+             0x06c => {
+                 // GEN_HDR: dt[5:0], vc[7:6], ls_byte[15:8], ms_byte[23:16].
+                 let dt = (v & 0x3f) as u8;
+@@ -248,8 +257,17 @@ impl Device for Dsi {
+             _ => {}
+         }
+         self.ram.write(off, v);
+-        if off == 0x840 && v & 1 != 0 && self.next_vsync.is_none() {
+-            self.next_vsync = Some(self.cycles + self.frame_period_cycles());
++        // A geometry/format change restarts the frame: partial bytes gathered
++        // under the old shape would corrupt the first frame of the new one.
++        if matches!(off, 0x818 | 0x830 | 0x838) && old != v { self.accum.clear(); }
++        if matches!(off, 0x804 | 0x840) {
++            match (was_enabled, self.dpi_enabled()) {
++                (true, false) => { self.accum.clear(); self.next_vsync = None; }
++                (false, true) if self.next_vsync.is_none() => {
++                    self.next_vsync = Some(self.cycles + self.frame_period_cycles());
++                }
++                _ => {}
++            }
+         }
+         WriteEffect::NONE
+     }
+@@ -262,11 +280,17 @@ impl Device for Dsi {
+     fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Cpu) }
+     fn tick(&mut self, ticks: u64) {
+         self.cycles += ticks;
+-        if let Some(due) = self.next_vsync {
++        if let Some(mut due) = self.next_vsync {
+             if self.cycles >= due {
+                 if self.dpi_enabled() {
+                     self.int_raw |= 1 << 1;
+-                    self.next_vsync = Some(due + self.frame_period_cycles());
++                    // A batched tick may span several periods: the raw bit is
++                    // a latch, so raise it once and step past every missed
++                    // vsync instead of leaving `next_vsync` in the past (which
++                    // would re-raise on every following tick).
++                    let period = self.frame_period_cycles();
++                    while due <= self.cycles { due += period; }
++                    self.next_vsync = Some(due);
+                 } else {
+                     self.next_vsync = None;
+                 }
+@@ -432,9 +456,21 @@ mod tests {
+         assert_eq!(d.frames.len(), 2);
+         assert_eq!(d.frames[0].pixels.len(), 16);
+         assert_eq!(d.frames_total, 2);
++        assert_eq!(d.read(0x854) & 2, 0, "frame completion alone raises no vsync");
++        // Vsync comes from the DPI tick cadence once enabled.
++        d.write(0x804, 1); // bridge en.dsi_en
++        d.write(0x840, 1); // dpi_misc_config.dpi_en
++        d.tick(d.frame_period_cycles());
+         assert_eq!(d.read(0x854) & 2, 2, "vsync raw");
+         d.write(0x850, 2);
+         assert_eq!(d.read(0x854) & 2, 0, "vsync cleared");
++        // One batched tick spanning several periods raises it once and the
++        // next deadline is in the future again.
++        d.tick(d.frame_period_cycles() * 3);
++        assert_eq!(d.read(0x854) & 2, 2);
++        d.write(0x850, 2);
++        d.tick(1);
++        assert_eq!(d.read(0x854) & 2, 0, "missed periods do not re-raise");
+     }
+ 
+     #[test]
+@@ -453,6 +489,36 @@ mod tests {
+         assert_eq!(d.frames_total, 3);
+     }
+ 
++    /// H3: partial-frame bytes do not survive a DPI disable or a geometry
++    /// change, and the payload FIFO is bounded.
++    #[test]
++    fn accum_clears_on_disable_and_geometry_change_and_payload_is_bounded() {
++        let mut d = Dsi::new();
++        d.write(0x838, (4 << 16) | 6);
++        d.write(0x830, (2 << 16) | 3);
++        d.write(0x818, 2); // RGB565, frame = 16 B
++        d.write(0x804, 1);
++        d.write(0x840, 1);
++        d.scanout(&[0xaa; 10]); // partial frame
++        d.write(0x840, 0); // DPI disable drops it
++        d.write(0x840, 1);
++        d.scanout(&[0xbb; 16]);
++        assert_eq!(d.frames.len(), 1);
++        assert!(d.frames[0].pixels.iter().all(|&b| b == 0xbb), "no stale bytes in the frame");
++        d.scanout(&[0xcc; 10]); // partial again
++        d.write(0x838, (8 << 16) | 10); // geometry change drops it (frame now 32 B)
++        d.scanout(&[0xdd; 32]);
++        assert_eq!(d.frames.len(), 2);
++        assert!(d.frames[1].pixels.iter().all(|&b| b == 0xdd));
++        // Rewriting the same geometry keeps a partial frame.
++        d.scanout(&[0xee; 10]);
++        d.write(0x838, (8 << 16) | 10);
++        d.scanout(&[0xee; 22]);
++        assert_eq!(d.frames.len(), 3);
++        for _ in 0..20_000 { d.write(0x70, 0x4433_2211); }
++        assert_eq!(d.payload_fifo.len(), 16384, "payload FIFO bounded at one max packet");
++    }
++
+     #[test]
+     fn dw_gdma_chen_and_llp() {
+         let mut g = DwGdma::new();

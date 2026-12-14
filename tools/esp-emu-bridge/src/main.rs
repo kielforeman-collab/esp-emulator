@@ -99,10 +99,21 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     fn name(&self) -> &'static str {
         "dsi-panel-bridge"
     }
-    fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
-        self.dsi_frame_owned(w, h, raw_type, pixels.to_vec());
+    fn uses_gpio_edges(&self) -> bool {
+        // No GPIO edge consumers: lets tick deferral lift the quiet
+        // cap (audit M3) instead of staying cadence-active.
+        false
     }
-    fn dsi_frame_owned(&mut self, w: u32, h: u32, raw_type: u32, pixels: Vec<u8>) {
+    fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
+        let _ = self.dsi_frame_owned(w, h, raw_type, pixels.to_vec());
+    }
+    fn dsi_frame_owned(
+        &mut self,
+        w: u32,
+        h: u32,
+        raw_type: u32,
+        pixels: Vec<u8>,
+    ) -> Option<Vec<u8>> {
         // One allocation, shared between cosim queue and the
         // control-tcp render tap; conversion is lazy (frame.rs).
         let pixels: Arc<[u8]> = Arc::from(pixels);
@@ -115,6 +126,9 @@ impl esp_soc::BoardModel for DsiPanelBoard {
             raw_type,
             pixels,
         });
+        // Pixels live on in the Arc queue/tap; no buffer to recycle
+        // into the DMA pool (audit M2).
+        None
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)
@@ -160,6 +174,26 @@ fn main() {
     }
 }
 
+/// Where display geometry comes from, per chip (audit L4):
+/// S3 scans out over LCD_CAM, P4 over MIPI-DSI.
+fn geometry_source(chip: Chip) -> &'static str {
+    match chip {
+        Chip::Esp32s3 => "LCD_CAM",
+        Chip::Esp32p4 => "DSI",
+    }
+}
+
+/// Tap auto-release deadline after a touch event (audit H7):
+/// `Tap` arms it; any later `Down`/`Move`/`Up` cancels it, so a
+/// press or drag starting within the tap window is not released
+/// early by the stale timer.
+fn pending_up_after(ev: &TouchEvent, now: Instant) -> Option<Instant> {
+    match ev {
+        TouchEvent::Tap(..) => Some(now + Duration::from_millis(150)),
+        TouchEvent::Down(..) | TouchEvent::Move(..) | TouchEvent::Up => None,
+    }
+}
+
 fn run(cfg: ShimArgs) -> Result<(), String> {
     let (image, was_hex) = shim::load_firmware(&cfg.firmware)?;
     let flash_mb = cfg
@@ -194,7 +228,8 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
     }
     if let Some(board) = &cfg.board {
         eprintln!(
-            "[bridge] --cosim-board {board} accepted; wasm parts host is Phase 1b, display geometry comes from LCD_CAM frames"
+            "[bridge] --cosim-board {board} accepted; wasm parts host is Phase 1b, display geometry comes from {} frames",
+            geometry_source(cfg.chip)
         );
     }
 
@@ -329,6 +364,9 @@ fn run_machine<S: esp_soc::Soc>(
     loop {
         // Touch input queued by the control thread.
         for ev in state.take_touch() {
+            // Audit H7: Down/Move/Up cancel a tap's pending
+            // auto-release; Tap (re)arms it.
+            pending_up = pending_up_after(&ev, Instant::now());
             match ev {
                 TouchEvent::Down(x, y) | TouchEvent::Move(x, y) => {
                     m.bus.touch_input(x, y, true);
@@ -339,7 +377,6 @@ fn run_machine<S: esp_soc::Soc>(
                 }
                 TouchEvent::Tap(x, y) => {
                     m.bus.touch_input(x, y, true);
-                    pending_up = Some(Instant::now() + Duration::from_millis(150));
                 }
             }
         }
@@ -419,5 +456,38 @@ fn run_machine<S: esp_soc::Soc>(
                 m.insns(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_timer_cancelled_by_down_move_up() {
+        // Audit H7.
+        let now = Instant::now();
+        let armed = pending_up_after(&TouchEvent::Tap(10, 20), now);
+        assert_eq!(armed, Some(now + Duration::from_millis(150)));
+        for ev in [
+            TouchEvent::Down(10, 20),
+            TouchEvent::Move(11, 20),
+            TouchEvent::Up,
+        ] {
+            assert_eq!(pending_up_after(&ev, now), None, "{ev:?}");
+        }
+        // A second tap re-arms from its own instant.
+        let later = now + Duration::from_millis(100);
+        assert_eq!(
+            pending_up_after(&TouchEvent::Tap(1, 2), later),
+            Some(later + Duration::from_millis(150))
+        );
+    }
+
+    #[test]
+    fn geometry_source_by_chip() {
+        // Audit L4.
+        assert_eq!(geometry_source(Chip::Esp32s3), "LCD_CAM");
+        assert_eq!(geometry_source(Chip::Esp32p4), "DSI");
     }
 }

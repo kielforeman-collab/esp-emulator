@@ -84,6 +84,17 @@ deliberately, re-apply, and re-run the firmware checks below.
   numbers per the plan's exit; the split-bus + quantum-barrier design
   is recorded in the report with its reopen trigger.
 
+- `0007-neon-audit-fixes.patch` (4 files, +323/−74): Neon audit
+  H3/H6/M2/M3 (`docs/core-speed-audit-report.md`). Diffed against
+  pristine + 0001–0006 and verified applying there byte-for-byte
+  (restacked after 0006 landed; the only overlap was the `SocBus`
+  constructor line in `esp32p4/src/bus.rs`). Single-source
+  VSYNC (tick cadence), accum clear on DPI disable/geometry change, bounded payload FIFO,
+  GT911 touch snapshot per status read, DW-GDMA LLI chaining with
+  cycle/size guards, no-zero-fill scanout append + 2-buffer pool
+  (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
+  tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):

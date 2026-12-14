@@ -123,3 +123,27 @@
 - **Zero-copy Phase 3 scanout path:** Moving `Arc<Vec<u8>>` directly from DW-GDMA scanout (`0004-dsi-scanout-owned.patch`) through `DsiTap` into slice-diffed `DpiRows` encoding cleanly eliminates the prior multi-copy pipeline.
 - **Exact MMIO timing under tick deferral:** Flushing `tick_pending` before every peripheral MMIO read/write (`0003-esp32p4-tick-deferral.patch`) preserves guest-visible register timing while substantially reducing per-round overhead.
 - **Transparent dependency & clean-room boundary:** Path dependencies in `tools/esp-emu-bridge/Cargo.toml` against a pinned `esp32sim` commit plus explicit patch files in `patches/esp32sim/` keep the D5 upstream/carry boundary clear and reproducible.
+
+---
+
+## Resolution status (2026-12-14)
+
+All 14 findings re-verified against main `8e04bbc` (PR #23 merged):
+all present as described, none wrong or already fixed. All 14 fixed:
+
+- **H1** 64 KiB `DpiRows` cap restored (32 vs 8 messages/full frame,
+  same pixel bytes). **H2** `skip_field` checked arithmetic.
+  **H3** single-source VSYNC, `accum` clear, bounded payload FIFO
+  (patch 0007). **H4** `#[inline(always)]` both converters.
+  **H5** encoder reset generation. **H6** GT911 snapshot (0007).
+  **H7** tap timer cleared on Down/Move/Up.
+- **M1** Condvar writer, reused drain buffer, single consumer.
+  **M2** LLI chaining + no-zero-fill append + buffer pool (0007;
+  bridge returns `None`, pool fills only for synchronous boards).
+  **M3** tick flush + quiet cap 32768 → 4194304 cycles (0007;
+  bridge board now reports no GPIO edges so the lift applies).
+- **L1** empty line: no reply. **L2** lowercase state keys.
+  **L3** checked RGBA length. **L4** geometry source by chip.
+
+Patch 0007 is numbered to avoid PR #21's 0006 (Phase 5, open) and
+is diffed against pristine + 0001–0005.
