@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -72,6 +72,17 @@ deliberately, re-apply, and re-run the firmware checks below.
   calls in 20 muse guest-seconds. Dell muse 0.597× → 1.525×
   (20 guest-s), exit ≥100% met; inline load/store fast path not
   triggered (helper share under the plan's 30% gate).
+
+- `0006-smp-stats.patch` (6 files, +46/−2): Phase 5 parallel-core
+  measurement (`docs/core-speed-phase5-report.md`). Opt-in
+  `--smp-stats` / `ESP32SIM_SMP_STATS=1`: per-core retired
+  instructions (`Core::retired_count`, excluding idle-skip accounting),
+  scheduling rounds by busy-core count (`Machine::smp_rounds`), and P4
+  bus plain-vs-peripheral access counters per core. Muse core 1
+  retires 0.7% of instructions with both cores busy in 0.7% of rounds
+  — parallel ceiling ≈1.007×, so Phase 5 is formally dropped with
+  numbers per the plan's exit; the split-bus + quantum-barrier design
+  is recorded in the report with its reopen trigger.
 
 ## What is modelled, what is not
 
