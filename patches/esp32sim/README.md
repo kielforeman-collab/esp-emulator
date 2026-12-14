@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI slice
+# esp32sim patches — Phase 1a DSI + GT911 slices
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -29,6 +29,13 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`esp32p4/src/periph.rs`), and the board hooks the bridge consumes
   (`BoardModel::dsi_frame` with an RGB565-conversion default,
   `SocBus::dsi_commands`).
+- `0002-gt911-p4-i2c0.patch` (5 files, +128/−29): GT911 model moved
+  from `esp32s3::i2c` into shared `esp-soc/src/devices/gt911.rs`
+  (config write/readback + checksum added, 4 unit tests; S3 path
+  re-exported), and an ESP32-P4 I2C0 controller (0x500C4000, IRQ
+  source 44) mirroring I2C1 — board bus 1 attaches to I2C0, bus 0
+  stays I2C1. Muse/AGC firmware probes GT911 on I2C0 (SDA GPIO7 /
+  SCL GPIO8, 0x5D with 0x14 fallback).
 
 ## What is modelled, what is not
 
@@ -39,6 +46,13 @@ reads answered with zeros), DPI geometry/format capture, bridge
 vsync/underrun interrupt bits, DW-GDMA channel enable/LLP/interrupt
 registers and paced block completion (BLOCK_TFR_DONE | DMA_TFR_DONE,
 channel self-disable, as the IDF DPI driver's ISR expects).
+
+GT911: product ID, config block, status/point registers modelled;
+status always reads buffer-ready (polling drivers need no INT line),
+short taps latch until read. Not modelled: INT line, gesture/
+proximity modes, panel replies beyond the register file. I2C0's
+HP_SYS_CLKRST clock fields are not decoded; bus timing uses the
+shared model's default clock.
 
 Not modelled, logged or error-completed rather than faked: D-PHY lane
 signalling/ULPS/escape, panel command semantics and replies,
@@ -57,3 +71,9 @@ other than the bridge window (destination decode error event).
   completions in 5.0 guest-seconds (~58 guest fps scanout), ratio
   0.079× on the throttled VM. AGC: 294 frames / 5.0 guest-seconds,
   0.116×. See the PR body for the live GUI run.
+- GT911 (2026-12-13, VM): esp-soc gt911 unit tests 4/4; esp32p4
+  45/45, esp32s3 172/172, clippy `-D warnings` clean
+  (esp-soc/esp32p4/esp32s3). AGC firmware logs `touch: GT911 on
+  I2C addr 0x5d`; live GUI tap navigated to the INVERTER screen,
+  identity 25+0=25, input 101/101. Muse firmware build has touch
+  disabled; GUI identity 94+0=94, input 87/87.
