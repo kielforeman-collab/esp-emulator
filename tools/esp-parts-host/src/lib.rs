@@ -2,20 +2,20 @@
 //! host for `PART_ABI` parts (`proto/PART_ABI.md`), so
 //! `examples/parts/*.wasm` run unchanged behind the bridge.
 //!
-//! Slice 2 scope, honestly:
+//! Slice 3 scope, honestly:
 //! - Full export surface checked at load; ABI version refused if
 //!   not 1; shared-buffer protocol exactly as PART_ABI.md states
 //!   (host asks `part_buffer`/`part_buffer_len` before every use,
 //!   never writes more than the buffer holds, a return longer
 //!   than the buffer reads as 0, memory capped at 64 MiB).
-//! - Claim router: I2C (address + pads), GPIO drive/watch, DSI
-//!   virtual channel, LCD, SPI chip-select, UART pads, analog
-//!   pads and EN are routed (the bridge wires them to esp32sim
-//!   board callbacks; see tools/esp-emu-bridge/src/parts.rs for
-//!   which chips expose which callback); every other claim kind
-//!   is parsed, recorded, and reported as unrouted
-//!   (I2S/camera/USB/TWAI/SDIO/time are later slices — the part
-//!   still loads, its routed claims work).
+//! - Claim router: every claim kind is conflict-checked at
+//!   registration (exclusive pads/ports/channels named on
+//!   refusal) and malformed claims are refused at load. The
+//!   bridge wires kinds to esp32sim board callbacks where the
+//!   chip model exposes one and logs a named gate at board load
+//!   where it does not (see tools/esp-emu-bridge/src/parts.rs
+//!   for the per-chip table); a gated part still loads and its
+//!   routed claims work — nothing is silently dropped.
 //! - Panel frames are diffed row by row (`PanelFeed`) before
 //!   DpiRows pieces are handed to a panel part: only changed
 //!   rows cross, in <=64 KiB pieces, first frame whole.
@@ -57,8 +57,6 @@ pub struct Part {
     /// Name from its Register, for logs.
     pub name: String,
     pub claims: Vec<Claim>,
-    /// Claim kinds this slice records but does not route yet.
-    pub unrouted: Vec<&'static str>,
     failed: Option<String>,
     store: Store<Limiter>,
     memory: Memory,
@@ -115,7 +113,6 @@ impl Part {
             board_name: board_name.to_string(),
             name: String::new(),
             claims: Vec::new(),
-            unrouted: Vec::new(),
             failed: None,
             memory,
             f_buffer: get(&mut store, "part_buffer")?,
@@ -184,7 +181,9 @@ impl Part {
         let buffer_len = part.buffer_len()?;
         for claim in &part.claims {
             match &claim.what {
-                Some(claim::What::I2c(_)) | Some(claim::What::Spi(_))
+                Some(claim::What::I2c(_))
+                | Some(claim::What::Spi(_))
+                | Some(claim::What::Sdio(_))
                     if part.f_on_bus.is_none() =>
                 {
                     return Err(format!(
@@ -199,6 +198,9 @@ impl Part {
                 | Some(claim::What::Lcd(_))
                 | Some(claim::What::UsbHost(_))
                 | Some(claim::What::Twai(_))
+                | Some(claim::What::SpiMaster(_))
+                | Some(claim::What::Time(_))
+                | Some(claim::What::SdioHost(_))
                     if part.f_on_message.is_none() =>
                 {
                     return Err(format!(
@@ -208,9 +210,6 @@ impl Part {
                 _ => {}
             }
             validate_claim(board_name, claim, buffer_len)?;
-            if let Some(kind) = unrouted_kind(claim) {
-                part.unrouted.push(kind);
-            }
         }
         Ok(part)
     }
@@ -427,27 +426,38 @@ impl Part {
     }
 }
 
-/// Claim kinds recorded but not routed to the chip yet.
-fn unrouted_kind(claim: &Claim) -> Option<&'static str> {
+/// The claim kind's name, for board-load logs and gate lines.
+pub fn claim_kind(claim: &Claim) -> &'static str {
     match &claim.what {
-        Some(claim::What::I2s(_)) => Some("i2s"),
-        Some(claim::What::Dvp(_)) => Some("dvp"),
-        Some(claim::What::Csi(_)) => Some("csi"),
-        Some(claim::What::SpiMaster(_)) => Some("spi-master"),
-        Some(claim::What::Time(_)) => Some("time"),
-        Some(claim::What::UsbHost(_)) => Some("usb-host"),
-        Some(claim::What::Twai(_)) => Some("twai"),
-        Some(claim::What::Sdio(_)) => Some("sdio"),
-        Some(claim::What::SdioHost(_)) => Some("sdio-host"),
-        _ => None,
+        Some(claim::What::Gpio(_)) => "gpio",
+        Some(claim::What::I2c(_)) => "i2c",
+        Some(claim::What::Spi(_)) => "spi",
+        Some(claim::What::Uart(_)) => "uart",
+        Some(claim::What::Analog(_)) => "analog",
+        Some(claim::What::I2s(_)) => "i2s",
+        Some(claim::What::Dvp(_)) => "dvp",
+        Some(claim::What::Dsi(_)) => "dsi",
+        Some(claim::What::En(_)) => "en",
+        Some(claim::What::Csi(_)) => "csi",
+        Some(claim::What::SpiMaster(_)) => "spi-master",
+        Some(claim::What::Time(_)) => "time",
+        Some(claim::What::UsbHost(_)) => "usb-host",
+        Some(claim::What::Twai(_)) => "twai",
+        Some(claim::What::Sdio(_)) => "sdio",
+        Some(claim::What::SdioHost(_)) => "sdio-host",
+        Some(claim::What::Lcd(_)) => "lcd",
+        None => "empty",
     }
 }
 
-/// Claims the host refuses at load, per PART_ABI.md: a UART
-/// claim needs both pads and they must differ, an SPI claim
-/// needs its chip select, a panel part's buffer must hold a
-/// 64 KiB row piece beside its envelope (131072), and a part
-/// reading edges needs room for a 512-width run (2581).
+/// Claims the host refuses at load, per PART_ABI.md / the proto:
+/// a UART claim needs both pads and they must differ, an SPI
+/// claim needs its chip select, a panel part's buffer must hold
+/// a 64 KiB row piece beside its envelope (131072), a part
+/// reading edges needs room for a 512-width run (2581), an I2S
+/// claim needs a data pad, a DVP claim exactly eight data pads,
+/// a TWAI claim its RX pad (TX may be left out: listen-only),
+/// and an SPI-master claim its chip select.
 fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("part {board_name}: {why}; refused at load"));
     match &claim.what {
@@ -467,6 +477,23 @@ fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<
         Some(claim::What::Gpio(g)) if g.edge_pins != 0 && buffer_len < 2581 => {
             refuse("edge_pins claim with a buffer under 2581 bytes")
         }
+        Some(claim::What::I2s(i)) if i.dout_pin.is_none() && i.din_pin.is_none() => {
+            refuse("I2sClaim with no data pad (dout_pin/din_pin)")
+        }
+        Some(claim::What::I2s(i)) if i.dout_pin.is_some() && i.dout_pin == i.din_pin => {
+            refuse("I2sClaim dout_pin and din_pin are the same pad")
+        }
+        Some(claim::What::Dvp(d)) if d.data_pins.len() != 8 => {
+            refuse("DvpClaim needs exactly eight data pads")
+        }
+        Some(claim::What::Twai(t)) if t.rx_pin.is_none() => refuse("TwaiClaim without an rx_pin"),
+        Some(claim::What::Twai(t)) if t.tx_pin.is_some() && t.tx_pin == t.rx_pin => {
+            refuse("TwaiClaim tx_pin and rx_pin are the same pad")
+        }
+        Some(claim::What::SpiMaster(m)) if m.cs_pin.is_none() => {
+            refuse("SpiMasterClaim without a chip-select pad")
+        }
+        None => refuse("claim with no kind"),
         _ => Ok(()),
     }
 }
@@ -565,10 +592,23 @@ pub struct Router {
 
 impl Router {
     pub fn add(&mut self, part: Part) -> Result<(), String> {
+        // One-per-consumer kinds refuse a second claim in the
+        // same part (proto: I2sClaim/DvpClaim/SpiMasterClaim/
+        // UsbHostClaim name no pad/port in their messages).
+        for (i, claim) in part.claims.iter().enumerate() {
+            for oc in &part.claims[i + 1..] {
+                if let Some(conflict) = claim_conflict(claim, oc, true) {
+                    return Err(format!(
+                        "part {} refused: {conflict} claimed twice by the same part",
+                        part.board_name
+                    ));
+                }
+            }
+        }
         for claim in &part.claims {
             for other in &self.parts {
                 for oc in &other.claims {
-                    if let Some(conflict) = claim_conflict(claim, oc) {
+                    if let Some(conflict) = claim_conflict(claim, oc, false) {
                         return Err(format!(
                             "part {} refused: {conflict} already claimed by part {}",
                             part.board_name, other.board_name
@@ -579,6 +619,62 @@ impl Router {
         }
         self.parts.push(part);
         Ok(())
+    }
+
+    /// Indices of parts holding a claim of `kind` (claim_kind).
+    pub fn parts_with(&self, kind: &str) -> Vec<usize> {
+        self.parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.claims.iter().any(|c| claim_kind(c) == kind))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn has_kind(&self, kind: &str) -> bool {
+        self.parts
+            .iter()
+            .any(|p| p.claims.iter().any(|c| claim_kind(c) == kind))
+    }
+
+    /// Index of the part claiming I2S data-out pad `dout_pin`
+    /// (chip transmits; the part is sent I2sOut).
+    pub fn i2s_out_part(&self, dout_pin: u32) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            p.claims.iter().any(
+                |c| matches!(&c.what, Some(claim::What::I2s(i)) if i.dout_pin == Some(dout_pin)),
+            )
+        })
+    }
+
+    /// Index of the part claiming I2S data-in pad `din_pin`
+    /// (chip receives; the part sends I2sIn).
+    pub fn i2s_in_part(&self, din_pin: u32) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::I2s(i)) if i.din_pin == Some(din_pin)))
+        })
+    }
+
+    /// The DVP camera part, if one claimed (pclk exclusive).
+    pub fn dvp_part(&self) -> Option<usize> {
+        self.parts_with("dvp").into_iter().next()
+    }
+
+    /// The CSI sensor part, if one claimed (exclusive).
+    pub fn csi_part(&self) -> Option<usize> {
+        self.parts_with("csi").into_iter().next()
+    }
+
+    /// Index of the part whose TwaiClaim names `rx_pin` (the
+    /// messages name the bus by it).
+    pub fn twai_part(&self, rx_pin: u32) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Twai(t)) if t.rx_pin == Some(rx_pin)))
+        })
     }
 
     /// Index of the part answering I2C `addr` on pads (scl, sda).
@@ -744,7 +840,14 @@ impl Router {
     }
 }
 
-fn claim_conflict(a: &Claim, b: &Claim) -> Option<String> {
+/// Exclusive-claim conflicts, per the proto claim comments.
+/// `same_part` adds the one-per-consumer rules (a second pad
+/// of one I2S direction, a second DVP/CSI/SPI-master/USB-host/
+/// SDIO claim in one part); across parts those kinds conflict
+/// only on the exclusive pad/port itself. TimeClaim is the
+/// opposite: several holders are the design, so only a
+/// duplicate in one part conflicts.
+fn claim_conflict(a: &Claim, b: &Claim, same_part: bool) -> Option<String> {
     match (&a.what, &b.what) {
         (Some(claim::What::I2c(x)), Some(claim::What::I2c(y)))
             if x.addr == y.addr && x.scl_pin == y.scl_pin && x.sda_pin == y.sda_pin =>
@@ -790,7 +893,73 @@ fn claim_conflict(a: &Claim, b: &Claim) -> Option<String> {
         {
             Some(format!("analog pad GPIO{} (GPIO drive)", x.pin))
         }
-
+        (Some(claim::What::I2s(x)), Some(claim::What::I2s(y))) => {
+            if x.dout_pin.is_some() && x.dout_pin == y.dout_pin {
+                Some(format!("I2S data-out pad {:?}", x.dout_pin))
+            } else if x.din_pin.is_some() && x.din_pin == y.din_pin {
+                Some(format!("I2S data-in pad {:?}", x.din_pin))
+            } else if same_part && x.dout_pin.is_some() && y.dout_pin.is_some() {
+                Some("second I2S data-out pad".into())
+            } else if same_part && x.din_pin.is_some() && y.din_pin.is_some() {
+                Some("second I2S data-in pad".into())
+            } else {
+                None
+            }
+        }
+        (Some(claim::What::Dvp(x)), Some(claim::What::Dvp(y))) => {
+            if x.pclk_pin == y.pclk_pin {
+                Some(format!("DVP pixel-clock pad GPIO{}", x.pclk_pin))
+            } else if same_part {
+                Some("second DVP camera".into())
+            } else {
+                None
+            }
+        }
+        (Some(claim::What::Csi(_)), Some(claim::What::Csi(_))) => {
+            Some("CSI sensor (one CSI host)".into())
+        }
+        (Some(claim::What::SpiMaster(x)), Some(claim::What::SpiMaster(y))) => {
+            if x.cs_pin == y.cs_pin {
+                Some(format!("SPI-master chip-select pad {:?}", x.cs_pin))
+            } else if same_part {
+                Some("second SPI-master claim".into())
+            } else {
+                None
+            }
+        }
+        // A chip-select pad claimed as master or as device.
+        (Some(claim::What::SpiMaster(x)), Some(claim::What::Spi(y)))
+        | (Some(claim::What::Spi(y)), Some(claim::What::SpiMaster(x)))
+            if x.cs_pin.is_some() && x.cs_pin == y.cs_pin =>
+        {
+            Some(format!("SPI chip-select pad {:?}", x.cs_pin))
+        }
+        (Some(claim::What::UsbHost(x)), Some(claim::What::UsbHost(y))) => {
+            if x.port == y.port {
+                Some(format!("USB host port {}", x.port))
+            } else if same_part {
+                Some("second USB-host claim".into())
+            } else {
+                None
+            }
+        }
+        (Some(claim::What::Twai(x)), Some(claim::What::Twai(y)))
+            if [x.tx_pin, x.rx_pin]
+                .iter()
+                .flatten()
+                .any(|pad| Some(*pad) == y.tx_pin || Some(*pad) == y.rx_pin) =>
+        {
+            Some("TWAI pad".into())
+        }
+        (Some(claim::What::Sdio(_)), Some(claim::What::Sdio(_))) => {
+            Some("SDIO device (one per chip)".into())
+        }
+        (Some(claim::What::SdioHost(_)), Some(claim::What::SdioHost(_))) => {
+            Some("SDIO host (one per chip)".into())
+        }
+        (Some(claim::What::Time(_)), Some(claim::What::Time(_))) if same_part => {
+            Some("second TimeClaim".into())
+        }
         _ => None,
     }
 }
@@ -1036,5 +1205,204 @@ mod tests {
         let pieces = feed.feed(2, w, h, 1, 2, &f2);
         assert_eq!(pieces.iter().map(|p| p.rows).sum::<u32>(), 80);
         assert_eq!(pieces[0].y, 720);
+    }
+    #[test]
+    fn router_refuses_slice3_conflicts() {
+        let i2s = |dout, din| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::I2s(I2sClaim {
+                    dout_pin: dout,
+                    din_pin: din,
+                    ..Default::default()
+                })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("amp", &i2s(Some(6), None), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.i2s_out_part(6), Some(0));
+        // Same data-out pad, another part: refused named.
+        let err = router
+            .add(Part::load("amp2", &i2s(Some(6), None), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("I2S data-out pad"), "{err}");
+        // A mic on another pad/direction coexists (audio board).
+        router
+            .add(Part::load("mic", &i2s(None, Some(7)), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.i2s_in_part(7), Some(1));
+        // Two I2S claims in one part, second data-out pad.
+        let two = wat_part_claims(vec![
+            Claim {
+                what: Some(claim::What::I2s(I2sClaim {
+                    dout_pin: Some(1),
+                    ..Default::default()
+                })),
+            },
+            Claim {
+                what: Some(claim::What::I2s(I2sClaim {
+                    dout_pin: Some(2),
+                    ..Default::default()
+                })),
+            },
+        ]);
+        let err = Router::default()
+            .add(Part::load("codec", &two, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("second I2S data-out pad"), "{err}");
+
+        let dvp = |pclk| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::Dvp(DvpClaim {
+                    pclk_pin: pclk,
+                    vsync_pin: 13,
+                    data_pins: (4..12).collect(),
+                    ..Default::default()
+                })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("cam", &dvp(12), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.dvp_part(), Some(0));
+        let err = router
+            .add(Part::load("cam2", &dvp(12), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("DVP pixel-clock pad GPIO12"), "{err}");
+
+        let csi = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Csi(CsiClaim {})),
+        }]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("csi", &csi, &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.csi_part(), Some(0));
+        let err = router
+            .add(Part::load("csi2", &csi, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("CSI sensor"), "{err}");
+
+        let twai = |tx, rx| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::Twai(TwaiClaim {
+                    tx_pin: tx,
+                    rx_pin: rx,
+                    silent: false,
+                })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("ecu", &twai(Some(4), Some(5)), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.twai_part(5), Some(0));
+        let err = router
+            .add(Part::load("ecu2", &twai(Some(6), Some(4)), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("TWAI pad"), "{err}");
+
+        // SPI-master CS collides with an SPI device CS.
+        let master = wat_part_claims(vec![Claim {
+            what: Some(claim::What::SpiMaster(SpiMasterClaim {
+                cs_pin: Some(7),
+                ..Default::default()
+            })),
+        }]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("host", &master, &PartConfig::default()).unwrap())
+            .unwrap();
+        let device = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Spi(SpiClaim {
+                cs_pin: Some(7),
+                ..Default::default()
+            })),
+        }]);
+        let err = router
+            .add(Part::load("dev", &device, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("SPI chip-select pad"), "{err}");
+
+        let usb = |port| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::UsbHost(UsbHostClaim { port })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("usb", &usb(0), &PartConfig::default()).unwrap())
+            .unwrap();
+        let err = router
+            .add(Part::load("usb2", &usb(0), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("USB host port 0"), "{err}");
+
+        let sdio = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Sdio(SdioClaim {})),
+        }]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("card", &sdio, &PartConfig::default()).unwrap())
+            .unwrap();
+        let err = router
+            .add(Part::load("card2", &sdio, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("SDIO device"), "{err}");
+
+        // Several TimeClaim holders are the design.
+        let time = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Time(TimeClaim {})),
+        }]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("t1", &time, &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("t2", &time, &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.parts_with("time"), [0, 1]);
+    }
+
+    #[test]
+    fn malformed_slice3_claims_refused_at_load() {
+        let cases: Vec<(Claim, &str)> = vec![
+            (
+                Claim {
+                    what: Some(claim::What::I2s(I2sClaim::default())),
+                },
+                "no data pad",
+            ),
+            (
+                Claim {
+                    what: Some(claim::What::Dvp(DvpClaim {
+                        data_pins: vec![1, 2, 3],
+                        ..Default::default()
+                    })),
+                },
+                "eight data pads",
+            ),
+            (
+                Claim {
+                    what: Some(claim::What::Twai(TwaiClaim::default())),
+                },
+                "rx_pin",
+            ),
+            (
+                Claim {
+                    what: Some(claim::What::SpiMaster(SpiMasterClaim::default())),
+                },
+                "chip-select",
+            ),
+        ];
+        for (claim, want) in cases {
+            let wasm = wat_part_claims(vec![claim]);
+            let err = Part::load("x", &wasm, &PartConfig::default())
+                .err()
+                .expect("must refuse");
+            assert!(err.contains(want), "{err} lacks {want}");
+        }
     }
 }

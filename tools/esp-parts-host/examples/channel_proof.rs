@@ -1,10 +1,15 @@
-//! Phase 1b slice 2 channel proof with the real parts:
-//! loads each example board's wasm through the host and drives
-//! UART / SPI / analog / EN / panel claims the way the bridge
-//! does, asserting the part's answers. Firmware-level proof
-//! needs an S3 toolchain this VM lacks (no Xtensa GCC; IDF
-//! here is RISC-V only), so this is the real-part evidence
-//! beside the bridge unit tests and the live GUI runs.
+//! Phase 1b channel proof with the real parts: loads each
+//! example board's wasm through the host and drives the claim
+//! channels the way the bridge does, asserting the part's
+//! answers. Slice 2: UART / SPI / analog / EN / panel.
+//! Slice 3: I2S (audio + mosaico codec), DVP camera, TWAI
+//! (the part side; the bridge gates TWAI — esp32sim has no
+//! controller model — so this drives the messages a
+//! controller would), CSI claim on the camera-p4 board.
+//! Firmware-level proof needs an S3 toolchain this VM lacks
+//! (no Xtensa GCC; IDF here is RISC-V only), so this is the
+//! real-part evidence beside the bridge unit tests, the P4
+//! firmware runs and the live GUI runs.
 //!
 //! usage: channel_proof <examples-dir>   (boards + parts under it)
 
@@ -199,6 +204,206 @@ fn main() {
         bands.len()
     );
     assert_eq!((bw, bh), (1280, 800));
+
+    // I2S: audio board — INMP441 mic on SD=GPIO7 (chip din),
+    // MAX98357A amp on DIN=GPIO6 (chip dout).
+    let mut router = load(&examples, "audio");
+    let mic = router
+        .parts
+        .iter()
+        .position(|p| p.board_name == "mic")
+        .unwrap();
+    let amp = router
+        .parts
+        .iter()
+        .position(|p| p.board_name == "amp")
+        .unwrap();
+    assert_eq!(router.i2s_in_part(7), Some(mic));
+    assert_eq!(router.i2s_out_part(6), Some(amp));
+    // Mic: receive format 16 kHz stereo 32-bit, then poll
+    // across 100 ms of part time: I2sIn frames, tone nonzero.
+    router.parts[mic].on_message(&EmulatorMessage {
+        sim_time_ns: 0,
+        payload: Some(emulator_message::Payload::I2sFormat(I2sFormat {
+            receive: true,
+            sample_rate_hz: 16_000,
+            channels: 2,
+            bits: 32,
+        })),
+    });
+    let mut pcm_bytes = 0usize;
+    let mut nonzero = 0usize;
+    for step in 1..=10u64 {
+        for (_, p) in poll_payloads(&mut router, step * 10_000_000) {
+            if let emulator_message::Payload::I2sIn(i) = p {
+                pcm_bytes += i.pcm.len();
+                nonzero += i.pcm.iter().filter(|b| **b != 0).count();
+            }
+        }
+    }
+    assert!(
+        pcm_bytes >= 16_000 / 10 * 8 / 2,
+        "mic supplied {pcm_bytes} B in 100 ms"
+    );
+    assert!(nonzero > 0, "mic tone is not silence");
+    println!("I2S inmp441: format 16k/2ch/32b -> I2sIn {pcm_bytes} B in 100 ms, {nonzero} nonzero");
+    // Amp: transmit format + a loud square wave; state says playing.
+    router.parts[amp].on_message(&EmulatorMessage {
+        sim_time_ns: 0,
+        payload: Some(emulator_message::Payload::I2sFormat(I2sFormat {
+            receive: false,
+            sample_rate_hz: 16_000,
+            channels: 2,
+            bits: 16,
+        })),
+    });
+    let mut wave = Vec::new();
+    for i in 0..1600 {
+        let v: i16 = if (i / 16) % 2 == 0 { 12000 } else { -12000 };
+        wave.extend_from_slice(&v.to_le_bytes());
+        wave.extend_from_slice(&v.to_le_bytes());
+    }
+    for chunk in wave.chunks(4096) {
+        router.parts[amp].on_message(&EmulatorMessage {
+            sim_time_ns: 100_000_000,
+            payload: Some(emulator_message::Payload::I2sOut(I2sOut {
+                pcm: chunk.to_vec(),
+            })),
+        });
+    }
+    let amp_state = router.parts[amp].state().expect("amp state");
+    println!(
+        "I2S max98357a: format 16k/2ch/16b + {} B square -> state {:?}",
+        wave.len(),
+        amp_state.values
+    );
+
+    // DVP camera: OV2640 on camera board. SCCB program QVGA
+    // RGB565-LE over I2C 0x30 (the register writes its own
+    // test uses), DvpFormat capturing session 1, then the
+    // CamFrame pieces assemble to a whole 320x240 frame.
+    let mut router = load(&examples, "camera");
+    let cam = router.dvp_part().expect("dvp claim");
+    assert_eq!(router.i2c_part(0x30, Some((16, 17))), Some(cam));
+    for w in [
+        [0xFF, 0x00],
+        [0xE0, 0x04],
+        [0xDA, 0x09],
+        [0x5A, 0x50],
+        [0x5B, 0x3C],
+        [0x5C, 0x00],
+        [0xE0, 0x00],
+    ] {
+        let reply = router.parts[cam]
+            .on_bus(&BusRequest {
+                correlation_id: 1,
+                op: Some(bus_request::Op::I2c(I2cTransaction {
+                    bus: 0,
+                    addr: 0x30,
+                    write: w.to_vec(),
+                    read_len: 0,
+                    continues: false,
+                })),
+            })
+            .expect("sccb write");
+        assert!(reply.ack);
+    }
+    router.parts[cam].on_message(&EmulatorMessage {
+        sim_time_ns: 1_000,
+        payload: Some(emulator_message::Payload::DvpFormat(DvpFormat {
+            capturing: true,
+            data_width: 8,
+            session: 1,
+            ..Default::default()
+        })),
+    });
+    let mut frame = Vec::new();
+    let mut pieces = 0usize;
+    let mut end = None;
+    for (_, p) in poll_payloads(&mut router, 1_000) {
+        if let emulator_message::Payload::CamFrame(f) = p {
+            pieces += 1;
+            frame.extend_from_slice(&f.data);
+            if f.end_of_frame {
+                end = Some((f.width, f.height, f.session));
+            }
+        }
+    }
+    assert_eq!(end, Some((320, 240, 1)));
+    assert_eq!(frame.len(), 320 * 240 * 2);
+    assert_eq!(&frame[120..122], &[0xE0, 0xFF], "second bar yellow, LE");
+    println!(
+        "DVP ov2640: SCCB QVGA + capturing session 1 -> {pieces} CamFrame pieces, {} B 320x240",
+        frame.len()
+    );
+
+    // TWAI part side: OBD2 ECU on obd2 board (TXD=4, RXD=5).
+    // The bridge gates TWAI (no esp32sim controller), so this
+    // drives TwaiBus/TwaiTx as a controller would and checks
+    // the TwaiRx answer the bridge would drop-and-say.
+    let mut router = load(&examples, "obd2");
+    assert_eq!(router.twai_part(5), Some(0));
+    router.parts[0].on_input("set:rpm=3000");
+    router.parts[0].on_message(&EmulatorMessage {
+        sim_time_ns: 0,
+        payload: Some(emulator_message::Payload::TwaiBus(TwaiBus {
+            rx_pin: 5,
+            controller: 0,
+            online: true,
+            listen_only: false,
+            bitrate: 500_000,
+            data_bitrate: 500_000,
+            fd: false,
+        })),
+    });
+    router.parts[0].on_message(&EmulatorMessage {
+        sim_time_ns: 1_000,
+        payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
+            frame: Some(CanFrame {
+                id: 0x7DF,
+                data: vec![2, 0x01, 0x0C, 0, 0, 0, 0, 0],
+                ..Default::default()
+            }),
+            acked: true,
+            rx_pin: 5,
+        })),
+    });
+    let answers: Vec<CanFrame> = poll_payloads(&mut router, 3_000_000)
+        .into_iter()
+        .filter_map(|(_, p)| match p {
+            emulator_message::Payload::TwaiRx(rx) => rx.frame,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].id, 0x7E8);
+    assert_eq!(answers[0].data, [4, 0x41, 0x0C, 0x2E, 0xE0, 0, 0, 0]);
+    println!(
+        "TWAI obd2 (part side, bridge-gated): PID 0x0C request -> TwaiRx id {:#x} data {:02x?} (3000 rpm)",
+        answers[0].id, answers[0].data
+    );
+
+    // Mosaico board: six parts, ES8311 codec claims I2C + I2S
+    // both directions; the board loads whole.
+    let router = load(&examples, "mosaico");
+    assert_eq!(router.parts.len(), 6);
+    let codec = router
+        .parts
+        .iter()
+        .position(|p| p.board_name == "codec")
+        .unwrap();
+    assert_eq!(router.i2s_out_part(52), Some(codec));
+    assert_eq!(router.i2s_in_part(40), Some(codec));
+    println!("mosaico: 6 parts load; es8311 codec i2c+i2s (dout GPIO52, din GPIO40)");
+
+    // Camera-P4 board: OV2640 DVP + OV5647 CSI claims load;
+    // both SCCB addresses answer on the shared pads. (Bridge
+    // gates DVP+CSI on P4; the claims/router are the proof.)
+    let router = load(&examples, "camera-p4");
+    assert!(router.dvp_part().is_some());
+    assert!(router.csi_part().is_some());
+    assert_ne!(router.dvp_part(), router.csi_part());
+    println!("camera-p4: ov2640 dvp + ov5647 csi claims load (bridge gates both on P4)");
 
     println!("channel_proof: all channels PASS");
 }

@@ -252,3 +252,195 @@ dirty fractions are 0.35–5.1 ms including the diff itself.
 - Exit (1b) full: every `examples/parts/*.wasm` on its
   board unchanged — remaining parts land with slice 3
   channels.
+
+## Slice 3 — I2S, camera DVP, time; P4 UART/SPI/I2S-TX; honest gates
+
+Every claim kind now either routes or is gated at board load
+with the reason logged — nothing is silently dropped. Routed
+new: I2S (S3 both directions, P4 transmit), camera DVP (S3),
+time (both chips, bridge-level), and on the P4 the slice-2
+gates for UART and SPI are lifted by esp32sim patch 0010.
+Gated, with evidence in the load log: CSI, TWAI, USB host,
+SPI-master, SDIO and SDIO-host on both chips (no esp32sim
+model to route to); DVP and analog on the P4 (camera receiver
+and ADC unmodelled); I2S receive on the P4 (I2S1 RX has no
+DMA pump, I2S0 unmodelled). No example part claims
+spi-master, time, usb-host, sdio or sdio-host, so those gates
+are for future parts; the router still validates and
+conflict-checks their claims.
+
+### Router (esp-parts-host)
+
+- `unrouted` is gone; load logs print each part's claim kinds.
+- Malformed claims refused at load: I2S with no data pad or
+  dout == din, DVP data_pins != 8, TWAI missing rx or
+  tx == rx, SPI-master without CS, empty claim; SDIO requires
+  the part_on_bus ABI, SPI-master/time/SDIO-host require
+  part_on_message.
+- Conflicts refused named, including a part claiming the
+  same channel twice: I2S pad+direction (a part may hold one
+  dout and one din pad), DVP pclk exclusive and one per part,
+  CSI exclusive, SPI-master CS (also against a plain SPI
+  claim's CS) and one per part, USB-host port and one per
+  part, TWAI pads, SDIO/SDIO-host one per chip; time may be
+  held by several parts but not twice by one.
+- Lookups for the bridge: parts_with / has_kind / i2s_out_part
+  / i2s_in_part / dvp_part / csi_part / twai_part.
+
+### Bridge
+
+- `gate_reason(chip, kind)` is the single gate table; board
+  load logs one line per gated part/kind (plus the P4
+  I2S-receive line), e.g. `part ecu twai claim gated on
+  esp32p4: esp32sim has no TWAI controller model (clock-gate
+  names only)`. Messages for gated kinds are dropped and
+  said once, never faked.
+- I2S: format sent on change, matched by claimed pad against
+  the decoded dout/din pad; TX PCM forwarded in whole-frame
+  pieces of at most 4096 B; RX samples from the part are
+  converted from the claimed container width to [i16; 2] and
+  pushed through `i2s_input`. Capture is switched on only
+  when the board has I2S claims.
+- DVP: `DvpFormat` on capturing change with a session counter
+  (xclk_hz = 0 — the bridge does not decode the camera clock
+  divider, and says so rather than guessing); CamFrame pieces
+  are assembled in order, validated against the DVP claimant,
+  queued at most 4 deep (oldest dropped) for the LCD_CAM DMA
+  pull.
+- Time: guest time advances only through TimeGrant budgets
+  (least holder wins, chunked to 8 ms of guest time via
+  `run_until_cycle`); exhaustion polls parts, sends
+  TimeWaiting once per stop, and waits. No example part
+  claims time, so this path is unit-covered only, not
+  live-proven.
+- P4 board hooks from patch 0010: UART TX/RX by pad, SPI
+  transfers by chip select, I2S1 TX capture.
+
+### esp32sim patch 0010
+
+`0010-board-channels-i2s-camera-p4-uart-spi.patch` (8 files):
+`I2sPortState` + `SocBus::i2s_ports/i2s_capture/i2s_tx_take/
+camera_capturing`; opt-in raw I2S TX capture in esp-periph
+(whole DMA frames, 256 KiB ring, off by default); S3 I2S0/1
+state (SD signals 25/30, IDF v5.5.5 gpio_sig_map.h) and
+camera_capturing from LCD_CAM; P4 UART pad routing (signals
+10+3·port, native U0 pads GPIO37/38), GPSPI2 pin decode
+(CK/Q/D/CS signals 53/54/55/62–67, software CS from GPIO
+output state), I2S1 state (SD signal 34) + TX capture.
+Verified 2026-12-14: pristine 09d6678 + 0001–0009 (fetched
+from main; the local tree's 0007 was stale) + 0010 applies
+clean and matches the build tree byte-for-byte except the
+0006 SMP-stats lines the local build tree lacks; esp-periph
+149/149 and esp32p4 50/50 lib tests on that stack, clippy
+`-D warnings` clean on esp-soc/esp-periph/esp32s3/esp32p4.
+
+### Exit inventory — all 29 parts
+
+`part_inventory` example loads every board (plus
+analog/thermistor.json and sc101iot on a temporary board —
+it has no board file) and prints claim kinds; all 29 wasm
+parts load unchanged. panel_common is a library, no wasm.
+
+| part | kinds | board(s) | routed / gated |
+|---|---|---|---|
+| bmi270 | i2c | mosaico | routed |
+| bq27220 | i2c | mosaico | routed |
+| co5300 | spi, gpio | mosaico | routed (S3; P4 SPI by CS) |
+| cst9220 | i2c, gpio | mosaico | routed |
+| dht22 | gpio, gpio | dht | routed |
+| dsi_panel | dsi | dsi | routed |
+| eeprom93c46 | spi, gpio, gpio | eeprom | routed |
+| es8311 | i2c, i2s | mosaico | i2c routed; i2s dout52/din40 routed S3, TX-only P4 |
+| gt911 | i2c | crowpanel, dsi, dsi-touch | routed |
+| inmp441 | i2s | audio | routed S3; RX gated P4 |
+| ky040 | gpio | encoder | routed |
+| max98357a | i2s | audio | routed S3 + P4 TX |
+| mhz19b | uart | co2 | routed S3 + P4 (patch 0010) |
+| mosaico_interact | i2c, gpio, analog | mosaico | analog gated P4 |
+| ntc_thermistor | analog | analog/thermistor | routed S3; gated P4 |
+| obd2 | twai | obd2 | gated both chips (no TWAI model) |
+| ov2640 | i2c, dvp | camera, camera-p4 | dvp routed S3; gated P4 |
+| ov5647 | i2c, csi | camera-p4 | csi gated (no CSI host model) |
+| potentiometer | analog | analog | routed S3; gated P4 |
+| pushbutton | gpio | button, oled | routed |
+| rgb_panel | lcd, gpio | crowpanel | routed |
+| sc101iot | i2c, dvp | (no board file) | dvp routed S3; gated P4 |
+| sg90 | gpio | servo | routed |
+| sht31 | i2c | sensor | routed |
+| ssd1306 | i2c | oled | routed |
+| tmp123 | spi | thermometer | routed S3 + P4 by CS |
+| vs1838b | gpio | ir | routed |
+| watchdog | gpio, en | watchdog | routed |
+| ws2812 | gpio | ws2812 | routed |
+
+26 of 29 parts run fully routed on their board's chip; obd2
+and ov5647 load with their bus claim gated (their I2C side
+still routes for ov5647), and the P4 gates above apply when
+those boards are run on the P4.
+
+### Live proof (VM; esp-live-runs/phase1b-slice3/)
+
+- channel_proof (real wasm, host-driven): all channels PASS.
+  I2S inmp441 16k/2ch/32b -> 17,920 B in 100 ms, 6,674
+  nonzero; max98357a state playing=true, 500 Hz, -9 dBFS.
+  DVP ov2640: SCCB QVGA program + capturing session 1 ->
+  153,600 B 320x240 frame. TWAI obd2 part side: PID 0x0C ->
+  id 0x7e8, 3000 rpm. Mosaico 6 parts load; camera-p4 claims
+  load.
+- P4 firmware (IDF v5.5.5, esp32p4): uart_mhz19b on a P4-pin
+  co2 board (TX33/RX32): `UART1 TX routed to part co2`,
+  three reads `co2=400 crc=ok`, done; guest/wall 1.000x.
+  Decoded baud reads 14400 for a 9600 guest setting — the
+  divider decode assumes the 20 MHz default source clock;
+  routing is unaffected, the number is reported, not hidden.
+- spi_tmp123 on thermometer board: `SPI2 transfer routed to
+  part thermometer by chip select`; polling and interrupt
+  reads raw=0x0C80 t=25.0000. The DMA read returns 0x0000
+  and the firmware's SPI3 leg then spins (GPSPI3 is not
+  modelled; guest 4.178 s / wall 20 s) — pre-existing
+  esp32sim limits, not slice-3 regressions.
+- i2s_amp (new test firmware, I2S1 TX 16k/2ch/16b, DOUT
+  GPIO6) on audio board: RX gate logged at load, `I2S1 TX
+  format to part amp: 16000 Hz 2ch 16bit`, PCM delivered
+  (296 B first delivery), 200 rounds written, done, 1.000x.
+- Gate logs verified live on P4: obd2/twai, camera-p4
+  dvp+csi, analog — exact lines in gate-*.log.
+- AGC GUI regression (dsi board, agc-touch firmware, 45 s):
+  GT911 found on I2C 0x5d, 2,360 DSI frames in 40 s guest
+  39.456 s / wall 40 s = 0.986x; status bar recv 38 = pres
+  38, coal 0 — identity exact. Lavapipe `--secs` exit
+  segfault (139) is the known pre-existing caveat.
+- CrowPanel GUI (S3, 40 s): GT911 found, analog drive on
+  GPIO3, UART0 TX routed to co2 part, 646 LCD frames, guest
+  0.700x; screen black and recv 0 / pres 1 / coal 0 as in
+  slice 2 (pre-existing).
+
+### Tests (slice 3)
+
+- esp-parts-host 9/9 (2 new: slice-3 conflicts, malformed
+  claims), clippy `-D warnings` clean, fmt clean.
+- Bridge 36/36, 3 ignored benches (1 new: gate table by
+  chip), fmt clean; the one pre-existing clippy warning in
+  shim.rs untouched.
+- esp32sim patch 0010 stack: esp-periph 149/149, esp32p4
+  50/50; clippy clean on the four touched crates.
+
+## Remainder after slice 3, priced (AI hours)
+
+- TWAI controller model in esp32sim + bridge routing
+  (~4–6 h): un-gates obd2.
+- MIPI CSI host model (~6–10 h): un-gates ov5647.
+- USB host async transfer queue over esp-soc's script stack
+  (~4–8 h); SPI slave model (~3–5 h); SDIO function attach
+  CMD52/53 (~3–5 h) and SDIO slave controller (~4–6 h). No
+  example part needs these yet.
+- P4: ADC model (~3–5 h), I2S1 RX DMA pump + I2S0
+  (~3–5 h), LCD_CAM camera receiver (~4–6 h), GPSPI3 +
+  SPI DMA-to-board path (~2–4 h), UART baud source-clock
+  decode (~1 h).
+- S3 firmware-level proof once an Xtensa toolchain is
+  available (~1–2 h: I2S/DVP/UART/SPI/analog boards).
+- Time-claim live proof needs a part that claims time
+  (~1 h with a WAT test part).
+- Panel fallback if ever needed: wasmtime backend behind
+  the same host API (~2–4 h) or native panel shim (~4–8 h).

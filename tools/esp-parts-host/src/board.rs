@@ -100,10 +100,17 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
             part.name,
             module_path.display(),
             part.claims.len(),
-            if part.unrouted.is_empty() {
+            if part.claims.is_empty() {
                 String::new()
             } else {
-                format!(", unrouted in this slice: {}", part.unrouted.join(", "))
+                format!(
+                    ", kinds: {}",
+                    part.claims
+                        .iter()
+                        .map(crate::claim_kind)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
             }
         );
         router.add(part)?;

@@ -1,0 +1,453 @@
+diff --git a/esp-periph/src/i2s.rs b/esp-periph/src/i2s.rs
+index f7e21a8..8ff2fcc 100644
+--- a/esp-periph/src/i2s.rs
++++ b/esp-periph/src/i2s.rs
+@@ -31,6 +31,9 @@ pub struct I2s {
+     /// RX bytes a SoC pump delivered to DMA (diagnostics; the S31 counts here).
+     pub bytes_in: u64,
+     pub tx_started_log: bool,
++    /// Raw transmit frames kept for a board audio device (`set_tx_capture`);
++    /// None while nobody listens, so the DMA pumps copy nothing then.
++    tx_capture: Option<Vec<u8>>,
+     /// TX or RX enabled, cached on RX_CONF/TX_CONF writes for the SoC's per-flush gate.
+     streaming: bool,
+     cpu_hz: u64,
+@@ -54,7 +57,7 @@ impl I2s {
+         let mut ram = RegRam::new();
+         // RX_EOF_NUM resets to 0x40: esp32s3 i2s_reg.h:1059, esp32c3 i2s_reg.h:1005, esp32c6 i2s_reg.h:1226.
+         ram.write(0x64, 0x40);
+-        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), frames_out: 0, keep_pcm: false, bytes_in: 0, tx_started_log: false }
++        I2s { cpu_hz, streaming: false, rx: None, v2: false, v2_clock: (0, 0), v2_rx_clock: (0, 0), v2_sources: [0; 4], rx_conf: 0, tx_conf: 0, int_raw: 0, int_ena: 0, ram, tx_conf1: 0, tx_clkm_conf: 0, tx_clkm_div_conf: 0, tx_tdm_ctrl: 0xffff, sample_rate: 44100, bytes_per_frame: 1, acc: 0, pcm: Vec::new(), frames_out: 0, keep_pcm: false, bytes_in: 0, tx_started_log: false, tx_capture: None }
+     }
+     /// The P4/S31 register layout (IDF master soc/esp32s31/register/soc/i2s_reg.h, IDF v5.5.4
+     /// soc/esp32p4/register/hw_ver3/soc/i2s_reg.h): 0x30-0x40 are RX recombination registers there,
+@@ -89,6 +92,35 @@ impl I2s {
+     }
+     fn tx_mono(&self) -> bool { self.tx_conf & (1 << if self.v2 { 6 } else { 5 }) != 0 }
+     pub fn tx_running(&self) -> bool { self.tx_conf & (1 << 2) != 0 }
++    /// Keep (or stop keeping) the raw frames the transmitter clocks out, for a
++    /// board device on the data-out pad. Turning it off drops what was kept.
++    pub fn set_tx_capture(&mut self, on: bool) { self.tx_capture = on.then(Vec::new); }
++    pub fn tx_capture_on(&self) -> bool { self.tx_capture.is_some() }
++    /// The SoC DMA pump hands over whole transmit frames as it clocks them out;
++    /// a no-op while capture is off. Past 256 KiB the oldest bytes drop.
++    pub fn capture_tx_bytes(&mut self, bytes: &[u8]) {
++        if let Some(cap) = &mut self.tx_capture {
++            cap.extend_from_slice(bytes);
++            if cap.len() > 1 << 18 { cap.drain(..cap.len() - (1 << 18)); }
++        }
++    }
++    /// The captured transmit frames since the last take.
++    pub fn take_tx_bytes(&mut self) -> Vec<u8> {
++        self.tx_capture.as_mut().map(std::mem::take).unwrap_or_default()
++    }
++    /// Transmit frame layout: (channels, container bits) of the DMA frame.
++    pub fn tx_format(&self) -> (u32, u32) {
++        let sample = self.sample_bytes() as u32;
++        ((self.bytes_per_frame / sample.max(1)).max(1), sample * 8)
++    }
++    /// Receive frame layout: (channels, container bits) as `rx_data` packs them
++    /// (RX_CONF1 BITS_MOD, the TDM slot mask, MONO).
++    pub fn rx_format(&self) -> (u32, u32) {
++        let bits = ((self.ram.read(0x28) >> if self.v2 { 14 } else { 13 }) & 31) + 1;
++        let mono = self.rx_conf & (1 << if self.v2 { 6 } else { 5 }) != 0;
++        let slots = (self.ram.read(0x50) & 3).count_ones();
++        (if mono { 1 } else { slots.max(1) }, bits.div_ceil(8) * 8)
++    }
+     /// TX or RX running.
+     #[inline(always)]
+     pub fn active(&self) -> bool { self.streaming }
+@@ -200,6 +232,21 @@ impl Device for I2s {
+ 
+ #[cfg(test)]
+ mod v2_tests {
++    #[test]
++    fn tx_capture_keeps_raw_frames_only_while_on() {
++        let mut i = I2s::new(240_000_000);
++        i.capture_tx_bytes(&[1, 2, 3, 4]);
++        assert!(i.take_tx_bytes().is_empty(), "off: nothing kept");
++        i.set_tx_capture(true);
++        i.capture_tx_bytes(&[1, 2]);
++        i.capture_tx_bytes(&[3, 4]);
++        assert_eq!(i.take_tx_bytes(), [1, 2, 3, 4]);
++        assert!(i.take_tx_bytes().is_empty(), "drained");
++        i.set_tx_capture(false);
++        i.capture_tx_bytes(&[9]);
++        assert!(i.take_tx_bytes().is_empty());
++    }
++
+     use super::*;
+ 
+     /// 16 kHz, 16-bit stereo from XTAL as IDF programs it on the S31: MCLK = 256 fs = 40 MHz /
+diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
+index b75a4d1..cf7e504 100644
+--- a/esp-soc/src/lib.rs
++++ b/esp-soc/src/lib.rs
+@@ -38,4 +38,4 @@ pub use debug::DebugFlags;
+ pub use load::LoadKind;
+ pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
+ pub use observe::{Ctx, Observer, Wants};
+-pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop};
++pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop};
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index 315d3b5..9cf92e4 100644
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -115,6 +115,27 @@ impl GpioState {
+     }
+ }
+ 
++/// One I2S controller as a board audio device sees it (see `SocBus::i2s_ports`).
++/// Pads are decoded from the GPIO matrix at query time: `dout_pins` every enabled
++/// pad the transmit data signal is routed to, `din_pin` the pad the receive data
++/// input is routed from. Format fields describe the DMA frame layout of each
++/// direction (channels of `bits`-bit containers); a direction that is not
++/// running still reports the layout its registers hold.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct I2sPortState {
++    pub port: usize,
++    pub tx_running: bool,
++    pub rx_running: bool,
++    pub tx_rate: Option<u32>,
++    pub rx_rate: Option<u32>,
++    pub tx_channels: u32,
++    pub tx_bits: u32,
++    pub rx_channels: u32,
++    pub rx_bits: u32,
++    pub dout_pins: u64,
++    pub din_pin: Option<u8>,
++}
++
+ pub trait SocBus: Bus {
+     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
+     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
+@@ -264,6 +285,23 @@ pub trait SocBus: Bus {
+     fn board_ref(&self) -> &dyn BoardModel;
+     /// Host PCM source for an I2S controller, or None when the controller is absent.
+     fn i2s_input(&mut self, _port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { None }
++    /// Every modelled I2S controller's direction, format and data-pad routing, for a
++    /// board that carries the audio device on those pads. Empty on a chip whose I2S
++    /// state is not exposed; a direction's rate is None while its clock is
++    /// unprogrammed or from a source the model cannot price (an APLL or external
++    /// clock), never a guessed rate.
++    fn i2s_ports(&self) -> Vec<I2sPortState> { Vec::new() }
++    /// Keep the raw bytes each I2S transmitter clocks out for `i2s_tx_take`. Off by
++    /// default and costing nothing then: the DMA pumps only copy while it is on.
++    fn i2s_capture(&mut self, _on: bool) {}
++    /// Raw transmit frames of I2S `port` since the last take, whole frames in the
++    /// DMA buffer's layout. Bounded: past the cap the oldest bytes drop, as a
++    /// listener that fell behind hears a gap, not latency.
++    fn i2s_tx_take(&mut self, _port: usize) -> Vec<u8> { Vec::new() }
++    /// Whether the camera receiver is capturing now (the DVP host started and
++    /// clocked), or None on a chip with no camera receiver model. A board sensor
++    /// is told this and supplies frames through `BoardModel::camera_frame`.
++    fn camera_capturing(&self) -> Option<bool> { None }
+     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
+     /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
+     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 6004a21..48d0ccd 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -209,6 +209,9 @@ pub struct SocBus {
+     /// Host input is queued on a UART or an INT_ENA latency is pending: the only time the tick and the idle
+     /// deadline look at the UARTs, so an ordinary run pays one flag test for them.
+     pub(crate) uart_busy: bool,
++    /// The board carries UART devices on the pads (`BoardModel::uses_uart_pins`),
++    /// cached by `attach_board_devices`; off, no route is decoded per FIFO write.
++    uart_pins: bool,
+     /// Device time owed to the models: `tick` batches it (as the S3 bus does) and
+     /// `flush_ticks` delivers it at the deadline, or before a register access, so
+     /// registers always show exact time and interrupts land at their deadline.
+@@ -244,7 +247,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -406,6 +409,12 @@ impl SocBus {
+         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
+         let resetting = self.periph.lp.sw_reset;
+         self.periph.write32(a, v);
++        if self.uart_pins {
++            if let Some(port) = UART_FIFOS.iter().position(|&f| f == a) {
++                let route = self.periph.uart_route(port);
++                self.board.uart_tx(self.cycles, route, v as u8);
++            }
++        }
+         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
+         if !resetting && self.periph.lp.sw_reset { self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc)); }
+         if self.periph.spi_exec { self.run_spi(); }
+@@ -428,6 +437,7 @@ impl SocBus {
+     /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
+     /// BSP bus), bus 1 on I2C0.
+     pub fn attach_board_devices(&mut self) {
++        self.uart_pins = self.board.uses_uart_pins();
+         for (bus, address, device) in self.board.i2c_devices() {
+             match bus {
+                 0 => self.periph.i2c1.attach(address, device),
+@@ -492,6 +502,10 @@ impl SocBus {
+             .map(|f| if sample_bytes == 1 { (f[0] as i8 as i16) << 8 } else { i16::from_le_bytes([f[sample_bytes - 2], f[sample_bytes - 1]]) })
+             .collect();
+         if !samples.is_empty() { self.periph.i2s1.capture(&samples); }
++        if self.periph.i2s1.tx_capture_on() {
++            let whole = stream.len() - stream.len() % bpf;
++            self.periph.i2s1.capture_tx_bytes(&stream[..whole]);
++        }
+     }
+ 
+     /// GPSPI2's transmit DMA through the AXI-GDMA (trigger 1): one finite gather per transaction,
+@@ -518,7 +532,12 @@ impl SocBus {
+             self.board.gpio_output_at(self.cycles, &changes, self.periph.gpio.g.enable, self.periph.gpio.g.out);
+         }
+         if let Some(transfer) = self.periph.spi2.take_transfer() {
+-            let rx = self.board.spi_transfer(2, &transfer.tx, transfer.rx_len);
++            let rx = if self.board.uses_spi_pins() {
++                let pins = self.periph.spi2_pins();
++                self.board.spi_transfer_pins(2, pins, &transfer.tx, transfer.rx_len)
++            } else {
++                self.board.spi_transfer(2, &transfer.tx, transfer.rx_len)
++            };
+             self.periph.spi2.finish_transfer(transfer, &rx);
+             self.irq_dirty = true;
+         }
+@@ -844,6 +863,13 @@ impl SocBus {
+         if edges { self.board.advance_to(self.cycles); }
+         self.periph.tick(cycles as u64);
+         if self.uart_busy { self.pace_uart_input(cycles); }
++        if self.uart_pins {
++            let routes = [self.periph.uart_route(0), self.periph.uart_route(1)];
++            for input in self.board.uart_rx(self.cycles) {
++                esp_soc::uart::uart_pin_input(&mut self.periph.uart, &input, &routes);
++                self.irq_dirty = true;
++            }
++        }
+         if !self.periph.gpio.g.input_changes.is_empty() { self.pcnt_edges(); }
+         if edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio.g, &mut self.gpio_events, self.cycles); }
+         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index b1882bb..45ecb6c 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -797,6 +797,88 @@ impl Peripherals {
+         r
+     }
+ 
++    /// Pads an output signal is routed to through the GPIO matrix, enabled
++    /// outputs only (FUNCn_OUT_SEL bits 8:0; bit 9 inverts, not decoded here).
++    fn output_pads(&self, signal: u32) -> u64 {
++        (0..57u8).filter(|&pin| self.gpio.out_signal(pin) == signal && self.gpio.g.enable & (1u64 << pin) != 0)
++            .fold(0, |m, pin| m | 1u64 << pin)
++    }
++
++    /// The pad an input signal is routed from (FUNCn_IN_SEL bits 5:0; 0x3E/0x3F
++    /// are the constant low/high selections, bit 6 inverts).
++    fn input_pad(&self, signal: usize) -> Option<u8> {
++        match self.gpio.g.func_in_sel[signal] & 0x3f {
++            p @ 0..=56 => Some(p as u8),
++            _ => None,
++        }
++    }
++
++    /// UART `port`'s board route. TX/RX signals are 10 + 3*port (UART0_TXD_PAD
++    /// 10, UART1_TXD_PAD 13; IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h);
++    /// UART0 also reaches its IO_MUX pads GPIO37 (TX, function 0) and GPIO38
++    /// (RX, function 0; soc/esp32p4/include/soc/uart_pins.h). The baud comes
++    /// from CLKDIV on the 40 MHz XTAL source, as `pace_uart_input` prices it:
++    /// the HP_SYS_CLKRST clock select is not decoded.
++    pub fn uart_route(&self, port: usize) -> esp_soc::uart::UartRoute {
++        let signal = 10 + 3 * port;
++        let mut tx_pins = self.output_pads(signal as u32);
++        let mut rx_pin = self.input_pad(signal);
++        if port == 0 {
++            if pad_function(&self.io_mux, 37) == 0 { tx_pins |= 1u64 << 37; }
++            if rx_pin.is_none() && pad_function(&self.io_mux, 38) == 0 { rx_pin = Some(38); }
++        }
++        esp_soc::uart::UartRoute::new(port, tx_pins, rx_pin, self.uart[port].baud(3 << 20, 0))
++    }
++
++    /// GPSPI2's physical routes for a board device: CS0..5 signals 62..67,
++    /// CK 53, D (MOSI) 55, Q (MISO) 54 (gpio_sig_map.h, as above). The selected-CS
++    /// mask follows the shared model's MISC CS-disable bits, as the S3's
++    /// `spi_pins` decode does; a software chip select is a GPIO held low.
++    pub fn spi2_pins(&self) -> esp_soc::board::SpiPins {
++        let mut pins = esp_soc::board::SpiPins {
++            sclk: self.output_pads(53),
++            mosi: self.output_pads(55),
++            miso: self.input_pad(54),
++            cs: 0,
++        };
++        for pin in 0..57u8 {
++            if self.gpio.out_signal(pin) == 256
++                && self.gpio.g.enable & (1u64 << pin) != 0
++                && self.gpio.g.out & (1u64 << pin) == 0
++            {
++                pins.cs |= 1u64 << pin;
++            }
++            for cs in 0..6u32 {
++                if self.spi2.read(0x20) & ((1 << cs) | (1 << (cs + 7))) == 0
++                    && self.gpio.out_signal(pin) == 62 + cs
++                    && self.gpio.g.enable & (1u64 << pin) != 0
++                {
++                    pins.cs |= 1u64 << pin;
++                }
++            }
++        }
++        pins
++    }
++
++    /// I2S1 as a board audio device sees it (the only modelled controller;
++    /// I2S0 has no model). Data signal I2S1_O_SD_PAD_OUT / I2S1_I_SD_PAD_IN
++    /// is 34 (gpio_sig_map.h, as above). RX has no DMA pump on this chip, so
++    /// `rx_running` reports the register state and nothing delivers samples.
++    pub fn i2s1_state(&self) -> esp_soc::I2sPortState {
++        let (tx_channels, tx_bits) = self.i2s1.tx_format();
++        let (rx_channels, rx_bits) = self.i2s1.rx_format();
++        esp_soc::I2sPortState {
++            port: 1,
++            tx_running: self.i2s1.tx_running(),
++            rx_running: self.i2s1.rx_running(),
++            tx_rate: self.i2s1.derive_rate(),
++            rx_rate: self.i2s1.rx_rate(),
++            tx_channels, tx_bits, rx_channels, rx_bits,
++            dout_pins: self.output_pads(34),
++            din_pin: self.input_pad(34),
++        }
++    }
++
+     /// Put a device on the SD bus at `pins`, in place of one already there.
+     pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
+         dev.set_log(self.sdmmc.logging());
+@@ -879,6 +961,30 @@ mod tests {
+         assert_eq!(p.i2s1.sample_rate, 64000);
+     }
+ 
++    /// Board routes: UART1 TX on GPIO4 / RX from GPIO5 through the matrix
++    /// (signals 13), GPSPI2 CS0 on GPIO10 (signal 62) with MISC CS0 enabled,
++    /// I2S1 data out on GPIO52 (signal 34). UART0 keeps its IO_MUX pads.
++    #[test]
++    fn board_routes_decode_uart_spi_and_i2s_pads() {
++        let mut p = Peripherals::new([0; 6], (3, 1));
++        p.gpio.g.func_out_sel[4] = 13;
++        p.gpio.g.enable |= 1 << 4;
++        p.gpio.g.func_in_sel[13] = 5;
++        let route = p.uart_route(1);
++        assert_eq!(route.tx_pins, 1 << 4);
++        assert_eq!(route.rx_pin, Some(5));
++        let route0 = p.uart_route(0);
++        assert_eq!(route0.tx_pins & (1u64 << 37), 1u64 << 37, "native U0TXD pad");
++        assert_eq!(route0.rx_pin, Some(38), "native U0RXD pad");
++        p.gpio.g.func_out_sel[10] = 62;
++        p.gpio.g.enable |= 1 << 10;
++        assert_eq!(p.spi2_pins().cs & (1u64 << 10), 1u64 << 10);
++        p.gpio.g.func_out_sel[52] = 34;
++        p.gpio.g.enable |= 1 << 52;
++        assert_eq!(p.i2s1_state().dout_pins, 1u64 << 52);
++        assert_eq!(p.i2s1_state().port, 1);
++    }
++
+     /// PERI_CLK_CTRL22 picks the LEDC source: RC_FAST is 17.5 MHz (IDF v5.5.4 clk_tree_defs.h:55), so
+     /// an 8-bit timer at divider 1 counts 17500 in a millisecond and runs at 17.5 MHz / 256.
+     #[test]
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 8369276..730aff8 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -301,6 +301,14 @@ impl esp_soc::SocBus for SocBus {
+     fn audio(&self) -> (&[i16], u32) { (&self.periph.i2s1.pcm, self.periph.i2s1.sample_rate) }
+     fn audio_frames(&self) -> u64 { self.periph.i2s1.frames_out }
+     fn keep_audio(&mut self) { self.periph.i2s1.keep_pcm = true; }
++    /// I2S1 only: I2S0 has no model on this chip, and I2S1's receiver has no
++    /// DMA pump, so a board microphone's samples have nowhere to land
++    /// (`i2s_input` stays the default None).
++    fn i2s_ports(&self) -> Vec<esp_soc::I2sPortState> { vec![self.periph.i2s1_state()] }
++    fn i2s_capture(&mut self, on: bool) { self.periph.i2s1.set_tx_capture(on); }
++    fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
++        if port == 1 { self.periph.i2s1.take_tx_bytes() } else { Vec::new() }
++    }
+     /// `line` is the CPU interrupt line, CLIC ID - 16.
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
+     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
+diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
+index dbb9892..ed78a94 100644
+--- a/esp32s3/src/bus/dma.rs
++++ b/esp32s3/src/bus/dma.rs
+@@ -370,6 +370,9 @@ impl SocBus {
+         let Some(ch) = self.periph.gdma.out_channel_for(if which == 0 { 3 } else { 4 }) else { return };
+         let mut need = frames as usize * bpf;
+         let mut samples: Vec<i16> = Vec::new();
++        // Raw frames for a board audio device, only while capture is on.
++        let capture = if which == 0 { self.periph.i2s0.tx_capture_on() } else { self.periph.i2s1.tx_capture_on() };
++        let mut raw: Vec<u8> = Vec::new();
+         let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
+         'transfer: while need > 0 {
+             let c = self.periph.gdma.out[ch];
+@@ -403,10 +406,24 @@ impl SocBus {
+                 samples.push(sample);
+                 i += bpf;
+             }
++            if capture {
++                // Whole frames only: a descriptor ending mid-frame keeps its
++                // tail out of the capture, as the sample sink drops it too.
++                for j in 0..take - take % bpf {
++                    match self.read8_unpriced(start.wrapping_add(j as u32)) {
++                        Ok(b) => raw.push(b),
++                        Err(_) => break,
++                    }
++                }
++            }
+             self.periph.gdma.out[ch].buf_pos += take as u32;
+             need -= take;
+         }
+-        if !samples.is_empty() { let i2s = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 }; i2s.capture(&samples); }
++        if !samples.is_empty() || !raw.is_empty() {
++            let i2s = if which == 0 { &mut self.periph.i2s0 } else { &mut self.periph.i2s1 };
++            i2s.capture(&samples);
++            i2s.capture_tx_bytes(&raw);
++        }
+     }
+ 
+     fn fail_dma_out(&mut self, ch: usize) {
+diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
+index 4273c93..750fb10 100644
+--- a/esp32s3/src/soc.rs
++++ b/esp32s3/src/soc.rs
+@@ -340,6 +340,35 @@ impl esp_soc::SocBus for SocBus {
+     fn audio_frames(&self) -> u64 { self.periph.audio().frames_out }
+     fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; self.periph.i2s1.keep_pcm = true; }
+     fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }
++    /// I2S0/I2S1 as board audio devices see them. Data signals: I2S0O_SD_OUT /
++    /// I2S0I_SD_IN 25, I2S1O_SD_OUT / I2S1I_SD_IN 30 (IDF v5.5.5
++    /// components/soc/esp32s3/include/soc/gpio_sig_map.h).
++    fn i2s_ports(&self) -> Vec<esp_soc::I2sPortState> {
++        let routes = esp_soc::pins::ChipPins::S3.routes(&self.periph.gpio, &self.periph.io_mux);
++        [&self.periph.i2s0, &self.periph.i2s1].iter().enumerate().map(|(port, i2s)| {
++            let signal = if port == 0 { 25usize } else { 30 };
++            let (tx_channels, tx_bits) = i2s.tx_format();
++            let (rx_channels, rx_bits) = i2s.rx_format();
++            esp_soc::I2sPortState {
++                port,
++                tx_running: i2s.tx_running(),
++                rx_running: i2s.rx_running(),
++                tx_rate: i2s.derive_rate(),
++                rx_rate: i2s.rx_rate(),
++                tx_channels, tx_bits, rx_channels, rx_bits,
++                dout_pins: routes.output_pins(signal as u32).fold(0, |m, pin| m | 1u64 << pin),
++                din_pin: routes.input_pin(signal),
++            }
++        }).collect()
++    }
++    fn i2s_capture(&mut self, on: bool) {
++        self.periph.i2s0.set_tx_capture(on);
++        self.periph.i2s1.set_tx_capture(on);
++    }
++    fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
++        match port { 0 => self.periph.i2s0.take_tx_bytes(), 1 => self.periph.i2s1.take_tx_bytes(), _ => Vec::new() }
++    }
++    fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
+     /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
+     /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.
