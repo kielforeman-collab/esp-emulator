@@ -1,4 +1,4 @@
-diff -ruN s3jit-base/xtensa-lx7/src/block.rs s3jit-new/xtensa-lx7/src/block.rs
+diff --git a/xtensa-lx7/src/block.rs b/xtensa-lx7/src/block.rs
 --- a/xtensa-lx7/src/block.rs
 +++ b/xtensa-lx7/src/block.rs
 @@ -158,7 +158,7 @@
@@ -31,7 +31,7 @@ diff -ruN s3jit-base/xtensa-lx7/src/block.rs s3jit-new/xtensa-lx7/src/block.rs
      )))]
      let code_short = false;
      if cpu.blocks.arena.len() + MAX_LEN > ARENA_MAX || code_short { cpu.blocks.flush(); }
-diff -ruN s3jit-base/xtensa-lx7/src/jit/mod.rs s3jit-new/xtensa-lx7/src/jit/mod.rs
+diff --git a/xtensa-lx7/src/jit/mod.rs b/xtensa-lx7/src/jit/mod.rs
 --- a/xtensa-lx7/src/jit/mod.rs
 +++ b/xtensa-lx7/src/jit/mod.rs
 @@ -630,7 +630,11 @@
@@ -47,8 +47,9 @@ diff -ruN s3jit-base/xtensa-lx7/src/jit/mod.rs s3jit-new/xtensa-lx7/src/jit/mod.
  mod native {
      use crate::block::BlockInsn;
      use crate::bus::Bus;
-diff -ruN s3jit-base/xtensa-lx7/src/jit/x64.rs s3jit-new/xtensa-lx7/src/jit/x64.rs
---- a/xtensa-lx7/src/jit/x64.rs
+diff --git a/xtensa-lx7/src/jit/x64.rs b/xtensa-lx7/src/jit/x64.rs
+new file mode 100644
+--- /dev/null
 +++ b/xtensa-lx7/src/jit/x64.rs
 @@ -0,0 +1,862 @@
 +//! x86-64 Linux backend: the AArch64 module's structure and exit rules with a direct
@@ -913,8 +914,9 @@ diff -ruN s3jit-base/xtensa-lx7/src/jit/x64.rs s3jit-new/xtensa-lx7/src/jit/x64.
 +    f(cpu, bus, h, budget, entry, tlb, pv)
 +}
 +#[allow(dead_code)] fn _uses(_: Trap) {}
-diff -ruN s3jit-base/xtensa-lx7/tests/jit_diff.rs s3jit-new/xtensa-lx7/tests/jit_diff.rs
---- a/xtensa-lx7/tests/jit_diff.rs
+diff --git a/xtensa-lx7/tests/jit_diff.rs b/xtensa-lx7/tests/jit_diff.rs
+new file mode 100644
+--- /dev/null
 +++ b/xtensa-lx7/tests/jit_diff.rs
 @@ -0,0 +1,292 @@
 +//! Differential test: random instruction streams must leave bit-identical state
@@ -1209,7 +1211,7 @@ diff -ruN s3jit-base/xtensa-lx7/tests/jit_diff.rs s3jit-new/xtensa-lx7/tests/jit
 +        assert!(b.blocks.jit_instructions > 0);
 +    }
 +}
-diff -ruN s3jit-base/xtensa-lx7/tests/jit_divide.rs s3jit-new/xtensa-lx7/tests/jit_divide.rs
+diff --git a/xtensa-lx7/tests/jit_divide.rs b/xtensa-lx7/tests/jit_divide.rs
 --- a/xtensa-lx7/tests/jit_divide.rs
 +++ b/xtensa-lx7/tests/jit_divide.rs
 @@ -1,6 +1,6 @@
@@ -1220,7 +1222,7 @@ diff -ruN s3jit-base/xtensa-lx7/tests/jit_divide.rs s3jit-new/xtensa-lx7/tests/j
  
  use xtensa_lx7::block::run_block;
  use xtensa_lx7::state::exc;
-diff -ruN s3jit-base/xtensa-lx7/tests/jit_memory.rs s3jit-new/xtensa-lx7/tests/jit_memory.rs
+diff --git a/xtensa-lx7/tests/jit_memory.rs b/xtensa-lx7/tests/jit_memory.rs
 --- a/xtensa-lx7/tests/jit_memory.rs
 +++ b/xtensa-lx7/tests/jit_memory.rs
 @@ -1,5 +1,5 @@
@@ -1230,7 +1232,7 @@ diff -ruN s3jit-base/xtensa-lx7/tests/jit_memory.rs s3jit-new/xtensa-lx7/tests/j
  
  use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
  use xtensa_lx7::block::run_block;
-diff -ruN s3jit-base/xtensa-lx7/tests/jit_retw.rs s3jit-new/xtensa-lx7/tests/jit_retw.rs
+diff --git a/xtensa-lx7/tests/jit_retw.rs b/xtensa-lx7/tests/jit_retw.rs
 --- a/xtensa-lx7/tests/jit_retw.rs
 +++ b/xtensa-lx7/tests/jit_retw.rs
 @@ -1,5 +1,5 @@
