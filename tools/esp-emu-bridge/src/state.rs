@@ -189,6 +189,8 @@ pub struct BridgeState {
     /// Guest reset requested over control-tcp.
     pub reset_requested: AtomicBool,
     pub chip_name: &'static str,
+    /// Phase 1b board parts, when --cosim-board loaded any.
+    pub parts: Option<crate::parts::SharedRouter>,
 }
 
 impl BridgeState {
@@ -201,6 +203,7 @@ impl BridgeState {
             touch_state: Mutex::new((false, 0, 0)),
             reset_requested: AtomicBool::new(false),
             chip_name,
+            parts: None,
         }
     }
 

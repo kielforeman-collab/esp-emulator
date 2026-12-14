@@ -88,9 +88,12 @@ Stubbed, honestly — not faked:
   window (other destinations complete with a decode-error event).
 - **No networking**: `--net user` is accepted for contract
   compatibility and logged as not bridged (P4 EMAC is Phase 1c).
-- **No wasm parts host**: `--cosim-board` is accepted and logged;
-  display geometry comes from LCD_CAM frames (Phase 1b hosts
-  `examples/parts/*.wasm`).
+- **Wasm parts host (Phase 1b slice 1)**: `--cosim-board`
+  loads `examples/parts/*.wasm` through `tools/esp-parts-host`
+  (I2C/GPIO/DSI/LCD claim routing; UART/analog/I2S/camera/EN/
+  USB/TWAI/SDIO claims recorded unrouted). Board I2C parts
+  replace the native GT911 model. See
+  `docs/core-speed-phase1b-report.md`.
 
 ## Tests
 

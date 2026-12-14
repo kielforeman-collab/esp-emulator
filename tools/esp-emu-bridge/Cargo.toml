@@ -18,6 +18,7 @@ description = "Phase 1a bridge: esp32sim core behind the esp-emu cosim/control c
 # pinned revision deliberately, with a re-run of the Phase 0
 # firmware checks.
 [dependencies]
+esp-parts-host = { path = "../esp-parts-host" }
 esp-soc = { path = "../../../esp32sim/esp-soc" }
 esp32s3 = { path = "../../../esp32sim/esp32s3" }
 esp32p4 = { path = "../../../esp32sim/esp32p4" }
