@@ -151,21 +151,37 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
     out
 }
 
-/// Slice 2 channel routing between esp32sim board callbacks
+/// Slice 2 + 3 channel routing between esp32sim board callbacks
 /// and the claim router.
 ///
 /// What esp32sim exposes, per chip (checked in esp32sim-neon,
-/// pristine 09d6678 + patches 0001..0009):
+/// pristine 09d6678 + patches 0001..0010; 0010 is this slice):
 /// - ESP32-S3: `uses_uart_pins`/`uart_tx`/`uart_rx` with pin
 ///   routes, `spi_transfer_pins` with the selected-CS mask,
-///   `SocBus::analog_set` into the SAR ADC model. All routed.
-/// - ESP32-P4: only `spi_transfer` (no pin decode), no UART
-///   board callback, `analog_set` is the trait default no-op
-///   (no ADC model). UART/SPI/analog claims on P4 are logged
-///   as gated at board load, never silently dropped or faked.
-/// - EN is bridge-level on both chips (no esp32sim callback):
-///   EnDrive holds the guest, EnLevel broadcasts, release
-///   reboots as from power-on (see main.rs run loop).
+///   `SocBus::analog_set` into the SAR ADC model, I2S0/I2S1
+///   state + raw TX capture + per-port PCM input
+///   (`i2s_ports`/`i2s_tx_take`/`i2s_input`), and the LCD_CAM
+///   camera receiver pulling `camera_frame` while
+///   `camera_capturing`. All routed.
+/// - ESP32-P4: patch 0010 adds the UART board callback with
+///   GPIO-matrix pin decode (UART0 native pads included), SPI
+///   pin decode for GPSPI2 (CS signals 62..67), and I2S1 state
+///   plus raw TX capture. Still gated there: analog (no ADC
+///   model), I2S receive (no RX DMA pump), and DVP camera.
+/// - Both chips gated, with the evidence logged at board load
+///   (`gate_reason`): CSI (no CSI host model), TWAI (no
+///   controller model, clock-gate names only), USB host (the
+///   esp32sim host is a synchronous script stack with no async
+///   transfer queue a part could drive), SPI-master (no SPI
+///   slave model), SDIO device (no SocBus attach for an SDIO
+///   function; the SDMMC model answers SD cards, CMD52/53 are
+///   not offered to a part), SDIO host (no SDIO slave
+///   controller model).
+/// - EN and Time are bridge-level on both chips (no esp32sim
+///   callback): EnDrive holds the guest, EnLevel broadcasts,
+///   release reboots as from power-on; TimeGrant bounds how
+///   far the run loop lets guest time advance, TimeWaiting
+///   tells a holder its grant is used up (see main.rs).
 /// - Analog is part -> chip only in PART_ABI (AnalogDrive /
 ///   AnalogWave onto an ADC pad); there is no DAC channel in
 ///   the proto, so nothing routes chip -> part here.
@@ -219,6 +235,29 @@ pub mod channels {
         millivolts.min(3300) as f32 / 1000.0
     }
 
+    /// Why a claim kind cannot route on this chip, or None when
+    /// it routes. Logged at board load for every gated claim —
+    /// a part whose channel is gated still loads and its other
+    /// claims work; its gated messages are dropped and said
+    /// once, never silently (main.rs poll handling).
+    pub fn gate_reason(chip: &str, kind: &str) -> Option<&'static str> {
+        match kind {
+            "csi" => Some("esp32sim has no MIPI CSI host model (the P4 block is a clock-gate name only)"),
+            "twai" => Some("esp32sim has no TWAI controller model (clock-gate names only)"),
+            "usb-host" => Some("esp32sim's USB host is a synchronous script stack; no async transfer queue a part can drive"),
+            "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
+            "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
+            "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
+            "dvp" if chip == "esp32p4" => {
+                Some("the P4 LCD_CAM camera receiver is not modelled; camera_frame is never pulled")
+            }
+            "analog" if chip == "esp32p4" => {
+                Some("esp32sim P4 has no ADC model (analog_set is a no-op)")
+            }
+            _ => None,
+        }
+    }
+
     #[derive(Default)]
     struct Inner {
         /// UartRx bytes waiting for the board uart_rx callback:
@@ -229,6 +268,10 @@ pub mod channels {
         /// esp32sim's framing check.
         uart_baud: HashMap<usize, u32>,
         logged: HashSet<&'static str>,
+        /// Assembled camera frames waiting for the receiver's
+        /// next pull, and the pieces of the frame being built.
+        cam_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
+        cam_pieces: Vec<u8>,
     }
 
     /// Shared channel state the board models call into. One per
@@ -436,14 +479,41 @@ pub mod channels {
             }
         }
 
-        /// P4 GP-SPI: no pin decode in esp32sim, so no CS to
-        /// route by. Gated, logged once, undriven MISO.
-        pub fn spi_transfer_unrouted(&self, rx_len: usize) -> Vec<u8> {
-            self.log_once(
-                "spi-p4-gated",
-                "SPI transfer on ESP32-P4 not routed to parts: esp32sim P4 has no SPI pin decode (spi_transfer only, no CS pads)".into(),
-            );
-            vec![0xFF; rx_len]
+        /// A CamFrame piece from the DVP claimant: assembled
+        /// until end_of_frame, then queued for the receiver's
+        /// next `camera_frame` pull. At most four wait; past
+        /// that the oldest drops (a camera's backlog is
+        /// latency, per the proto). A frame from a part with
+        /// no DVP claim is dropped and said once.
+        pub fn queue_cam_frame(&self, part: usize, frame: &CamFrame) {
+            let claimed = {
+                let r = self.router.lock().unwrap();
+                r.dvp_part() == Some(part)
+            };
+            if !claimed {
+                self.log_once(
+                    "camframe-unclaimed",
+                    "CamFrame from a part with no DvpClaim dropped".into(),
+                );
+                return;
+            }
+            let mut inner = self.inner.lock().unwrap();
+            inner.cam_pieces.extend_from_slice(&frame.data);
+            if frame.end_of_frame {
+                let data = Arc::new(std::mem::take(&mut inner.cam_pieces));
+                if inner.cam_frames.len() >= 4 {
+                    inner.cam_frames.pop_front();
+                }
+                inner
+                    .cam_frames
+                    .push_back((frame.width, frame.height, data));
+            }
+        }
+
+        /// The next assembled camera frame for the receiver, if
+        /// the sensor part has sent one.
+        pub fn camera_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+            self.inner.lock().unwrap().cam_frames.pop_front()
         }
     }
 
@@ -470,6 +540,25 @@ pub mod channels {
             assert_eq!(spi_route(1 << 9, &claims), Ok(None), "unclaimed CS");
             assert_eq!(spi_route(0, &claims), Ok(None), "no CS selected");
             assert!(spi_route((1 << 7) | (1 << 15), &claims).is_err());
+        }
+
+        #[test]
+        fn gate_table_routes_and_gates_by_chip() {
+            // Routed on both chips after patch 0010.
+            for kind in ["uart", "spi", "i2s", "time", "en", "i2c", "gpio"] {
+                assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
+                assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
+            }
+            // Gated on both, reason named.
+            for kind in ["csi", "twai", "usb-host", "spi-master", "sdio", "sdio-host"] {
+                assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
+                assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
+            }
+            // Chip-specific gates.
+            assert_eq!(gate_reason("esp32s3", "dvp"), None);
+            assert!(gate_reason("esp32p4", "dvp").is_some());
+            assert_eq!(gate_reason("esp32s3", "analog"), None);
+            assert!(gate_reason("esp32p4", "analog").is_some());
         }
 
         #[test]

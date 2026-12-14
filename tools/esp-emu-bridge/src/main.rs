@@ -30,9 +30,11 @@
 //!   parts through esp-parts-host. Slice 1 routed
 //!   I2C/GPIO/DSI/LCD; slice 2 adds UART, analog, EN and SPI
 //!   transfer routing plus panel dirty-row diffing and the
-//!   panel-part render path (parts.rs channels module states
-//!   which chips expose which esp32sim callback; P4
-//!   UART/SPI/analog are gated there, with the reason logged).
+//!   panel-part render path; slice 3 routes I2S, DVP camera
+//!   (S3) and Time, and patch 0010 un-gates P4 UART/SPI/I2S-TX
+//!   (parts.rs channels module states which chips expose which
+//!   esp32sim callback; CSI/TWAI/USB-host/SPI-master/SDIO and
+//!   P4 analog/I2S-RX/DVP are gated there, reason logged).
 
 mod control;
 mod cosim;
@@ -107,6 +109,30 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     fn guest_reset(&mut self, _cycle: u64, _cause: u32) {
         // Panel part sees the next frame whole (PART_ABI reset).
         self.lcd_feed.reset();
+    }
+    fn camera_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        // The DVP sensor part's assembled frames (parts.rs).
+        self.channels.as_ref().and_then(|c| c.camera_frame())
+    }
+    fn camera_dvp_pins(&self) -> Option<[u8; 11]> {
+        // D0..D7, PCLK, HREF, VSYNC from the DVP claim, so the
+        // receiver model knows the wiring the board declared.
+        let router = self.router.as_ref()?;
+        let r = router.lock().unwrap();
+        let idx = r.dvp_part()?;
+        r.parts[idx].claims.iter().find_map(|c| match &c.what {
+            Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
+                let mut pins = [0u8; 11];
+                for (i, pin) in d.data_pins.iter().enumerate() {
+                    pins[i] = *pin as u8;
+                }
+                pins[8] = d.pclk_pin as u8;
+                pins[9] = d.de_pin.unwrap_or(0) as u8;
+                pins[10] = d.vsync_pin as u8;
+                Some(pins)
+            }
+            _ => None,
+        })
     }
 
     fn display_frames(&self) -> u64 {
@@ -207,11 +233,35 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         // into the DMA pool (audit M2).
         None
     }
-    fn spi_transfer(&mut self, _host: u8, _tx: &[u8], rx_len: usize) -> Vec<u8> {
-        // P4 has no SPI pin decode in esp32sim: gated (parts.rs).
+    fn uses_spi_pins(&self) -> bool {
+        self.channels.as_ref().is_some_and(|c| c.uses_spi_pins())
+    }
+    fn spi_transfer_pins(
+        &mut self,
+        host: u8,
+        pins: esp_soc::board::SpiPins,
+        tx: &[u8],
+        rx_len: usize,
+    ) -> Vec<u8> {
+        // Patch 0010: P4 GPSPI2 pin decode (CS signals 62..67).
         match &self.channels {
-            Some(c) if c.uses_spi_pins() => c.spi_transfer_unrouted(rx_len),
-            _ => vec![0xFF; rx_len],
+            Some(c) => c.spi_transfer_pins(host, pins, tx, rx_len),
+            None => vec![0xFF; rx_len],
+        }
+    }
+    fn uses_uart_pins(&self) -> bool {
+        self.channels.as_ref().is_some_and(|c| c.uses_uart_pins())
+    }
+    fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
+        // Patch 0010: P4 UART board callback with pin decode.
+        if let Some(c) = &self.channels {
+            c.uart_tx(cycle, route, byte);
+        }
+    }
+    fn uart_rx(&mut self, _cycle: u64) -> Vec<esp_soc::uart::UartInput> {
+        match &self.channels {
+            Some(c) => c.uart_rx(),
+            None => Vec::new(),
         }
     }
     fn guest_reset(&mut self, _cycle: u64, _cause: u32) {
@@ -426,18 +476,25 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
         };
         state.channels = Some(parts::channels::PartBoard::new(router.clone(), cpu_hz));
         // Gated channels, stated at load with the evidence
-        // (parts.rs channels module): P4 esp32sim has no UART
-        // board callback, no SPI pin decode, no ADC model.
-        if matches!(cfg.chip, Chip::Esp32p4) {
+        // (parts.rs gate_reason): the part loads, its routed
+        // claims work, the gated kind is named here and its
+        // messages are dropped-and-said, never silent.
+        {
             let r = router.lock().unwrap();
-            if r.has_uart_claims() {
-                eprintln!("[bridge] UART claim(s) gated on ESP32-P4: esp32sim P4 has no UART board callback/pin route decode");
+            for part in &r.parts {
+                for claim in &part.claims {
+                    let kind = esp_parts_host::claim_kind(claim);
+                    if let Some(why) = parts::channels::gate_reason(cfg.chip.name(), kind) {
+                        eprintln!(
+                            "[bridge] part {} {kind} claim gated on {}: {why}",
+                            part.board_name,
+                            cfg.chip.name()
+                        );
+                    }
+                }
             }
-            if r.has_spi_claims() {
-                eprintln!("[bridge] SPI claim(s) gated on ESP32-P4: esp32sim P4 spi_transfer carries no CS pads to route by");
-            }
-            if r.has_analog_claims() {
-                eprintln!("[bridge] analog claim(s) gated on ESP32-P4: esp32sim P4 has no ADC model (analog_set is a no-op)");
+            if matches!(cfg.chip, Chip::Esp32p4) && r.has_kind("i2s") {
+                eprintln!("[bridge] I2S receive gated on ESP32-P4: I2S1 RX has no DMA pump and I2S0 is unmodelled; I2S transmit routes");
             }
         }
     }
@@ -582,6 +639,23 @@ struct PartRuntime {
     epoch_base_ns: u64,
     /// Wall ns accumulated while EN held the guest.
     en_offset_ns: u64,
+    /// I2sIn pieces waiting for the machine (poll has no bus).
+    i2s_in: Vec<(usize, Vec<u8>)>,
+    /// Last I2sFormat sent per (part, receive), so a format is
+    /// sent on change only (proto I2sFormat).
+    i2s_format_sent: std::collections::HashMap<(usize, bool), esp_parts_host::proto::I2sFormat>,
+    /// Which I2S port/format a part's I2sIn belongs to, from
+    /// the receive format it was last sent.
+    i2s_rx_route: std::collections::HashMap<usize, (usize, u32, u32)>,
+    /// DVP capturing state last told to the sensor part, and
+    /// the session counter (increments per capture start).
+    dvp_capturing: Option<bool>,
+    dvp_session: u32,
+    /// TimeClaim grants left per part, ns of guest time. The
+    /// chip runs as far as the holder that granted least.
+    time_grants: std::collections::HashMap<usize, u64>,
+    /// Holders already told TimeWaiting for this stop.
+    time_waiting_sent: std::collections::HashSet<usize>,
 }
 
 impl PartRuntime {
@@ -707,7 +781,57 @@ impl PartRuntime {
                         );
                     }
                 }
-                _ => {}
+                Some(Payload::I2sIn(i)) => {
+                    self.i2s_in.push((idx, i.pcm));
+                }
+                Some(Payload::CamFrame(f)) => {
+                    if let Some(ch) = &state.channels {
+                        ch.queue_cam_frame(idx, &f);
+                    }
+                }
+                Some(Payload::TimeGrant(g)) => {
+                    let holds = router
+                        .lock()
+                        .unwrap()
+                        .parts_with("time")
+                        .contains(&idx);
+                    if holds {
+                        *self.time_grants.entry(idx).or_insert(0) += g.advance_ns;
+                        self.time_waiting_sent.remove(&idx);
+                    } else {
+                        self.log_once(
+                            "time-grant-unclaimed",
+                            format!("TimeGrant from part {name} without a TimeClaim dropped"),
+                        );
+                    }
+                }
+                // Gated kinds (parts.rs gate_reason): dropped,
+                // said once per kind, never silently.
+                Some(Payload::TwaiRx(_)) => self.log_once(
+                    "twai-rx-gated",
+                    format!("TwaiRx from part {name} dropped: TWAI gated on this chip (no controller model)"),
+                ),
+                Some(Payload::SpiMasterTransfer(_)) => self.log_once(
+                    "spi-master-gated",
+                    format!("SpiMasterTransfer from part {name} dropped: no SPI slave model"),
+                ),
+                Some(Payload::UsbTransfer(_)) => self.log_once(
+                    "usb-transfer-gated",
+                    format!("UsbTransfer from part {name} dropped: USB host gated (synchronous script stack)"),
+                ),
+                Some(Payload::SdioHostTransfer(_)) => self.log_once(
+                    "sdio-host-gated",
+                    format!("SdioHostTransfer from part {name} dropped: no SDIO slave controller model"),
+                ),
+                Some(Payload::SdioInterrupt(_)) => self.log_once(
+                    "sdio-int-gated",
+                    format!("SdioInterrupt from part {name} dropped: SDIO gated on this chip"),
+                ),
+                Some(other) => self.log_once(
+                    "poll-unhandled",
+                    format!("unhandled poll message from part {name} dropped: {other:?}"),
+                ),
+                None => {}
             }
         }
     }
@@ -773,6 +897,232 @@ impl PartRuntime {
         transition
     }
 
+    /// Slice 3 channel service between run chunks: I2S formats
+    /// and transmit bytes to the claiming parts, queued I2sIn
+    /// into the receiver, DVP capturing state to the sensor.
+    /// Routing is by claimed pad against the decoded port pads
+    /// (`SocBus::i2s_ports`); a running port whose pads nobody
+    /// claimed reaches no part, as on a board.
+    fn service_channels<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) {
+        use esp_parts_host::proto::*;
+        use esp_soc::SocBus;
+        let Some(router) = &state.parts else { return };
+        // I2S: format on change, then the raw frames clocked out.
+        for port in m.bus.i2s_ports() {
+            let tx_part = (0..64u32).find_map(|pin| {
+                (port.dout_pins & (1u64 << pin) != 0)
+                    .then(|| router.lock().unwrap().i2s_out_part(pin))
+                    .flatten()
+            });
+            if let Some(idx) = tx_part {
+                if port.tx_running {
+                    if let Some(rate) = port.tx_rate {
+                        let format = I2sFormat {
+                            receive: false,
+                            sample_rate_hz: rate,
+                            channels: port.tx_channels,
+                            bits: port.tx_bits,
+                        };
+                        if self.i2s_format_sent.get(&(idx, false)) != Some(&format) {
+                            self.i2s_format_sent.insert((idx, false), format);
+                            self.log_once(
+                                "i2s-tx-format",
+                                format!(
+                                    "I2S{} TX format to part {}: {rate} Hz {}ch {}bit",
+                                    port.port,
+                                    router.lock().unwrap().parts[idx].board_name,
+                                    port.tx_channels,
+                                    port.tx_bits
+                                ),
+                            );
+                            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                                sim_time_ns: now_ns,
+                                payload: Some(emulator_message::Payload::I2sFormat(format)),
+                            });
+                        }
+                    }
+                }
+            }
+            let bytes = m.bus.i2s_tx_take(port.port);
+            if !bytes.is_empty() {
+                if let Some(idx) = tx_part {
+                    self.log_once(
+                        "i2s-tx-bytes",
+                        format!(
+                            "I2S{} TX PCM to part {} ({} bytes in first delivery)",
+                            port.port,
+                            router.lock().unwrap().parts[idx].board_name,
+                            bytes.len()
+                        ),
+                    );
+                    // At most 4096 bytes a message, cut after a
+                    // whole frame (proto I2sOut).
+                    let frame = ((port.tx_channels * port.tx_bits) / 8).max(1) as usize;
+                    let piece = (4096 / frame).max(1) * frame;
+                    for chunk in bytes.chunks(piece) {
+                        router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                            sim_time_ns: now_ns,
+                            payload: Some(emulator_message::Payload::I2sOut(I2sOut {
+                                pcm: chunk.to_vec(),
+                            })),
+                        });
+                    }
+                }
+            }
+            // Receive format: only once the receiver runs at a
+            // decoded rate (proto: a guessed rate is not sent).
+            if port.rx_running {
+                if let (Some(din), Some(rate)) = (port.din_pin, port.rx_rate) {
+                    if let Some(idx) = router.lock().unwrap().i2s_in_part(din as u32) {
+                        let format = I2sFormat {
+                            receive: true,
+                            sample_rate_hz: rate,
+                            channels: port.rx_channels,
+                            bits: port.rx_bits,
+                        };
+                        if self.i2s_format_sent.get(&(idx, true)) != Some(&format) {
+                            self.i2s_format_sent.insert((idx, true), format);
+                            self.i2s_rx_route
+                                .insert(idx, (port.port, port.rx_channels, port.rx_bits));
+                            self.log_once(
+                                "i2s-rx-format",
+                                format!(
+                                    "I2S{} RX format to part {}: {rate} Hz {}ch {}bit",
+                                    port.port,
+                                    router.lock().unwrap().parts[idx].board_name,
+                                    port.rx_channels,
+                                    port.rx_bits
+                                ),
+                            );
+                            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                                sim_time_ns: now_ns,
+                                payload: Some(emulator_message::Payload::I2sFormat(format)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Queued I2sIn into the receiver it was formatted for:
+        // containers to [i16; 2] frames, sample in the top bits.
+        for (idx, pcm) in std::mem::take(&mut self.i2s_in) {
+            let Some(&(port, channels, bits)) = self.i2s_rx_route.get(&idx) else {
+                self.log_once(
+                    "i2s-in-no-format",
+                    "I2sIn before any receive format was sent dropped".into(),
+                );
+                continue;
+            };
+            let container = (bits / 8).max(1) as usize;
+            let frame_bytes = container * channels.max(1) as usize;
+            let sample = |at: usize| -> i16 {
+                let mut v = 0i32;
+                for i in 0..container.min(4) {
+                    v |= (pcm.get(at + i).copied().unwrap_or(0) as i32) << (8 * i);
+                }
+                // Sign-extend from the container, take the top 16.
+                let shift = 32 - (container.min(4) as u32 * 8);
+                ((v << shift) >> 16) as i16
+            };
+            let frames: Vec<[i16; 2]> = (0..pcm.len() / frame_bytes)
+                .map(|f| {
+                    let base = f * frame_bytes;
+                    let left = sample(base);
+                    let right = if channels >= 2 {
+                        sample(base + container)
+                    } else {
+                        left
+                    };
+                    [left, right]
+                })
+                .collect();
+            match m.bus.i2s_input(port) {
+                Some(input) => {
+                    input.push(&frames);
+                }
+                None => self.log_once(
+                    "i2s-in-gated",
+                    "I2sIn dropped: this chip's I2S receiver has no host input (P4 RX gated)"
+                        .into(),
+                ),
+            }
+        }
+        // DVP capturing state to the sensor part, on change.
+        if let Some(capturing) = m.bus.camera_capturing() {
+            if self.dvp_capturing != Some(capturing) {
+                self.dvp_capturing = Some(capturing);
+                if capturing {
+                    self.dvp_session += 1;
+                }
+                if let Some(idx) = router.lock().unwrap().dvp_part() {
+                    self.log_once(
+                        "dvp-format",
+                        format!(
+                            "DVP capturing={capturing} session {} to part {}",
+                            self.dvp_session,
+                            router.lock().unwrap().parts[idx].board_name
+                        ),
+                    );
+                    router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                        sim_time_ns: now_ns,
+                        payload: Some(emulator_message::Payload::DvpFormat(DvpFormat {
+                            capturing,
+                            data_width: 8,
+                            // The receiver's XCLK rate is not decoded
+                            // by esp32sim; 0 says the chip gives none
+                            // the part can rely on (proto DvpFormat).
+                            xclk_hz: 0,
+                            pclk_invert: false,
+                            vsync_invert: false,
+                            de_invert: false,
+                            session: self.dvp_session,
+                        })),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Guest ns the chip may still run under TimeClaim grants:
+    /// the least a holder has left, None with no holder. A
+    /// holder that has granted nothing stops the chip.
+    fn time_budget_ns(&self, state: &BridgeState) -> Option<u64> {
+        let router = state.parts.as_ref()?;
+        let holders = router.lock().unwrap().parts_with("time");
+        if holders.is_empty() {
+            return None;
+        }
+        Some(
+            holders
+                .iter()
+                .map(|idx| self.time_grants.get(idx).copied().unwrap_or(0))
+                .min()
+                .unwrap_or(0),
+        )
+    }
+
+    /// Tell every holder whose grant is used up, once per stop.
+    fn time_waiting(&mut self, state: &BridgeState, now_ns: u64) {
+        use esp_parts_host::proto::*;
+        let Some(router) = &state.parts else { return };
+        let holders = router.lock().unwrap().parts_with("time");
+        for idx in holders {
+            if self.time_grants.get(&idx).copied().unwrap_or(0) == 0
+                && self.time_waiting_sent.insert(idx)
+            {
+                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::TimeWaiting(TimeWaiting {})),
+                });
+            }
+        }
+    }
+
     /// After any chip reset: future-stamped drives are dropped
     /// (PART_ABI.md), held GPIO/analog levels are re-applied,
     /// parts are told the pin levels the reset left, and part
@@ -792,6 +1142,10 @@ impl PartRuntime {
                 .analog_set(pin, esp_periph::AnalogSource::Const(volts));
         }
         state.panel_render_queue.lock().unwrap().clear();
+        self.i2s_format_sent.clear();
+        self.i2s_rx_route.clear();
+        self.i2s_in.clear();
+        self.dvp_capturing = None;
         if let Some(router) = &state.parts {
             let levels = m.bus.gpio_input();
             self.last_pin_levels = levels;
@@ -820,6 +1174,10 @@ fn run_machine<S: esp_soc::Soc>(
     };
     if let Some(router) = &state.parts {
         router.lock().unwrap().on_pins_all(m.bus.gpio_input(), 0);
+        if router.lock().unwrap().has_kind("i2s") {
+            // Keep raw TX frames for the claiming part (patch 0010).
+            m.bus.i2s_capture(true);
+        }
     }
     eprintln!(
         "[bridge] running {} (guest console follows)",
@@ -909,7 +1267,44 @@ fn run_machine<S: esp_soc::Soc>(
             continue;
         }
 
-        let stop = m.run(2_000_000);
+        // TimeClaim: guest time advances only through grants.
+        // The chunk is bounded by the least grant left (and the
+        // usual 2M-insn chunk for control responsiveness);
+        // run_until_cycle stops at the grant's end cycle.
+        let stop = match runtime.time_budget_ns(&state) {
+            Some(0) => {
+                let now_ns = runtime.part_now_ns(&m);
+                runtime.poll(cfg, &state, now_ns, state.pin_levels(m.bus.gpio_input()));
+                runtime.time_waiting(&state, now_ns);
+                if runtime.time_budget_ns(&state) == Some(0) {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                esp_soc::Stop::MaxInsns
+            }
+            Some(budget_ns) => {
+                let cpu_hz: u64 = match cfg.chip {
+                    Chip::Esp32s3 => 240_000_000,
+                    Chip::Esp32p4 => 360_000_000,
+                };
+                let grant_cycles =
+                    ((budget_ns.min(8_000_000) as u128 * cpu_hz as u128) / 1_000_000_000) as u64;
+                let before = m.bus.cycles();
+                let stop = match m.run_until_cycle(before + grant_cycles.max(1)) {
+                    esp_soc::RunUntil::Reached | esp_soc::RunUntil::Yield => {
+                        esp_soc::Stop::MaxInsns
+                    }
+                    esp_soc::RunUntil::Stop(stop) => stop,
+                };
+                let elapsed_ns =
+                    ((m.bus.cycles() - before) as u128 * 1_000_000_000 / cpu_hz as u128) as u64;
+                for left in runtime.time_grants.values_mut() {
+                    *left = left.saturating_sub(elapsed_ns);
+                }
+                stop
+            }
+            None => m.run(2_000_000),
+        };
         if let Some(limit) = cfg.speed_limit {
             let guest_elapsed = m.seconds() - guest_t0;
             let target_wall = guest_elapsed / limit;
@@ -922,6 +1317,7 @@ fn run_machine<S: esp_soc::Soc>(
         if state.parts.is_some() {
             let now_ns = runtime.part_now_ns(&m);
             runtime.poll(cfg, &state, now_ns, state.pin_levels(m.bus.gpio_input()));
+            runtime.service_channels(&mut m, &state, now_ns);
             if runtime.apply_due(&mut m, &state, now_ns) == Some(true) {
                 // Released in the same chunk it was pulled low
                 // (a queued pulse): reboot as from power-on.

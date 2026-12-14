@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -130,6 +130,26 @@ deliberately, re-apply, and re-run the firmware checks below.
   `XTENSA_JIT` alongside `RV32_JIT` (bridge spawn only). Diffed
   against pristine + 0001-0008 and verified applying there
   byte-for-byte.
+
+- `0010-board-channels-i2s-camera-p4-uart-spi.patch` (8 files): the
+  board-channel hooks Phase 1b slice 3 routes WASM parts through.
+  `esp-soc`: `I2sPortState` (per-port running/format/pads decoded from
+  the GPIO matrix) plus `SocBus::i2s_ports`/`i2s_capture`/
+  `i2s_tx_take`/`camera_capturing` defaults. `esp-periph` I2S: opt-in
+  raw TX capture (whole DMA frames, 256 KiB ring, off by default so
+  the audio path is untouched) and TX/RX format readout. ESP32-S3:
+  I2S0/I2S1 state (SD signals 25/30, IDF v5.5.5 gpio_sig_map.h),
+  capture in the DMA pump, `camera_capturing` from LCD_CAM. ESP32-P4:
+  UART pad routing (signals 10+3·port, native U0 pads GPIO37/38,
+  baud from the divider at the 20 MHz default source clock) with TX
+  callback + RX delivery, GPSPI2 pin decode (CK/Q/D/CS signals
+  53/54/55/62–67, software CS from GPIO output state) feeding
+  `spi_transfer_pins`, and I2S1 state (SD signal 34) + raw TX capture
+  from the DMA stream. Not modelled: P4 I2S0, P4 I2S1 receiver pump,
+  P4 camera receiver, P4 ADC — the bridge gates those claims at board
+  load with the reason logged. Diffed against pristine + 0001–0009
+  and verified applying there byte-for-byte (2026-12-14); esp-periph
+  149/149 and esp32p4 50/50 lib tests on that stack.
 
 ## What is modelled, what is not
 
