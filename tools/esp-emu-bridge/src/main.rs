@@ -1,25 +1,28 @@
-//! esp-emu-bridge — Phase 1a bridge slice (docs/core-speed-plan.md).
+//! esp-emu-bridge — Phase 1a bridge + DSI slices (docs/core-speed-plan.md).
 //!
 //! A drop-in replacement core process for esp-emu-gui: the GUI
 //! spawns it with the closed core's CLI (`--chip --firmware
 //! --cosim-tcp --control-tcp --net user [--cosim-board]`, see
 //! shim.rs) and it runs the firmware on esp32sim (Track A, pinned
-//! revision, unmodified) behind the frozen cosim/control contract
+//! revision + patches/esp32sim/) behind the frozen cosim/control contract
 //! (docs/protocol-freeze.md).
 //!
-//! Real in this slice:
+//! Real:
 //! - S3/CrowPanel: full boot on esp32sim, LCD_CAM RGB frames tapped
 //!   by the board model and served to the GUI over control-tcp
 //!   `part display render` (dirty band, `ok <hex>`), GT911 touch
 //!   model on I2C fed by `part touch input ...`, `part clock`,
 //!   `part list/state`, guest `reset`, HEX->raw firmware conversion,
 //!   flash/PSRAM sizing, real-time pacing.
-//! - P4/muse: boots on esp32sim to the same DSI-init stall Phase 0
-//!   measured; clock/reset/console work.
+//! - P4/muse + AGC: boot past DSI init on the patched esp32sim
+//!   MIPI-DSI model (patches/esp32sim/); DW-GDMA scanout frames
+//!   stream as cosim DsiEvent format/changed-rows, host generic
+//!   packets as command events.
 //!
-//! Stubbed, honestly (next 1a slices, not faked here):
-//! - No DsiEvent/LcdEvent over cosim-tcp (handshake only): P4
-//!   pixels need the MIPI-DSI DPI model; RGB uses control-tcp.
+//! Stubbed, honestly (not faked here):
+//! - No LcdEvent over cosim-tcp; RGB uses control-tcp. DSI PHY is
+//!   status-bits only, panel replies are zeros, DPI timing paces
+//!   at an assumed 80 MHz pixel clock (see patches/esp32sim/).
 //! - No P4 GT911, no EMAC/networking (`--net user` accepted, logged
 //!   as not bridged), no wasm parts host (Phase 1b; `--cosim-board`
 //!   accepted and logged, board geometry comes from the frames).
@@ -31,7 +34,7 @@ mod shim;
 mod state;
 
 use shim::{Chip, ShimArgs};
-use state::{BridgeState, TouchEvent};
+use state::{BridgeState, DsiQueued, TouchEvent};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -79,6 +82,35 @@ impl esp_soc::BoardModel for CrowPanelBoard {
 
     fn touch(&mut self, x: u16, y: u16, down: bool) {
         self.touch.lock().unwrap().update(x, y, down);
+    }
+}
+
+/// P4 board model: DSI frames from the esp32sim MIPI-DSI model
+/// (DW-GDMA scanout of the guest framebuffer) into the cosim queue.
+/// Touch is the next Phase 1a slice (P4 GT911); no I2C devices yet.
+struct DsiPanelBoard {
+    state: Arc<BridgeState>,
+}
+
+impl esp_soc::BoardModel for DsiPanelBoard {
+    fn name(&self) -> &'static str {
+        "dsi-panel-bridge"
+    }
+    fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
+        self.state.dsi.push(DsiQueued::Frame {
+            width: w,
+            height: h,
+            raw_type,
+            pixels: pixels.to_vec(),
+        });
+        // Also feed the control-tcp render tap (RGB565 only) so
+        // `part display render` works for DSI panels too.
+        if raw_type == 2 {
+            self.state.tap.push_rgb565(w, h, pixels);
+        }
+    }
+    fn display_frames(&self) -> u64 {
+        self.state.dsi.frames.load(Ordering::SeqCst)
     }
 }
 
@@ -147,9 +179,10 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
         });
     }
     {
+        let state = state.clone();
         let addr = cfg.cosim_addr.clone();
         std::thread::spawn(move || {
-            if let Err(e) = cosim::serve(&addr) {
+            if let Err(e) = cosim::serve(&addr, state) {
                 eprintln!("[bridge] cosim-tcp failed: {e}");
                 std::process::exit(1);
             }
@@ -193,7 +226,9 @@ fn run_p4(
             [0x30, 0xed, 0xa0, 0x00, 0x11, 0x22],
             flash_mb << 20,
         );
-        m.bus.board = Box::new(esp_soc::NoBoard);
+        m.bus.board = Box::new(DsiPanelBoard {
+            state: state.clone(),
+        });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
         run_machine(m, cfg, state)
@@ -202,7 +237,9 @@ fn run_p4(
             [0x30, 0xed, 0xa0, 0x00, 0x11, 0x22],
             flash_mb << 20,
         );
-        m.bus.board = Box::new(esp_soc::NoBoard);
+        m.bus.board = Box::new(DsiPanelBoard {
+            state: state.clone(),
+        });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
         run_machine(m, cfg, state)
@@ -281,9 +318,13 @@ fn run_machine<S: esp_soc::Soc>(
             eprintln!("[bridge] guest reset requested over control-tcp");
             m.reboot();
             state.tap.reset();
+            state.dsi.reset();
         }
 
         let stop = m.run(2_000_000);
+        for (dt, data) in m.bus.dsi_commands() {
+            state.dsi.push(DsiQueued::Command { dt, data });
+        }
         state
             .clock_ms
             .store((m.seconds() * 1000.0) as u64, Ordering::SeqCst);
@@ -296,6 +337,7 @@ fn run_machine<S: esp_soc::Soc>(
                 );
                 m.reboot();
                 state.tap.reset();
+                state.dsi.reset();
             }
             other => {
                 eprintln!(
@@ -310,6 +352,7 @@ fn run_machine<S: esp_soc::Soc>(
                         eprintln!("[bridge] guest reset after stop; rebooting");
                         m.reboot();
                         state.tap.reset();
+                        state.dsi.reset();
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -321,11 +364,13 @@ fn run_machine<S: esp_soc::Soc>(
             last_log = Instant::now();
             let wall = t0.elapsed().as_secs_f64();
             eprintln!(
-                "[bridge] guest {:.3}s / wall {:.1}s = {:.3}x, lcd frames {}, insns {}",
+                "[bridge] guest {:.3}s / wall {:.1}s = {:.3}x, lcd frames {}, dsi frames {}, dsi cmds {}, insns {}",
                 m.seconds(),
                 wall,
                 m.seconds() / wall,
                 state.tap.frames.load(Ordering::SeqCst),
+                state.dsi.frames.load(Ordering::SeqCst),
+                state.dsi.commands.load(Ordering::SeqCst),
                 m.insns(),
             );
         }

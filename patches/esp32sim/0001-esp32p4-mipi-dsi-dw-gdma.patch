@@ -1,0 +1,665 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index 2663f76..6b17c45 100644
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -73,6 +73,33 @@ pub trait BoardModel {
+     fn camera_preview(&self, _w: u32, _h: u32) -> Option<Vec<u8>> { None }
+     /// A complete frame from the LCD_CAM RGB interface (RGB565 little-endian, `w`x`h`).
+     fn lcd_frame(&mut self, _w: u32, _h: u32, _rgb565: &[u8]) {}
++    /// A complete frame from the MIPI-DSI DPI stream: `pixels` is the guest frame
++    /// buffer's own bytes, `raw_type` the bridge input format (0 = RGB888,
++    /// 2 = RGB565, 12 = GRAY8; IDF mipi_dsi_brg_ll.h). The default converts to
++    /// RGB565 and forwards to `lcd_frame`, so existing boards show DSI panels;
++    /// a board that needs the exact bytes overrides this.
++    fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
++        match raw_type {
++            2 => self.lcd_frame(w, h, pixels),
++            0 => {
++                let mut out = Vec::with_capacity((w * h * 2) as usize);
++                for px in pixels.as_chunks::<3>().0 {
++                    let v = ((px[0] as u16 >> 3) << 11) | ((px[1] as u16 >> 2) << 5) | (px[2] as u16 >> 3);
++                    out.extend_from_slice(&v.to_le_bytes());
++                }
++                self.lcd_frame(w, h, &out);
++            }
++            12 => {
++                let mut out = Vec::with_capacity((w * h * 2) as usize);
++                for &g in pixels {
++                    let v = ((g as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (g as u16 >> 3);
++                    out.extend_from_slice(&v.to_le_bytes());
++                }
++                self.lcd_frame(w, h, &out);
++            }
++            _ => {}
++        }
++    }
+     /// The board's display for the UI/PNG: (width, height, RGB565 pixels, change counter).
+     fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
+     /// Panels besides `display()`: a bare board can carry several at once and the page lays them
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index 7fb2f40..315d3b5 100644
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -242,6 +242,10 @@ pub trait SocBus: Bus {
+     fn has_touch_pad(&self, _pin: u8) -> bool { false }
+     /// Deliver host touch at the bus's current time horizon.
+     fn touch_input(&mut self, x: u16, y: u16, down: bool) { self.board().touch(x, y, down); }
++    /// Drain MIPI-DSI host generic packets the guest has sent since the last call:
++    /// (data type, payload). Chips without a DSI host return none. Frames arrive
++    /// separately through `BoardModel::dsi_frame`.
++    fn dsi_commands(&mut self) -> Vec<(u8, Vec<u8>)> { Vec::new() }
+     /// Deliver one of several host contacts (`BoardModel::touch_contact`); contact 0 is `touch_input`.
+     fn touch_contact_input(&mut self, id: u8, x: u16, y: u16, down: bool) { if id == 0 { self.touch_input(x, y, down); } }
+     fn gpio_input(&self) -> u64;
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 70672b1..c891ef4 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -590,6 +590,95 @@ impl SocBus {
+         if before != self.periph.pcnt.irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x500c9); self.irq_dirty = true; }
+     }
+ 
++    /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
++    /// period: a started channel's block completes when its due cycle arrives, the
++    /// bytes are gathered from guest memory into the bridge assembler, the channel
++    /// raises BLOCK_TFR_DONE | DMA_TFR_DONE (dw_gdma_ll.h channel events) and
++    /// disables itself, as the DPI driver's ISR expects (it re-arms the next frame).
++    /// A block whose destination is not the bridge window, or whose LLI is invalid,
++    /// completes with the matching error event instead. Frames the assembler
++    /// completes go to the board model.
++    fn dw_gdma_pump(&mut self) {
++        use esp_periph::sdmmc::SdmmcMemory;
++        for ch in 0..4 {
++            let c = self.periph.dw_gdma.ch[ch];
++            if !c.enabled || !c.started { continue; }
++            if c.due == 0 {
++                // First sight of this enable: pace from now, in the
++                // device's own cycle count (its deadline uses the same).
++                self.periph.dw_gdma.ch[ch].due =
++                    self.periph.dw_gdma.cycles + self.periph.dsi.frame_period_cycles();
++                continue;
++            }
++            if self.periph.dw_gdma.cycles < c.due { continue; }
++            self.periph.dw_gdma.ch[ch].started = false;
++            self.periph.dw_gdma.ch[ch].due = 0;
++            self.periph.dw_gdma.ch[ch].enabled = false;
++            let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
++            let word = |mem: &mut DmaView, a: u32| -> Option<u32> {
++                let mut b = [0u8; 4];
++                mem.read(a, &mut b).ok().map(|_| u32::from_le_bytes(b))
++            };
++            // LLI (64 B): sar, sar_hi, dar, dar_hi, block_ts, reserved, llp, llp_hi,
++            // ctl0, ctl1 (dw_gdma_ll.h dw_gdma_link_list_item_t). Shadow-register
++            // transfers (llp == 0) read the channel registers instead.
++            let (sar, dar, block_ts, ctl0, ctl1) = if c.llp != 0 {
++                let mut f = |o: u32| word(&mut mem, c.llp + o);
++                match (f(0), f(8), f(16), f(32), f(36)) {
++                    (Some(a), Some(d), Some(t), Some(c0), Some(c1)) => (a, d, t, c0, c1),
++                    _ => {
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 9; // LLI_RD_DEC_ERR
++                        self.irq_dirty = true;
++                        continue;
++                    }
++                }
++            } else {
++                let g = &self.periph.dw_gdma;
++                (g.channel_reg(ch, 0x00), g.channel_reg(ch, 0x08), g.channel_reg(ch, 0x10),
++                 g.channel_reg(ch, 0x18), g.channel_reg(ch, 0x1c))
++            };
++            let valid = ctl1 >> 31 & 1 != 0;
++            if c.llp != 0 && !valid {
++                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 13; // SHADOWREG_OR_LLI_INVALID_ERR
++                self.irq_dirty = true;
++                continue;
++            }
++            if dar != crate::dsi::BRG_MEM_BASE {
++                if self.periph.dw_gdma.log {
++                    eprintln!("[dwgdma] ch{ch} dst {dar:#010x} is not the DSI bridge window; not modelled");
++                }
++                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 6; // DST_DEC_ERR
++                self.irq_dirty = true;
++                continue;
++            }
++            // block_ts is items-1; item width from ctl0 src_tr_width[10:8] (3 = 64-bit).
++            let width = 1usize << ((ctl0 >> 8) & 7);
++            let bytes = (block_ts as usize + 1) * width;
++            if bytes > 16 * 1024 * 1024 {
++                // Guest-programmed size beyond any panel frame: error, never allocate it.
++                self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
++                self.irq_dirty = true;
++                continue;
++            }
++            let mut data = vec![0u8; bytes];
++            match mem.read(sar, &mut data) {
++                Ok(()) => {
++                    if self.periph.dw_gdma.log {
++                        eprintln!("[dwgdma] ch{ch} {bytes} bytes {sar:#010x} -> bridge");
++                    }
++                    self.periph.dsi.scanout(&data);
++                    self.periph.dw_gdma.ch[ch].int_raw |= (1 << 0) | (1 << 1);
++                }
++                Err(_) => { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; } // SRC_DEC_ERR
++            }
++            self.irq_dirty = true;
++        }
++        let frames = std::mem::take(&mut self.periph.dsi.frames);
++        for f in frames {
++            self.board.dsi_frame(f.width, f.height, f.raw_type, &f.pixels);
++        }
++    }
++
+     fn devices(&mut self, cycles: u32) {
+         if self.periph.spi_exec { self.run_spi(); }
+         // board time first, its input edges after the peripherals (as the S3 bus does)
+@@ -602,6 +691,7 @@ impl SocBus {
+         if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
+         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
+         if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }
++        self.dw_gdma_pump();
+         if self.periph.usb_otg.pending() { self.run_usb(); }
+         if self.periph.sdmmc.timed { self.sd_time(); }
+     }
+diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
+new file mode 100644
+index 0000000..43e8159
+--- /dev/null
++++ b/esp32p4/src/dsi.rs
+@@ -0,0 +1,418 @@
++//! ESP32-P4 MIPI-DSI host + bridge (0x500A0000, bridge at +0x800) and the DW-GDMA
++//! (0x50081000) that feeds the bridge's pixel FIFO from PSRAM.
++//!
++//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! components/soc/esp32p4/register/hw_ver3/soc/{mipi_dsi_host,mipi_dsi_bridge,dw_gdma}_struct.h
++//! and the HAL headers esp_hal_lcd/esp32p4/include/hal/mipi_dsi_{host,brg,phy}_ll.h and
++//! esp_hal_dma/esp32p4/include/hal/dw_gdma_ll.h; the driver flow (PHY bring-up poll,
++//! DBI generic packets, DPI panel DMA re-arm in the transfer-done ISR) is
++//! components/esp_lcd/dsi/{esp_lcd_mipi_dsi_bus,esp_lcd_panel_dpi}.c.
++//!
++//! Modelled: PHY status (PLL lock + lane stop states once the PHY is powered), the
++//! generic command interface as a sink (packets recorded, read requests answered with
++//! zeros, as a panel that never replies), DPI timing/format capture from the bridge
++//! registers, bridge vsync/underrun interrupt bits, and DW-GDMA linked-list block
++//! transfers into the bridge memory window (0x50105000) assembled into whole frames
++//! for the board model. Not modelled: the D-PHY itself (lane signalling, ULPS, escape
++//! triggers), panel command semantics, tearing/vsync phase fidelity, and DW-GDMA
++//! transfers to anywhere but the bridge window (logged, completed with an error bit).
++
++use emu_core::ClockDomain;
++use esp_periph::{Device, RegRam, WriteEffect};
++
++/// Bridge pixel FIFO window the DW-GDMA writes (IDF reg_base.h MIPI_DSI_BRG_MEM_BASE).
++pub const BRG_MEM_BASE: u32 = 0x5010_5000;
++
++/// One generic-interface packet the firmware sent the panel (DCS/generic write or read).
++#[derive(Clone, Debug)]
++pub struct DsiCommand {
++    pub dt: u8,
++    pub vc: u8,
++    pub data: Vec<u8>,
++}
++
++/// A whole frame scanned out of guest memory by the DW-GDMA.
++#[derive(Clone, Debug)]
++pub struct DsiFrame {
++    pub width: u32,
++    pub height: u32,
++    /// Bridge pixel_type raw_type/dpi_type as programmed (see `Dsi::pixel_type`).
++    pub raw_type: u32,
++    pub dpi_type: u32,
++    pub pixels: Vec<u8>,
++}
++
++impl DsiFrame {
++    /// Bytes per pixel for the formats this model carries (RGB565, RGB888/BGR888).
++    pub fn bpp(&self) -> usize {
++        // brg_ll input color format: raw_type 0 = RGB888, 2 = RGB565, 12 = GRAY8.
++        match self.raw_type { 0 => 3, 12 => 1, _ => 2 }
++    }
++}
++
++/// The DSI host (DWC register map, +0x000) and Espressif bridge (+0x800) as one device.
++pub struct Dsi {
++    ram: RegRam,
++    pub log: bool,
++    /// Generic packets sent, oldest first, capped (panel attach replay).
++    pub commands: Vec<DsiCommand>,
++    payload_fifo: Vec<u32>,
++    /// Frames completed by scanout, waiting for the bus to hand to the board.
++    pub frames: Vec<DsiFrame>,
++    pub frames_total: u64,
++    /// Bridge interrupt raw bits: bit0 underrun, bit1 vsync.
++    int_raw: u32,
++    /// Host interrupt status (INT_ST0/1), never raised by this model.
++    host_int: [u32; 2],
++    /// Pixel bytes accumulated toward the current frame.
++    accum: Vec<u8>,
++    cycles: u64,
++    next_vsync: Option<u64>,
++}
++
++impl Default for Dsi {
++    fn default() -> Self { Self::new() }
++}
++
++impl Dsi {
++    pub fn new() -> Self {
++        Dsi { ram: RegRam::new(), log: false, commands: Vec::new(), payload_fifo: Vec::new(),
++              frames: Vec::new(), frames_total: 0, int_raw: 0, host_int: [0; 2],
++              accum: Vec::new(), cycles: 0, next_vsync: None }
++    }
++
++    fn reg(&self, off: u32) -> u32 { self.ram.read(off) }
++
++    /// DPI geometry from the bridge: dpi_h_cfg0 hdisp[27:16], dpi_v_cfg0 vdisp[27:16]
++    /// (mipi_dsi_bridge_struct.h); totals in the low halves.
++    pub fn geometry(&self) -> (u32, u32) {
++        let h = self.reg(0x838);
++        let v = self.reg(0x830);
++        ((h >> 16) & 0xfff, (v >> 16) & 0xfff)
++    }
++    fn totals(&self) -> (u32, u32) {
++        (self.reg(0x838) & 0xfff, self.reg(0x830) & 0xfff)
++    }
++    /// pixel_type (+0x818): raw_type[3:0], dpi_config[5:4], data_in_type[6], dpi_type[10:7].
++    pub fn pixel_type(&self) -> (u32, u32) {
++        let v = self.reg(0x818);
++        (v & 0xf, (v >> 7) & 0xf)
++    }
++    pub fn dpi_enabled(&self) -> bool {
++        // bridge en.dsi_en (+0x804 bit0) and dpi_misc_config.dpi_en (+0x840 bit0)
++        self.reg(0x804) & 1 != 0 && self.reg(0x840) & 1 != 0
++    }
++    /// Frame period in CPU cycles at an assumed 80 MHz DPI pixel clock. The DPI clock
++    /// divider lives in HP_SYS_CLKRST, which this model does not decode; 80 MHz gives
++    /// ~57 Hz for 1280x800 with typical porches, close to the panel's refresh. Pacing
++    /// only: pixel content and frame counts do not depend on it.
++    pub fn frame_period_cycles(&self) -> u64 {
++        let (ht, vt) = self.totals();
++        let (w, h) = self.geometry();
++        let ht = if ht > w { ht } else { w + 160 };
++        let vt = if vt > h { vt } else { h + 40 };
++        let px = ht as u64 * vt as u64;
++        // CPU 360 MHz / DPI 80 MHz = 4.5 cycles per pixel clock.
++        (px * 9 / 2).max(360_000)
++    }
++
++    /// DW-GDMA delivered `bytes` into the bridge window: accumulate toward a frame.
++    /// A frame completes at width*height*bpp; surplus starts the next frame.
++    pub fn scanout(&mut self, bytes: &[u8]) {
++        let (w, h) = self.geometry();
++        if w == 0 || h == 0 {
++            if self.log { eprintln!("[dsi] scanout {} bytes before DPI geometry set; dropped", bytes.len()); }
++            return;
++        }
++        let (raw_type, dpi_type) = self.pixel_type();
++        let bpp = match raw_type { 0 => 3, 12 => 1, _ => 2 };
++        let frame_bytes = w as usize * h as usize * bpp;
++        self.accum.extend_from_slice(bytes);
++        while self.accum.len() >= frame_bytes {
++            let pixels: Vec<u8> = self.accum.drain(..frame_bytes).collect();
++            self.frames_total += 1;
++            if self.log {
++                eprintln!("[dsi] frame {} {}x{} raw_type={} dpi_type={} nonzero={}",
++                          self.frames_total, w, h, raw_type, dpi_type,
++                          pixels.iter().filter(|&&b| b != 0).count());
++            }
++            self.frames.push(DsiFrame { width: w, height: h, raw_type, dpi_type, pixels });
++            self.int_raw |= 1 << 1; // vsync
++        }
++    }
++
++    fn phy_status(&self) -> u32 {
++        // PHY_RSTZ (+0xA0): phy_shutdownz bit0, phy_rstz bit1, phy_enableclk bit2.
++        // Once powered, the PLL locks and every lane sits in stop state between
++        // transmissions: phy_lock(0), stopstateclklane(2), ulpsactivenotclk(3),
++        // stopstate0lane(4), ulpsactivenot0lane(5), stopstate1lane(7),
++        // ulpsactivenot1lane(8) (mipi_dsi_host_struct.h phy_status).
++        if self.reg(0xa0) & 1 == 0 { 0 } else { 0b1_1011_1101 }
++    }
++
++    fn cmd_pkt_status(&self) -> u32 {
++        // The generic interface here drains instantly: command and write FIFOs
++        // empty, read FIFO empty (reads answered with zeros on demand), never busy.
++        CMD_PKT_IDLE
++    }
++}
++
++// cmd_pkt_status bit positions (mipi_dsi_host_struct.h): gen_cmd_empty 0,
++// gen_cmd_full 1, gen_pld_w_empty 2, gen_pld_w_full 3, gen_pld_r_empty 4,
++// gen_pld_r_full 5, gen_rd_cmd_busy 6, gen_buff_cmd_empty 16,
++// gen_buff_cmd_full 17, gen_buff_pld_empty 18, gen_buff_pld_full 19.
++// Idle = every empty bit set, no full/busy bit.
++const CMD_PKT_IDLE: u32 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 16) | (1 << 18);
++
++impl Device for Dsi {
++    fn read(&mut self, off: u32) -> u32 {
++        let v = match off {
++            0x000 => 0x3134_312a, // VERSION (SVD reset value)
++            0x0b0 => self.phy_status(),
++            0x074 => self.cmd_pkt_status(),
++            0x070 => 0, // GEN_PLD_DATA read FIFO: zeros (panel never replies)
++            0x0bc => self.host_int[0],
++            0x0c0 => self.host_int[1],
++            // bridge int_raw +0x854, int_st +0x858 (raw & ena +0x84c)
++            0x854 => self.int_raw,
++            0x858 => self.int_raw & self.reg(0x84c),
++            0x814 => 0, // fifo_flow_status: no credit exhaustion
++            _ => self.reg(off),
++        };
++        if self.log { eprintln!("[dsi] R +{off:#05x} -> {v:#010x}"); }
++        v
++    }
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        if self.log { eprintln!("[dsi] W +{off:#05x} <- {v:#010x}"); }
++        match off {
++            0x070 => { self.payload_fifo.push(v); } // GEN_PLD_DATA
++            0x06c => {
++                // GEN_HDR: dt[5:0], vc[7:6], ls_byte[15:8], ms_byte[23:16].
++                let dt = (v & 0x3f) as u8;
++                let vc = ((v >> 6) & 3) as u8;
++                let ls = (v >> 8) as u8;
++                let ms = (v >> 16) as u8;
++                let long = matches!(dt, 0x39 | 0x29);
++                let data = if long {
++                    let n = ls as usize | (ms as usize) << 8;
++                    let mut d = Vec::with_capacity(n);
++                    for word in self.payload_fifo.drain(..) { d.extend_from_slice(&word.to_le_bytes()); }
++                    d.truncate(n);
++                    d
++                } else {
++                    self.payload_fifo.clear();
++                    vec![ls, ms]
++                };
++                if self.log { eprintln!("[dsi] gen packet dt={dt:#04x} vc={vc} data={data:02x?}"); }
++                self.commands.push(DsiCommand { dt, vc, data });
++                if self.commands.len() > 512 { self.commands.remove(0); }
++            }
++            0x850 => { self.int_raw &= !v; } // bridge int_clr
++            0x0c4 | 0x0c8 => {} // INT_MSK0/1: stored in RAM below, read back as written
++            _ => {}
++        }
++        self.ram.write(off, v);
++        if off == 0x840 && v & 1 != 0 && self.next_vsync.is_none() {
++            self.next_vsync = Some(self.cycles + self.frame_period_cycles());
++        }
++        WriteEffect::NONE
++    }
++    fn irq_sources(&self) -> u64 {
++        // Table order: [DSI_BRIDGE(86), DSI_HOST(88)].
++        let brg = self.int_raw & self.reg(0x84c) != 0;
++        let host = (self.host_int[0] & !self.reg(0xc4)) | (self.host_int[1] & !self.reg(0xc8)) != 0;
++        (brg as u64) | (host as u64) << 1
++    }
++    fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Cpu) }
++    fn tick(&mut self, ticks: u64) {
++        self.cycles += ticks;
++        if let Some(due) = self.next_vsync {
++            if self.cycles >= due {
++                if self.dpi_enabled() {
++                    self.int_raw |= 1 << 1;
++                    self.next_vsync = Some(due + self.frame_period_cycles());
++                } else {
++                    self.next_vsync = None;
++                }
++            }
++        }
++    }
++    fn has_deadline(&self) -> bool { true }
++    fn next_deadline(&self) -> Option<u64> {
++        self.next_vsync.map(|d| d.saturating_sub(self.cycles).max(1))
++    }
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++/// One DW-GDMA channel's programmed state.
++#[derive(Clone, Copy, Default)]
++pub struct DwChannel {
++    pub enabled: bool,
++    /// Guest address of the current link-list item (0 = none / shadow registers).
++    pub llp: u32,
++    pub int_raw: u32,
++    /// CPU cycle at which the current block may complete (frame pacing).
++    pub due: u64,
++    pub started: bool,
++}
++
++/// DW-GDMA (DesignWare AXI DMA) at 0x50081000: global regs + 4 channels at +0x100,
++/// stride 0x100 (dw_gdma_struct.h). Only linked-list transfers into the bridge
++/// window are executed (by the bus, which owns memory); other destinations complete
++/// with a destination decode error, logged.
++pub struct DwGdma {
++    ram: RegRam,
++    pub log: bool,
++    pub ch: [DwChannel; 4],
++    pub cycles: u64,
++}
++
++impl Default for DwGdma {
++    fn default() -> Self { Self::new() }
++}
++
++impl DwGdma {
++    pub fn new() -> Self { DwGdma { ram: RegRam::new(), log: false, ch: [DwChannel::default(); 4], cycles: 0 } }
++    pub fn reg(&self, off: u32) -> u32 { self.ram.read(off) }
++    pub fn channel_reg(&self, ch: usize, off: u32) -> u32 { self.reg(0x100 + ch as u32 * 0x100 + off) }
++
++    /// Channel enable write (CHEN0 +0x18: EN[3:0], EN_WE[11:8]; CHEN1 +0x1c suspend).
++    fn chen_write(&mut self, v: u32) {
++        for (i, c) in self.ch.iter_mut().enumerate() {
++            if v >> (8 + i) & 1 != 0 {
++                let en = v >> i & 1 != 0;
++                if en && !c.enabled { c.started = true; }
++                c.enabled = en;
++                if self.log { eprintln!("[dwgdma] ch{i} enable={en} llp={:#010x}", c.llp); }
++            }
++        }
++    }
++}
++
++impl Device for DwGdma {
++    fn read(&mut self, off: u32) -> u32 {
++        let v = match off {
++            0x000 => 0x4457_444d, // ID0 placeholder "DWDM" (not read by IDF driver)
++            0x008 => 0x3132_330a, // COMPVER0 placeholder
++            0x010 => self.reg(off), // CFG0 dmac_en/int_en read back
++            0x018 => self.ch.iter().enumerate().fold(0, |a, (i, c)| a | (c.enabled as u32) << i),
++            0x030 => self.ch.iter().enumerate().fold(0, |a, (i, c)| {
++                // INTSTATUS0: per-channel pending in low bits (driver polls channel regs)
++                a | ((c.int_raw != 0) as u32) << i
++            }),
++            0x058 => 0, // RESET0.dmac_rst self-clears
++            _ if (0x100..0x500).contains(&off) => {
++                let (ch, o) = (((off - 0x100) / 0x100) as usize, (off - 0x100) % 0x100);
++                match o {
++                    0x28 => self.ch[ch].llp | (self.reg(off) & 1), // LLP0: loc0[31:6] + lms[0]
++                    0x88 => self.ch[ch].int_raw, // INTSTATUS0 (channel)
++                    0x8c => 0,
++                    _ => self.reg(off),
++                }
++            }
++            _ => self.reg(off),
++        };
++        if self.log { eprintln!("[dwgdma] R +{off:#05x} -> {v:#010x}"); }
++        v
++    }
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        if self.log { eprintln!("[dwgdma] W +{off:#05x} <- {v:#010x}"); }
++        match off {
++            0x018 => self.chen_write(v),
++            0x058 => { /* reset: self-clears, state kept (driver resets before use) */ }
++            _ if (0x100..0x500).contains(&off) => {
++                let (ch, o) = (((off - 0x100) / 0x100) as usize, (off - 0x100) % 0x100);
++                match o {
++                    0x28 => { self.ch[ch].llp = v & !0x3f; } // loc0 is addr>>6 at bits 31:6
++                    0x98 => { self.ch[ch].int_raw &= !v; } // INTCLEAR0
++                    0x9c => {}
++                    _ => {}
++                }
++                self.ram.write(off, v);
++            }
++            _ => { self.ram.write(off, v); }
++        }
++        WriteEffect::NONE
++    }
++    fn irq_sources(&self) -> u64 {
++        // One source (DW_GDMA, 24): asserted while any channel has an unmasked event.
++        // Channel INTSTATUS_ENABLE0 at +0x80, INTSIGNAL_ENABLE0 at +0x90.
++        let any = self.ch.iter().enumerate().any(|(i, c)| {
++            c.int_raw & self.channel_reg(i, 0x80) & self.channel_reg(i, 0x90) != 0
++        });
++        any as u64
++    }
++    fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Cpu) }
++    fn tick(&mut self, ticks: u64) { self.cycles += ticks; }
++    fn has_deadline(&self) -> bool { true }
++    fn next_deadline(&self) -> Option<u64> {
++        self.ch.iter().filter(|c| c.enabled && c.started)
++            .map(|c| c.due.saturating_sub(self.cycles).max(1)).min()
++    }
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn phy_status_locked_and_stopped_once_powered() {
++        let mut d = Dsi::new();
++        assert_eq!(d.read(0xb0), 0);
++        d.write(0xa0, 1); // phy_shutdownz
++        let s = d.read(0xb0);
++        assert_eq!(s & 1, 1, "phy_lock");
++        assert_eq!(s & (1 << 2), 1 << 2, "clock lane stop");
++        assert_eq!(s & (1 << 4), 1 << 4, "lane0 stop");
++        assert_eq!(s & (1 << 7), 1 << 7, "lane1 stop");
++    }
++
++    #[test]
++    fn generic_long_write_recorded_and_fifos_idle() {
++        let mut d = Dsi::new();
++        assert_eq!(d.read(0x74) & 1, 1, "gen_cmd_empty");
++        d.write(0x70, 0x4433_2211);
++        d.write(0x70, 0x0000_0066);
++        d.write(0x6c, (5 << 8) | 0x39); // long write, 5 payload bytes
++        assert_eq!(d.commands.len(), 1);
++        assert_eq!(d.commands[0].dt, 0x39);
++        assert_eq!(d.commands[0].data, [0x11, 0x22, 0x33, 0x44, 0x66]);
++        // short write: command + parameter in header bytes
++        d.write(0x6c, (0x01 << 16) | (0x11 << 8) | 0x15);
++        assert_eq!(d.commands[1].data, [0x11, 0x01]);
++    }
++
++    #[test]
++    fn scanout_assembles_frames_from_bridge_geometry() {
++        let mut d = Dsi::new();
++        d.write(0x838, (4 << 16) | 6); // hdisp 4, htotal 6
++        d.write(0x830, (2 << 16) | 3); // vdisp 2, vtotal 3
++        d.write(0x818, 2); // raw_type RGB565
++        assert_eq!(d.geometry(), (4, 2));
++        d.scanout(&[0xaa; 10]);
++        assert!(d.frames.is_empty());
++        d.scanout(&[0xbb; 22]); // completes frame 1 (16 B) + frame 2
++        assert_eq!(d.frames.len(), 2);
++        assert_eq!(d.frames[0].pixels.len(), 16);
++        assert_eq!(d.frames_total, 2);
++        assert_eq!(d.read(0x854) & 2, 2, "vsync raw");
++        d.write(0x850, 2);
++        assert_eq!(d.read(0x854) & 2, 0, "vsync cleared");
++    }
++
++    #[test]
++    fn dw_gdma_chen_and_llp() {
++        let mut g = DwGdma::new();
++        g.write(0x128, 0x4ff0_1000 | 1); // ch0 LLP0: loc0[31:6] = addr>>6, lms bit0
++        assert_eq!(g.ch[0].llp, 0x4ff0_1000);
++        g.write(0x18, 0x101); // EN_WE + EN ch0
++        assert!(g.ch[0].enabled && g.ch[0].started);
++        assert_eq!(g.read(0x18) & 1, 1);
++        g.ch[0].int_raw = 0b11;
++        g.write(0x198, 0b01); // INTCLEAR0
++        assert_eq!(g.ch[0].int_raw, 0b10);
++        g.write(0x18, 0x100); // disable
++        assert!(!g.ch[0].enabled);
++    }
++}
+diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
+index 23e71d9..cb3660a 100644
+--- a/esp32p4/src/lib.rs
++++ b/esp32p4/src/lib.rs
+@@ -13,6 +13,7 @@
+ pub mod board;
+ pub mod bus;
+ pub mod coproc;
++pub mod dsi;
+ pub mod periph;
+ pub mod soc;
+ 
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index f226f46..1f8fba2 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -48,6 +48,11 @@ pub mod src {
+     pub const FROM_CPU0: usize = 79;
+     /// ETS_USB_OTG_INTR_SOURCE: the high-speed USB-OTG core
+     pub const USB_OTG: usize = 93;
++    /// ETS_DW_GDMA_INTR_SOURCE, ETS_MIPI_DSI_BRG_INTR_SOURCE, ETS_MIPI_DSI_INTR_SOURCE
++    /// (IDF soc/interrupts.h numbering).
++    pub const DW_GDMA: usize = 24;
++    pub const DSI_BRIDGE: usize = 86;
++    pub const DSI_HOST: usize = 88;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -56,7 +61,7 @@ pub mod src {
+             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", _ => "?",
+         }
+     }
+ }
+@@ -563,6 +568,10 @@ pub struct Peripherals {
+     pub axi_dma: AxiDma,
+     /// AHB-GDMA: the I2S controllers' DMA
+     pub ahb_dma: AhbDma,
++    /// MIPI-DSI host + bridge (0x500A0000): `crate::dsi::Dsi`
++    pub dsi: crate::dsi::Dsi,
++    /// DW-GDMA (0x50081000): feeds the DSI bridge from PSRAM
++    pub dw_gdma: crate::dsi::DwGdma,
+     /// I2S1 (0x500C7000), the BSP's codec port (CONFIG_BSP_I2S_NUM 1): the shared model in the
+     /// P4/S31 field layout (IDF v5.5.4 register/hw_ver3/soc/i2s_reg.h: TX_CONF1 BITS_MOD 18:14,
+     /// TX_CONF MONO bit 6), its TX clock from HP_SYS_CLKRST (`i2s1_clock`). RX's clock is not read.
+@@ -603,6 +612,8 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+     0x20811 "CLIC_OTHER_CTRL" alias (clic) delta 0x11000 => [];
+     0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
+     0x3ff10 "CACHE" (cache) => [];
++    0x50081 "DW_GDMA" (dw_gdma) => [src::DW_GDMA];
++    0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
+     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
+     0x50085 "AHB_DMA" (ahb_dma) => [src::AHB_DMA_OUT_CH0, src::AHB_DMA_OUT_CH0 + 1, src::AHB_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
+                                     src::AHB_DMA_IN_CH0, src::AHB_DMA_IN_CH0 + 1, src::AHB_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
+@@ -682,7 +693,7 @@ impl Peripherals {
+             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+-            spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
++            dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+     }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 934fbbc..6c45f44 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -294,6 +294,9 @@ impl esp_soc::SocBus for SocBus {
+     fn take_gpio_events(&mut self) -> Vec<(u64, u8, bool)> { self.gpio_events.as_mut().map(std::mem::take).unwrap_or_default() }
+     fn gpio_input(&self) -> u64 { self.periph.gpio.g.input }
+     fn board(&mut self) -> &mut dyn BoardModel { &mut *self.board }
++    fn dsi_commands(&mut self) -> Vec<(u8, Vec<u8>)> {
++        std::mem::take(&mut self.periph.dsi.commands).into_iter().map(|c| (c.dt, c.data)).collect()
++    }
+     fn board_ref(&self) -> &dyn BoardModel { &*self.board }
+     fn audio(&self) -> (&[i16], u32) { (&self.periph.i2s1.pcm, self.periph.i2s1.sample_rate) }
+     fn audio_frames(&self) -> u64 { self.periph.i2s1.frames_out }

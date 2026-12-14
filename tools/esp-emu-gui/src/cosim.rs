@@ -587,7 +587,15 @@ pub fn run_cosim(
                         // Publish on completion (all rows covered),
                         // not on next-frame arrival (audit M2).
                         for frame in assembler.apply_rows(r.frame, r.y, r.rows, &r.pixels) {
-                            publish_frame(&shared, &stats, frame, true);
+                            // A frame completing after `stop` is set (event
+                            // loop exited, main joining this thread) can
+                            // never be presented or coalesced; publish it
+                            // for the exit screenshot without counting it,
+                            // same rule as the session-end flush below.
+                            // Counting it broke presents+coalesced==received
+                            // by the frames in the 500 ms read-timeout window
+                            // (Phase 1a DSI live runs: 1-2 frames at 2 fps).
+                            publish_frame(&shared, &stats, frame, !stop.load(Ordering::SeqCst));
                             let _ = proxy.send_event(());
                         }
                     }
