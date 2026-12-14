@@ -1,0 +1,725 @@
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -436,6 +436,15 @@
+ 
+     /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
+     /// BSP bus), bus 1 on I2C0.
++    /// Attach the host-side virtual network to the Ethernet MAC
++    /// (`crate::emac`): DHCP/ARP/ICMP/DNS on 10.0.2.0/24, plus
++    /// user-mode NAT when the network carries one. Survives a guest
++    /// reset. Without this the MAC answers MDIO and drops TX.
++    pub fn attach_ethernet(&mut self, net: esp_soc::net::VirtualNet) {
++        self.periph.emac.net = Some(net);
++        self.refresh_tick_budget();
++    }
++
+     pub fn attach_board_devices(&mut self) {
+         self.uart_pins = self.board.uses_uart_pins();
+         for (bus, address, device) in self.board.i2c_devices() {
+@@ -782,6 +791,151 @@
+         }
+     }
+ 
++    /// Ethernet MAC DMA (`crate::emac`): walk the TX descriptor ring
++    /// into the attached virtual network, deliver queued RX frames
++    /// into the RX ring, and poll the network (NAT inbound) at most
++    /// every millisecond of guest time. Descriptor layout is IDF
++    /// v5.5.5 `hal/emac_hal.h`: word0 status/control (Own bit 31),
++    /// word1 buffer size (12:0) + chained/end-of-ring, word2 buffer
++    /// address, word3 next descriptor (chained) or second buffer.
++    /// Guards mirror the DW-GDMA pump: bounded descriptors and frame
++    /// size, guest-programmed values error-complete, never panic.
++    fn emac_pump(&mut self) {
++        use crate::emac::dma_status as st;
++        use esp_periph::sdmmc::SdmmcMemory;
++        let e = &self.periph.emac;
++        if e.net.is_none() && !e.tx_wake && !e.rx_wake { return; }
++        let now_us = self.cycles * 1_000_000 / crate::periph::CPU_HZ;
++        // Inbound from the network (NAT replies, forwarded SYNs).
++        if self.periph.emac.net.is_some() && now_us >= self.periph.emac.next_poll_us {
++            self.periph.emac.next_poll_us = now_us + 1_000;
++            let frames = self.periph.emac.net.as_mut().map(|n| n.poll(now_us)).unwrap_or_default();
++            for f in frames {
++                if self.periph.emac.rx_accept(&f) { self.periph.emac.queue_rx(f); }
++                else { self.periph.emac.rx_dropped += 1; }
++            }
++        }
++        let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
++        let word = |mem: &mut DmaView, a: u32| -> Option<u32> {
++            let mut b = [0u8; 4];
++            mem.read(a, &mut b).ok().map(|_| u32::from_le_bytes(b))
++        };
++        // Next descriptor: chained word3, end-of-ring back to base,
++        // else contiguous (+ skip words).
++        let next_desc = |e: &crate::emac::Emac, desc: u32, des0: u32, des1: u32, w3: u32, tx: bool| -> u32 {
++            let chained = if tx { des0 >> 20 & 1 != 0 } else { des1 >> 14 & 1 != 0 };
++            let end_ring = if tx { des0 >> 21 & 1 != 0 } else { des1 >> 15 & 1 != 0 };
++            if chained { w3 & !3 }
++            else if end_ring { e.reg(if tx { 0x1010 } else { 0x100c }) }
++            else { desc.wrapping_add(e.desc_size() + e.desc_skip() * 4) }
++        };
++        // ---- TX ----
++        if self.periph.emac.tx_wake && self.periph.emac.dma_tx_running() && self.periph.emac.mac_tx_enabled() {
++            self.periph.emac.tx_wake = false;
++            let mut desc = self.periph.emac.tx_cur;
++            if desc == 0 { desc = self.periph.emac.reg(0x1010); }
++            let mut frames: Vec<Vec<u8>> = Vec::new();
++            let mut cur: Vec<u8> = Vec::new();
++            let mut ti = false;
++            for _ in 0..4096 {
++                if desc == 0 { break; }
++                let (Some(des0), Some(des1), Some(buf), Some(w3)) =
++                    (word(&mut mem, desc), word(&mut mem, desc + 4), word(&mut mem, desc + 8), word(&mut mem, desc + 12))
++                else { self.periph.emac.raise(1 << 13); break; }; // fatal bus error
++                if des0 >> 31 == 0 {
++                    if !cur.is_empty() { self.periph.emac.raise(st::TU); cur.clear(); }
++                    break;
++                }
++                let size = (des1 & 0x1fff) as usize;
++                if des0 >> 28 & 1 != 0 { cur.clear(); } // first segment
++                let ok = cur.len() + size <= 16_384 && mem.append(buf, size, &mut cur).is_ok();
++                // Write back: Own to CPU, status bits clear, control kept.
++                let _ = mem.write(desc, &(des0 & 0x7ffc_0000).to_le_bytes());
++                if !ok { cur.clear(); self.periph.emac.tx_dropped += 1; }
++                if des0 >> 29 & 1 != 0 { // last segment
++                    if ok && !cur.is_empty() { frames.push(std::mem::take(&mut cur)); }
++                    if des0 >> 30 & 1 != 0 { ti = true; } // interrupt on complete
++                }
++                desc = next_desc(&self.periph.emac, desc, des0, des1, w3, true);
++            }
++            self.periph.emac.tx_cur = desc;
++            if ti { self.periph.emac.raise(st::TI); }
++            for f in frames {
++                self.periph.emac.tx_frames += 1;
++                if self.periph.emac.log { eprintln!("[emac] tx {} bytes", f.len()); }
++                match &mut self.periph.emac.net {
++                    Some(net) => {
++                        for reply in net.handle(&f, now_us) {
++                            if self.periph.emac.rx_accept(&reply) { self.periph.emac.queue_rx(reply); }
++                            else { self.periph.emac.rx_dropped += 1; }
++                        }
++                    }
++                    None => { self.periph.emac.tx_dropped += 1; }
++                }
++            }
++            self.irq_dirty = true;
++        }
++        // ---- RX ----
++        if self.periph.emac.rx_wake && self.periph.emac.dma_rx_running() && self.periph.emac.mac_rx_enabled() {
++            self.periph.emac.rx_wake = false;
++            let mut ri = false;
++            while let Some(frame) = self.periph.emac.rx_queue.front().cloned() {
++                let mut desc = self.periph.emac.rx_cur;
++                if desc == 0 { desc = self.periph.emac.reg(0x100c); }
++                if desc == 0 { break; }
++                // Collect enough DMA-owned descriptors first, so a
++                // short ring leaves the frame queued whole (RU)
++                // instead of truncating it.
++                let mut ring: Vec<(u32, u32, u32, u32, u32)> = Vec::new(); // desc, des0, des1, buf, next
++                let mut capacity = 0usize;
++                let mut walk = desc;
++                while capacity < frame.len() && ring.len() < 4096 {
++                    let (Some(des0), Some(des1), Some(buf), Some(w3)) =
++                        (word(&mut mem, walk), word(&mut mem, walk + 4), word(&mut mem, walk + 8), word(&mut mem, walk + 12))
++                    else { break; };
++                    if des0 >> 31 == 0 { break; }
++                    capacity += (des1 & 0x1fff) as usize;
++                    let next = next_desc(&self.periph.emac, walk, des0, des1, w3, false);
++                    ring.push((walk, des0, des1, buf, next));
++                    walk = next;
++                    if walk == desc { break; }
++                }
++                if capacity < frame.len() {
++                    self.periph.emac.raise(st::RU);
++                    break;
++                }
++                let mut off = 0usize;
++                let n = ring.len();
++                for (i, (d, _des0, des1, buf, _next)) in ring.iter().enumerate() {
++                    let cap = (des1 & 0x1fff) as usize;
++                    let take = cap.min(frame.len() - off);
++                    if mem.write(*buf, &frame[off..off + take]).is_err() {
++                        self.periph.emac.raise(1 << 13);
++                    }
++                    off += take;
++                    // RDES0: Own to CPU; first/last descriptor bits;
++                    // frame length incl. FCS in the last; frame-type
++                    // bit for Ethernet II. No error bits.
++                    let mut rdes0 = 0u32;
++                    if i == 0 { rdes0 |= 1 << 9; }
++                    if i == n - 1 {
++                        rdes0 |= 1 << 8;
++                        rdes0 |= ((frame.len() + 4) as u32 & 0x3fff) << 16;
++                        if frame.len() >= 14 && u16::from_be_bytes([frame[12], frame[13]]) >= 0x600 { rdes0 |= 1 << 5; }
++                        if des1 >> 31 == 0 { ri = true; } // interrupt not disabled
++                    }
++                    let _ = mem.write(*d, &rdes0.to_le_bytes());
++                }
++                self.periph.emac.rx_cur = ring.last().map(|r| r.4).unwrap_or(desc);
++                self.periph.emac.rx_queue.pop_front();
++                self.periph.emac.rx_frames += 1;
++                if self.periph.emac.log { eprintln!("[emac] rx {} bytes", frame.len()); }
++            }
++            if ri { self.periph.emac.raise(st::RI); }
++            self.irq_dirty = true;
++        }
++    }
++
+     /// Devices that need a frequent tick because they have no deadline the budget
+     /// can bound (the S3 bus's `cadence_active`): while one is active the deferral
+     /// cap stays at the original 256-cycle cadence.
+@@ -792,6 +946,7 @@
+             || !p.gpio.g.changes.is_empty() || !p.gpio.g.input_changes.is_empty()
+             || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
+             || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
++            || p.emac.net.is_some() || p.emac.tx_wake || p.emac.rx_wake
+             || self.board.uses_gpio_edges()
+     }
+ 
+@@ -876,6 +1031,7 @@
+         if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
+         if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }
+         self.dw_gdma_pump();
++        self.emac_pump();
+         if self.periph.usb_otg.pending() { self.run_usb(); }
+         if self.periph.sdmmc.timed { self.sd_time(); }
+     }
+@@ -1028,6 +1184,72 @@
+         assert!(b.periph.ahb_dma.gdma.out[0].int_raw & 1 << 3 != 0, "OUT_TOTAL_EOF");
+     }
+ 
++
++    /// EMAC end to end at bus level: a DHCP DISCOVER in a TX
++    /// descriptor reaches the virtual network and the OFFER lands
++    /// in the RX ring with RDES0 length/own written back and RI|NIS
++    /// raised on source 92.
++    #[test]
++    fn emac_dhcp_discover_gets_an_offer_through_the_rings() {
++        let mut b = SocBus::new(0x1000, [0x30, 0xed, 0xa0, 0, 0x11, 0x22], (3, 1));
++        b.attach_ethernet(esp_soc::net::VirtualNet::new(false));
++        let mac = [0x30, 0xed, 0xa0, 0x00, 0x11, 0x22];
++        // DHCP DISCOVER frame.
++        let mut bootp = vec![0u8; 300];
++        bootp[0] = 1; bootp[1] = 1; bootp[2] = 6;
++        bootp[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes()); // xid
++        bootp[28..34].copy_from_slice(&mac);
++        bootp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
++        bootp[240..243].copy_from_slice(&[53, 1, 1]); // DISCOVER
++        bootp[243] = 255;
++        let mut frame = Vec::new();
++        frame.extend_from_slice(&[0xff; 6]); frame.extend_from_slice(&mac);
++        frame.extend_from_slice(&[0x08, 0x00]);
++        let ip_len = 20 + 8 + bootp.len();
++        frame.extend_from_slice(&[0x45, 0, (ip_len >> 8) as u8, ip_len as u8, 0, 1, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255]);
++        frame.extend_from_slice(&[0, 68, 0, 67, ((8 + bootp.len()) >> 8) as u8, (8 + bootp.len()) as u8, 0, 0]);
++        frame.extend_from_slice(&bootp);
++        // Rings in L2MEM: RX desc + buffer, TX desc + buffer.
++        let (rxd, rxb, txd, txb) = (0x4ff4_0000u32, 0x4ff4_1000u32, 0x4ff4_2000u32, 0x4ff4_3000u32);
++        for (i, chunk) in frame.chunks(4).enumerate() {
++            let mut w = [0u8; 4]; w[..chunk.len()].copy_from_slice(chunk);
++            b.write32(txb + 4 * i as u32, u32::from_le_bytes(w)).unwrap();
++        }
++        // RX descriptor: DMA-owned, chained to itself, 1600-byte buffer.
++        for (o, v) in [(0, 1u32 << 31), (4, 1 << 14 | 1600), (8, rxb), (12, rxd)] { b.write32(rxd + o, v).unwrap(); }
++        // TX descriptor: DMA-owned, first+last+interrupt-on-complete, chained to itself.
++        for (o, v) in [(0, 1u32 << 31 | 1 << 30 | 1 << 29 | 1 << 28 | 1 << 20), (4, frame.len() as u32), (8, txb), (12, txd)] {
++            b.write32(txd + o, v).unwrap();
++        }
++        let emac = 0x5009_8000u32;
++        b.write32(emac + 0x44, 0x00a0_ed30).unwrap(); // MAC addr0 low
++        b.write32(emac + 0x40, 0x2211).unwrap();      // MAC addr0 high
++        b.write32(emac, (1 << 2) | (1 << 3)).unwrap(); // MAC rx+tx enable
++        b.write32(emac + 0x100c, rxd).unwrap();
++        b.write32(emac + 0x1010, txd).unwrap();
++        b.write32(emac + 0x101c, (1 << 16) | (1 << 6) | 1).unwrap(); // NISE+RI+TI
++        b.write32(emac + 0x1018, (1 << 13) | (1 << 1)).unwrap();     // DMA start tx+rx
++        b.write32(emac + 0x1004, 1).unwrap(); // TX poll demand
++        b.emac_pump();
++        assert_eq!(b.periph.emac.tx_frames, 1);
++        assert_eq!(b.read32(txd).unwrap() >> 31, 0, "TX descriptor back to CPU");
++        assert_eq!(b.periph.emac.rx_frames, 1);
++        let rdes0 = b.read32(rxd).unwrap();
++        assert_eq!(rdes0 >> 31, 0, "RX descriptor back to CPU");
++        assert_ne!(rdes0 & (1 << 9), 0, "first descriptor");
++        assert_ne!(rdes0 & (1 << 8), 0, "last descriptor");
++        let len = ((rdes0 >> 16) & 0x3fff) as usize - 4; // minus FCS
++        assert!(len > 300, "offer length {len}");
++        // yiaddr at eth14+ip20+udp8+bootp16 = offset 58: 10.0.2.15
++        let yiaddr = b.read32(rxb + 56).unwrap().to_le_bytes();
++        assert_eq!(&yiaddr[2..], &[10, 0]);
++        assert_eq!(b.read32(rxb + 60).unwrap().to_le_bytes()[..2], [2, 15]);
++        let status = b.read32(emac + 0x1014).unwrap();
++        assert_ne!(status & (1 << 6), 0, "RI set: {status:#x}");
++        assert_ne!(status & (1 << 16), 0, "NIS set: {status:#x}");
++        assert_ne!(b.periph.source_status()[92 / 32] & (1 << (92 % 32)), 0, "ETH_MAC source asserted");
++    }
++
+     #[test]
+     fn flash_window_and_its_uncached_alias_go_through_the_mmu() {
+         let mut b = SocBus::new(0x40000, [0; 6], (1, 0));
+--- a/esp32p4/src/emac.rs
++++ b/esp32p4/src/emac.rs
+@@ -0,0 +1,382 @@
++//! ESP32-P4 Ethernet MAC (EMAC, 0x50098000): the Synopsys GMAC register
++//! file and its DMA descriptor rings, wired to a host-side virtual
++//! network (`esp_soc::net::VirtualNet`: DHCP/ARP/ICMP/DNS, optional
++//! user-mode NAT) instead of a wire. Register offsets and bit fields
++//! are IDF v5.5.5 `register/hw_ver3/soc/emac_reg.h` and
++//! `register/hw_ver1/soc/emac_{mac,dma}_struct.h`; descriptor layout is
++//! `components/hal/include/hal/emac_hal.h` (`eth_dma_{rx,tx}_descriptor_t`).
++//!
++//! Modelled: MAC configuration/frame-filter/address registers as
++//! readback, MDIO (GMII address/data) to one stub PHY, DMA bus-mode /
++//! operation-mode / interrupt-enable / status (write-1-to-clear,
++//! NIS/AIS summaries), TX and RX descriptor rings (chained or ring
++//! mode, multi-descriptor frames), current-descriptor registers, and
++//! the DMA interrupt source (ETS_ETH_MAC_INTR_SOURCE, 92 in IDF
++//! v5.5.5 `include/soc/interrupts.h`).
++//!
++//! Stubbed, honestly: the PHY is a LAN87xx-shaped register file
++//! (the chipset muse/AGC firmware selects) that always reports link
++//! up at 100 Mb/s full-duplex with autonegotiation complete — there
++//! is no RMII signalling, no MDC clock, no autonegotiation timing,
++//! and no cable. PTP timestamp registers are readback only (no
++//! timestamp capture; TDES0 timestamp-status never sets). Flow
++//! control, VLAN tag insertion/stripping, checksum offload status,
++//! hash filtering and pause frames are not modelled: frames pass
++//! unmodified, and the receive filter passes broadcast, multicast
++//! (unless DBF/PAM say otherwise) and frames addressed to a
++//! programmed MAC address register. Frame length in RDES0 includes
++//! the 4-byte FCS as hardware reports it (the IDF driver subtracts
++//! it); the FCS itself is not written to the buffer.
++//!
++//! The DMA engines run in `crate::bus::SocBus::emac_pump`, called
++//! from the device tick: descriptor memory is guest memory, which
++//! only the bus can reach. With no network attached (`attach_net`
++//! never called) the MAC still answers MDIO and registers, TX
++//! frames are counted and dropped, and nothing is received — the
++//! pre-1c behaviour for firmware that does not use Ethernet, at the
++//! cost of one flag test per device tick.
++
++use esp_periph::{Device, RegRam, WriteEffect};
++
++/// DMA status bits (emac_dma_struct.h `dmastatus`).
++pub mod dma_status {
++    pub const TI: u32 = 1 << 0;   // transmit interrupt
++    pub const TPS: u32 = 1 << 1;  // transmit process stopped
++    pub const TU: u32 = 1 << 2;   // transmit buffer unavailable
++    pub const RI: u32 = 1 << 6;   // receive interrupt
++    pub const RU: u32 = 1 << 7;   // receive buffer unavailable
++    pub const RPS: u32 = 1 << 8;  // receive process stopped
++    pub const AIS: u32 = 1 << 15; // abnormal interrupt summary
++    pub const NIS: u32 = 1 << 16; // normal interrupt summary
++    /// Bits software clears by writing 1 (the summaries included).
++    pub const W1C: u32 = 0x1_ffff;
++}
++
++/// The stub PHY's MDIO address. Firmware auto-detects by scanning
++/// 0..32 for a non-0xFFFF/0x0000 PHY ID1 (IDF
++/// `esp_eth_phy_802_3_detect_phy_addr`); every other address reads
++/// 0xFFFF, as an unpopulated MDIO bus does.
++pub const PHY_ADDR: u32 = 1;
++
++const RX_QUEUE_CAP: usize = 64;
++const FRAME_MAX: usize = 16_384;
++
++pub struct Emac {
++    ram: RegRam,
++    pub log: bool,
++    /// DMA status register value (W1C bits + process-state fields
++    /// composed on read).
++    status: u32,
++    /// Current descriptor pointers; 0 = take the base register next.
++    pub tx_cur: u32,
++    pub rx_cur: u32,
++    /// Set by a poll-demand write or a start bit; the bus pump
++    /// consumes it. Also set while RX frames wait for descriptors.
++    pub tx_wake: bool,
++    pub rx_wake: bool,
++    /// Frames from the network waiting for RX descriptors.
++    pub rx_queue: std::collections::VecDeque<Vec<u8>>,
++    /// The virtual network, when the host attached one.
++    pub net: Option<esp_soc::net::VirtualNet>,
++    /// PHY register file (32 regs); status regs composed on read.
++    phy: [u16; 32],
++    /// Guest-time µs of the next network poll (bus pump throttle).
++    pub next_poll_us: u64,
++    pub tx_frames: u64,
++    pub rx_frames: u64,
++    pub tx_dropped: u64,
++    pub rx_dropped: u64,
++}
++
++impl Default for Emac {
++    fn default() -> Self { Self::new() }
++}
++
++impl Emac {
++    pub fn new() -> Self {
++        let mut e = Emac {
++            ram: RegRam::new(), log: false, status: 0, tx_cur: 0, rx_cur: 0,
++            tx_wake: false, rx_wake: false, rx_queue: Default::default(),
++            net: None, phy: [0; 32], next_poll_us: 0, tx_frames: 0, rx_frames: 0,
++            tx_dropped: 0, rx_dropped: 0,
++        };
++        e.phy_reset();
++        e
++    }
++
++    /// LAN8720A-shaped defaults: BMCR autonegotiation enabled, ANAR
++    /// advertising 10/100 half+full, ID1/ID2 the LAN8720A OUI/model.
++    fn phy_reset(&mut self) {
++        self.phy = [0; 32];
++        self.phy[0] = 0x3100; // BMCR: autoneg enable, 100 Mb/s, full-duplex
++        self.phy[4] = 0x01e1; // ANAR: 100FD/100HD/10FD/10HD, selector 1
++        self.phy[17] = 0x0002; // MCSR: energy on
++        self.phy[18] = (PHY_ADDR as u16) | (7 << 5); // SMR: addr, mode 7 (all capable, autoneg)
++    }
++
++    fn phy_read(&self, reg: u32) -> u16 {
++        match reg {
++            // BMSR: 100FD/100HD/10FD/10HD capable, autoneg complete,
++            // autoneg able, link up, extended capability.
++            1 => 0x782d,
++            2 => 0x0007, // PHYID1: LAN8720A OUI msb
++            3 => 0xc0f1, // PHYID2: OUI lsb, model, revision
++            // ANLPAR: link partner ack + 100FD/100HD/10FD/10HD.
++            5 => 0x41e1,
++            // PSCSR: autoneg done (bit 12), speed indication 6 =
++            // 100Base-TX full-duplex (bits 4:2), per IDF
++            // esp_eth_phy_lan87xx.c `pscsr_reg_t`.
++            31 => 0x1018,
++            r => self.phy[(r & 31) as usize],
++        }
++    }
++
++    fn phy_write(&mut self, reg: u32, v: u16) {
++        match reg {
++            0 => {
++                // BMCR reset (bit 15) self-clears and restores
++                // defaults; power-down (bit 11) is stored but the
++                // stub link stays up — there is no cable to drop.
++                if v & 0x8000 != 0 { self.phy_reset(); return; }
++                self.phy[0] = v & !0x8000;
++            }
++            1 | 2 | 3 | 5 | 31 => {} // read-only status/ID
++            r => self.phy[(r & 31) as usize] = v,
++        }
++    }
++
++    pub fn reg(&self, off: u32) -> u32 { self.ram.read(off) }
++
++    /// MAC configuration: receiver/transmitter enable bits 2/3
++    /// (emac_mac_struct.h `gmacconfig`).
++    pub fn mac_rx_enabled(&self) -> bool { self.reg(0x00) & (1 << 2) != 0 }
++    pub fn mac_tx_enabled(&self) -> bool { self.reg(0x00) & (1 << 3) != 0 }
++    /// DMA operation mode start bits 1 (RX) and 13 (TX)
++    /// (emac_dma_struct.h `dmaoperation_mode`).
++    pub fn dma_rx_running(&self) -> bool { self.reg(0x1018) & (1 << 1) != 0 }
++    pub fn dma_tx_running(&self) -> bool { self.reg(0x1018) & (1 << 13) != 0 }
++    /// Descriptor size: 16 bytes, 32 with alt_desc_size (bus mode
++    /// bit 7).
++    pub fn desc_size(&self) -> u32 { if self.reg(0x1000) & (1 << 7) != 0 { 32 } else { 16 } }
++    /// Words skipped between unchained descriptors (bus mode 6:2).
++    pub fn desc_skip(&self) -> u32 { (self.reg(0x1000) >> 2) & 0x1f }
++
++    /// A programmed MAC address (registers 0..8 at 0x40, high/low
++    /// pairs; high bit 31 = address enable for 1..7, address 0 is
++    /// always enabled). Byte order: low holds addr[3..0] little-endian
++    /// (addr[0] in bits 7:0), high holds addr[5], addr[4] in 15:0.
++    pub fn mac_addr(&self, i: u32) -> Option<[u8; 6]> {
++        let hi = self.reg(0x40 + i * 8);
++        if i > 0 && hi & (1 << 31) == 0 { return None; }
++        let lo = self.reg(0x44 + i * 8);
++        Some([lo as u8, (lo >> 8) as u8, (lo >> 16) as u8, (lo >> 24) as u8, hi as u8, (hi >> 8) as u8])
++    }
++
++    /// Frame filter (0x04): promiscuous bit 0, pass-all-multicast
++    /// bit 4, disable-broadcast bit 5, receive-all bit 31.
++    pub fn rx_accept(&self, frame: &[u8]) -> bool {
++        if frame.len() < 14 { return false; }
++        let ff = self.reg(0x04);
++        if ff & 1 != 0 || ff & (1 << 31) != 0 { return true; }
++        let dst = &frame[..6];
++        if dst == [0xff; 6] { return ff & (1 << 5) == 0; }
++        if dst[0] & 1 != 0 { return ff & (1 << 4) != 0; }
++        (0..8).any(|i| self.mac_addr(i).is_some_and(|a| a == dst))
++    }
++
++    /// Raise DMA status bits and refresh the NIS/AIS summaries from
++    /// the interrupt-enable register (normal: TI/TU/RI/ERI gated by
++    /// NISE bit 16; abnormal: TPS/RU/RPS/... gated by AISE bit 15;
++    /// emac_dma_struct.h `dmain_en`).
++    pub fn raise(&mut self, bits: u32) {
++        self.status |= bits & dma_status::W1C;
++        let en = self.reg(0x101c);
++        let normal = self.status & en & 0x4045; // TI TU RI ERI
++        let abnormal = self.status & en & 0x23ba; // TPS TJTO RFO TUN RU RPS RWT ETI FBI
++        if normal != 0 && en & (1 << 16) != 0 { self.status |= dma_status::NIS; }
++        if abnormal != 0 && en & (1 << 15) != 0 { self.status |= dma_status::AIS; }
++    }
++
++    fn status_read(&self) -> u32 {
++        // Process-state fields: RX 19:17 (3 = waiting for packets,
++        // 4 = suspended, 0 = stopped), TX 22:20 likewise.
++        let rx_state = if !self.dma_rx_running() { 0 } else if self.status & dma_status::RU != 0 { 4 } else { 3 };
++        let tx_state = if !self.dma_tx_running() { 0 } else if self.status & dma_status::TU != 0 { 4 } else { 3 };
++        self.status | rx_state << 17 | tx_state << 20
++    }
++
++    /// Queue a frame from the network for the RX ring. Returns
++    /// false (frame dropped, counted) past the queue cap.
++    pub fn queue_rx(&mut self, frame: Vec<u8>) -> bool {
++        if frame.len() > FRAME_MAX || self.rx_queue.len() >= RX_QUEUE_CAP {
++            self.rx_dropped += 1;
++            return false;
++        }
++        self.rx_queue.push_back(frame);
++        self.rx_wake = true;
++        true
++    }
++
++    /// Software reset (bus mode bit 0): registers and DMA state
++    /// back to defaults, bit self-clears. The attached network and
++    /// its queues survive — reset is the guest's, not the cable's.
++    fn sw_reset(&mut self) {
++        self.ram = RegRam::new();
++        self.status = 0;
++        self.tx_cur = 0;
++        self.rx_cur = 0;
++        self.tx_wake = false;
++        self.rx_wake = !self.rx_queue.is_empty();
++        self.phy_reset();
++    }
++
++    /// Take the attached network out (guest reboot keeps it).
++    pub fn take_net(&mut self) -> Option<esp_soc::net::VirtualNet> { self.net.take() }
++}
++
++impl Device for Emac {
++    fn read(&mut self, off: u32) -> u32 {
++        match off {
++            0x20 => 0x0000_1037, // VERSION: GMAC 3.7-class (readback only)
++            0x24 => 0,           // DEBUG: both engines idle
++            0x38 => 0,           // MAC interrupt status: no PMT/LPI/PTP events
++            0x1014 => self.status_read(),
++            0x1048 => self.tx_cur,
++            0x104c => self.rx_cur,
++            0x1058 => 0, // HWFEATURE: no optional features claimed
++            _ => self.ram.read(off),
++        }
++    }
++
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        match off {
++            // GMII address: writing busy (bit 0) starts an MDIO
++            // access, completed at once — busy never reads back set.
++            // miidev 15:11, miireg 10:6, miiwrite bit 1.
++            0x10 => {
++                self.ram.write(off, v & !1);
++                if v & 1 != 0 {
++                    let (dev, reg) = ((v >> 11) & 0x1f, (v >> 6) & 0x1f);
++                    if v & (1 << 1) != 0 {
++                        if dev == PHY_ADDR { let data = self.ram.read(0x14) as u16; self.phy_write(reg, data); }
++                    } else {
++                        let data = if dev == PHY_ADDR { self.phy_read(reg) } else { 0xffff };
++                        self.ram.write(0x14, data as u32);
++                    }
++                    if self.log { eprintln!("[emac] mdio {} phy{dev} reg{reg} = {:#06x}", if v & 2 != 0 { "write" } else { "read" }, self.ram.read(0x14)); }
++                }
++            }
++            0x1000 => {
++                // Bus mode; sw_rst (bit 0) resets and self-clears.
++                if v & 1 != 0 { self.sw_reset(); self.ram.write(off, v & !1); }
++                else { self.ram.write(off, v); }
++            }
++            0x1004 => { self.tx_wake = true; } // TX poll demand
++            0x1008 => { self.rx_wake = true; } // RX poll demand
++            0x100c => { self.ram.write(off, v & !3); self.rx_cur = v & !3; self.rx_wake = true; }
++            0x1010 => { self.ram.write(off, v & !3); self.tx_cur = v & !3; self.tx_wake = true; }
++            0x1014 => { self.status &= !(v & dma_status::W1C); } // W1C
++            0x1018 => {
++                // Operation mode; flush-TX-FIFO (bit 20) completes
++                // at once and self-clears (IDF polls it).
++                let was_rx = self.dma_rx_running();
++                let was_tx = self.dma_tx_running();
++                self.ram.write(off, v & !(1 << 20));
++                if self.dma_rx_running() && !was_rx { self.rx_wake = true; self.status &= !dma_status::RPS; }
++                if !self.dma_rx_running() && was_rx { self.raise(dma_status::RPS); }
++                if self.dma_tx_running() && !was_tx { self.tx_wake = true; self.status &= !dma_status::TPS; }
++                if !self.dma_tx_running() && was_tx { self.raise(dma_status::TPS); }
++            }
++            0x1020 => {} // missed-frame counter: read-only here
++            _ => { self.ram.write(off, v); }
++        }
++        WriteEffect::NONE
++    }
++
++    fn irq_sources(&self) -> u64 {
++        // Asserted while an enabled status bit (or summary) stands.
++        let en = self.reg(0x101c);
++        let active = (self.status & en & 0x7fff) != 0
++            || (self.status & dma_status::NIS != 0 && en & (1 << 16) != 0)
++            || (self.status & dma_status::AIS != 0 && en & (1 << 15) != 0);
++        active as u64
++    }
++
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn mdio_phy_answers_and_others_float() {
++        let mut e = Emac::new();
++        let read = |e: &mut Emac, dev: u32, reg: u32| {
++            e.write(0x10, dev << 11 | reg << 6 | 1);
++            e.read(0x14)
++        };
++        assert_eq!(read(&mut e, PHY_ADDR, 2), 0x0007);
++        assert_eq!(read(&mut e, PHY_ADDR, 3), 0xc0f1);
++        assert_eq!(read(&mut e, PHY_ADDR, 1) & 0x24, 0x24); // link + autoneg complete
++        assert_eq!(read(&mut e, PHY_ADDR, 31), 0x1018); // 100M full-duplex
++        assert_eq!(read(&mut e, 0, 2), 0xffff);
++        assert_eq!(read(&mut e, 7, 2), 0xffff);
++        // busy self-clears
++        assert_eq!(e.read(0x10) & 1, 0);
++    }
++
++    #[test]
++    fn phy_reset_restores_defaults() {
++        let mut e = Emac::new();
++        e.write(0x14, 0x1200);
++        e.write(0x10, PHY_ADDR << 11 | 1 << 1 | 1); // write BMCR
++        assert_eq!(e.phy_read(0), 0x1200);
++        e.write(0x14, 0x8000);
++        e.write(0x10, PHY_ADDR << 11 | 1 << 1 | 1); // BMCR reset
++        assert_eq!(e.phy_read(0), 0x3100);
++    }
++
++    #[test]
++    fn status_w1c_and_summaries() {
++        let mut e = Emac::new();
++        e.write(0x101c, (1 << 16) | (1 << 6) | (1 << 0)); // NISE + RIE + TIE
++        e.raise(dma_status::RI | dma_status::TI);
++        assert_eq!(e.read(0x1014) & 0x1_0041, 0x1_0041);
++        assert_eq!(e.irq_sources(), 1);
++        e.write(0x1014, dma_status::RI);
++        assert_eq!(e.read(0x1014) & dma_status::RI, 0);
++        assert_ne!(e.read(0x1014) & dma_status::NIS, 0); // sticky until cleared
++        e.write(0x1014, dma_status::NIS | dma_status::TI);
++        assert_eq!(e.irq_sources(), 0);
++    }
++
++    #[test]
++    fn sw_reset_and_flush_self_clear() {
++        let mut e = Emac::new();
++        e.write(0x00, 0xc);
++        e.write(0x1018, (1 << 20) | (1 << 13) | (1 << 1));
++        assert_eq!(e.read(0x1018) & (1 << 20), 0);
++        e.write(0x1000, 1);
++        assert_eq!(e.read(0x1000) & 1, 0);
++        assert_eq!(e.read(0x00), 0);
++        assert_eq!(e.read(0x1018), 0);
++    }
++
++    #[test]
++    fn rx_filter() {
++        let mut e = Emac::new();
++        // MAC addr0 = 30:ed:a0:00:11:22
++        e.write(0x44, 0x00a0_ed30);
++        e.write(0x40, 0x2211);
++        let frame = |dst: [u8; 6]| { let mut f = dst.to_vec(); f.extend_from_slice(&[2; 6]); f.extend_from_slice(&[0x08, 0x00]); f };
++        assert!(e.rx_accept(&frame([0x30, 0xed, 0xa0, 0x00, 0x11, 0x22])));
++        assert!(!e.rx_accept(&frame([0x30, 0xed, 0xa0, 0x00, 0x11, 0x23])));
++        assert!(e.rx_accept(&frame([0xff; 6])));
++        assert!(!e.rx_accept(&frame([0x01, 0x00, 0x5e, 0, 0, 1]))); // multicast, PAM off
++        e.write(0x04, 1 << 4);
++        assert!(e.rx_accept(&frame([0x01, 0x00, 0x5e, 0, 0, 1])));
++        e.write(0x04, 1); // promiscuous
++        assert!(e.rx_accept(&frame([9; 6])));
++    }
++}
+--- a/esp32p4/src/lib.rs
++++ b/esp32p4/src/lib.rs
+@@ -14,6 +14,7 @@
+ pub mod bus;
+ pub mod coproc;
+ pub mod dsi;
++pub mod emac;
+ pub mod periph;
+ pub mod soc;
+ 
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -54,6 +54,9 @@
+     pub const DW_GDMA: usize = 24;
+     pub const DSI_BRIDGE: usize = 86;
+     pub const DSI_HOST: usize = 88;
++    /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
++    /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
++    pub const ETH_MAC: usize = 92;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -62,7 +65,7 @@
+             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
+         }
+     }
+ }
+@@ -576,6 +579,9 @@
+     pub dsi: crate::dsi::Dsi,
+     /// DW-GDMA (0x50081000): feeds the DSI bridge from PSRAM
+     pub dw_gdma: crate::dsi::DwGdma,
++    /// Ethernet MAC (0x50098000, DMA registers at +0x1000):
++    /// `crate::emac::Emac`, descriptor rings pumped by the bus
++    pub emac: crate::emac::Emac,
+     /// I2S1 (0x500C7000), the BSP's codec port (CONFIG_BSP_I2S_NUM 1): the shared model in the
+     /// P4/S31 field layout (IDF v5.5.4 register/hw_ver3/soc/i2s_reg.h: TX_CONF1 BITS_MOD 18:14,
+     /// TX_CONF MONO bit 6), its TX clock from HP_SYS_CLKRST (`i2s1_clock`). RX's clock is not read.
+@@ -618,6 +624,8 @@
+     0x3ff10 "CACHE" (cache) => [];
+     0x50081 "DW_GDMA" (dw_gdma) => [src::DW_GDMA];
+     0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
++    0x50098 "EMAC" (emac) => [src::ETH_MAC];
++    0x50099 "EMAC_DMA" alias (emac) delta 0x1000 => [];
+     0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
+     0x50085 "AHB_DMA" (ahb_dma) => [src::AHB_DMA_OUT_CH0, src::AHB_DMA_OUT_CH0 + 1, src::AHB_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
+                                     src::AHB_DMA_IN_CH0, src::AHB_DMA_IN_CH0 + 1, src::AHB_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
+@@ -698,7 +706,7 @@
+             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+-            dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
++            dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+     }
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -229,6 +229,8 @@
+         p.gpio.g.strap = old.gpio.g.strap;
+         p.gpio.g.restore_external(&old.gpio.g);         // the board still drives its inputs
+         p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
++        p.emac.net = old.emac.take_net();   // the cable stays plugged in across a guest reset
++        p.emac.log = old.emac.log;
+         // The card in the socket keeps its power and its state; IDF's init resets it with CMD0.
+         p.sdmmc.devices = old.sdmmc.devices;
+         p.sdmmc.stats = old.sdmmc.stats;
+@@ -334,6 +336,10 @@
+                              d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors));
+         }
+         if self.periph.spi2.transfers > 0 { out.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }
++        let e = &self.periph.emac;
++        if e.tx_frames + e.rx_frames + e.tx_dropped + e.rx_dropped > 0 {
++            out.push(format!("[emac] tx {} frames ({} dropped), rx {} frames ({} dropped)", e.tx_frames, e.tx_dropped, e.rx_frames, e.rx_dropped));
++        }
+         if self.smp_stats {
+             for (i, a) in self.smp_access.iter().enumerate() {
+                 let tot: u64 = a.iter().sum();
