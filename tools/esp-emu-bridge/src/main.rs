@@ -1,0 +1,333 @@
+//! esp-emu-bridge — Phase 1a bridge slice (docs/core-speed-plan.md).
+//!
+//! A drop-in replacement core process for esp-emu-gui: the GUI
+//! spawns it with the closed core's CLI (`--chip --firmware
+//! --cosim-tcp --control-tcp --net user [--cosim-board]`, see
+//! shim.rs) and it runs the firmware on esp32sim (Track A, pinned
+//! revision, unmodified) behind the frozen cosim/control contract
+//! (docs/protocol-freeze.md).
+//!
+//! Real in this slice:
+//! - S3/CrowPanel: full boot on esp32sim, LCD_CAM RGB frames tapped
+//!   by the board model and served to the GUI over control-tcp
+//!   `part display render` (dirty band, `ok <hex>`), GT911 touch
+//!   model on I2C fed by `part touch input ...`, `part clock`,
+//!   `part list/state`, guest `reset`, HEX->raw firmware conversion,
+//!   flash/PSRAM sizing, real-time pacing.
+//! - P4/muse: boots on esp32sim to the same DSI-init stall Phase 0
+//!   measured; clock/reset/console work.
+//!
+//! Stubbed, honestly (next 1a slices, not faked here):
+//! - No DsiEvent/LcdEvent over cosim-tcp (handshake only): P4
+//!   pixels need the MIPI-DSI DPI model; RGB uses control-tcp.
+//! - No P4 GT911, no EMAC/networking (`--net user` accepted, logged
+//!   as not bridged), no wasm parts host (Phase 1b; `--cosim-board`
+//!   accepted and logged, board geometry comes from the frames).
+
+mod control;
+mod cosim;
+mod frame;
+mod shim;
+mod state;
+
+use shim::{Chip, ShimArgs};
+use state::{BridgeState, TouchEvent};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// CrowPanel board model: LCD_CAM frame tap + GT911 touch.
+/// Geometry is whatever the firmware scans out (800x480 on the
+/// real panel); the tap records it per frame.
+struct CrowPanelBoard {
+    state: Arc<BridgeState>,
+    touch: Arc<Mutex<esp32s3::i2c::TouchState>>,
+}
+
+impl esp_soc::BoardModel for CrowPanelBoard {
+    fn name(&self) -> &'static str {
+        "crowpanel-bridge"
+    }
+
+    fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) {
+        self.state.tap.push_rgb565(w, h, rgb565);
+    }
+
+    fn display_frames(&self) -> u64 {
+        self.state.tap.frames.load(Ordering::SeqCst)
+    }
+
+    fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+        // GT911 answers at 0x5D or 0x14 depending on its INT strap;
+        // the CrowPanel board.json wires SCL=20/SDA=19. Offer the
+        // model on both buses at both addresses, sharing one touch
+        // state, so whichever the firmware probes answers. (Pin
+        // routing is not modelled by esp32sim's I2C attach; bus
+        // index is what the peripheral sees.)
+        let mut out: Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> = Vec::new();
+        for bus in [0u8, 1] {
+            for addr in [0x5Du8, 0x14] {
+                out.push((
+                    bus,
+                    addr,
+                    Box::new(esp32s3::i2c::Gt911::new(self.touch.clone(), 800, 480)),
+                ));
+            }
+        }
+        out
+    }
+
+    fn touch(&mut self, x: u16, y: u16, down: bool) {
+        self.touch.lock().unwrap().update(x, y, down);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cfg = match shim::parse_args(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[bridge] {e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(cfg) {
+        eprintln!("[bridge] fatal: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cfg: ShimArgs) -> Result<(), String> {
+    let (image, was_hex) = shim::load_firmware(&cfg.firmware)?;
+    let flash_mb = cfg
+        .flash_mb
+        .unwrap_or_else(|| shim::flash_mb_for(cfg.chip, image.len()));
+    let psram_mb = cfg.psram_mb.unwrap_or_else(|| cfg.chip.default_psram_mb());
+    if flash_mb << 20 < image.len() {
+        return Err(format!(
+            "--flash-mb {flash_mb} is smaller than the {}-byte firmware image",
+            image.len()
+        ));
+    }
+    eprintln!(
+        "[bridge] chip={} firmware={} ({} bytes{}) flash={}MiB psram={}MiB paced={}",
+        cfg.chip.name(),
+        cfg.firmware,
+        image.len(),
+        if was_hex {
+            ", HEX converted to raw"
+        } else {
+            ""
+        },
+        flash_mb,
+        psram_mb,
+        !cfg.unpaced,
+    );
+    if cfg.net.is_some() {
+        eprintln!(
+            "[bridge] --net {} accepted for contract compatibility; networking is not bridged in this slice (EMAC is Phase 1c)",
+            cfg.net.as_deref().unwrap_or("")
+        );
+    }
+    if let Some(board) = &cfg.board {
+        eprintln!(
+            "[bridge] --cosim-board {board} accepted; wasm parts host is Phase 1b, display geometry comes from LCD_CAM frames"
+        );
+    }
+
+    let state = Arc::new(BridgeState::new(cfg.chip.name()));
+    {
+        let state = state.clone();
+        let addr = cfg.control_addr.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = control::serve(&addr, state) {
+                eprintln!("[bridge] control-tcp failed: {e}");
+                std::process::exit(1);
+            }
+        });
+    }
+    {
+        let addr = cfg.cosim_addr.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = cosim::serve(&addr) {
+                eprintln!("[bridge] cosim-tcp failed: {e}");
+                std::process::exit(1);
+            }
+        });
+    }
+
+    match cfg.chip {
+        Chip::Esp32s3 => run_s3(&cfg, &image, flash_mb, psram_mb, state),
+        Chip::Esp32p4 => run_p4(&cfg, &image, flash_mb, psram_mb, state),
+    }
+}
+
+fn run_s3(
+    cfg: &ShimArgs,
+    image: &[u8],
+    flash_mb: usize,
+    psram_mb: usize,
+    state: Arc<BridgeState>,
+) -> Result<(), String> {
+    let mut m = esp32s3::machine([0x44, 0x1b, 0xf6, 0x75, 0xdc, 0xe0]);
+    m.bus.board = Box::new(CrowPanelBoard {
+        state: state.clone(),
+        touch: Arc::new(Mutex::new(esp32s3::i2c::TouchState::default())),
+    });
+    m.bus.attach_board_devices();
+    prepare(&mut m, image, flash_mb, psram_mb)?;
+    run_machine(m, cfg, state)
+}
+
+fn run_p4(
+    cfg: &ShimArgs,
+    image: &[u8],
+    flash_mb: usize,
+    psram_mb: usize,
+    state: Arc<BridgeState>,
+) -> Result<(), String> {
+    // Revision from the image header, as the esp32sim CLI does:
+    // muse/AGC are rev >= 3.1 builds.
+    if shim::p4_built_for_rev3(image) {
+        let mut m = esp32p4::machine_rev::<esp32p4::RevGe3>(
+            [0x30, 0xed, 0xa0, 0x00, 0x11, 0x22],
+            flash_mb << 20,
+        );
+        m.bus.board = Box::new(esp_soc::NoBoard);
+        m.bus.attach_board_devices();
+        prepare(&mut m, image, flash_mb, psram_mb)?;
+        run_machine(m, cfg, state)
+    } else {
+        let mut m = esp32p4::machine_rev::<esp32p4::RevLt3>(
+            [0x30, 0xed, 0xa0, 0x00, 0x11, 0x22],
+            flash_mb << 20,
+        );
+        m.bus.board = Box::new(esp_soc::NoBoard);
+        m.bus.attach_board_devices();
+        prepare(&mut m, image, flash_mb, psram_mb)?;
+        run_machine(m, cfg, state)
+    }
+}
+
+/// Size memory, load ROM + flash image, boot from the reset vector.
+fn prepare<S: esp_soc::Soc>(
+    m: &mut esp_soc::Machine<S>,
+    image: &[u8],
+    flash_mb: usize,
+    psram_mb: usize,
+) -> Result<(), String> {
+    use esp_soc::SocBus;
+    m.bus.set_flash_size(flash_mb << 20);
+    m.bus.set_psram_size(psram_mb << 20)?;
+    let rom_path = shim::find_rom(S::ROM_ELF).ok_or_else(|| {
+        format!(
+            "mask ROM {} not found (set ESP32SIM_ROM_DIR; fetch with esp32sim tools/fetch-rom-elfs.sh)",
+            S::ROM_ELF
+        )
+    })?;
+    let rom = std::fs::read(&rom_path)
+        .map_err(|e| format!("cannot read ROM {}: {e}", rom_path.display()))?;
+    m.load_rom(&rom)?;
+    eprintln!("[bridge] ROM loaded from {}", rom_path.display());
+    esp_soc::load::check_flash_image::<S>(image).map_err(|e| format!("firmware image {e}"))?;
+    m.write_flash(0, image)?;
+    m.boot_rom();
+    Ok(())
+}
+
+/// The run loop: chunked execution so control-tcp touch/reset and
+/// the part clock stay live between chunks. Real-time pacing is
+/// esp32sim's own (`rt.enabled`) unless `--unpaced`.
+fn run_machine<S: esp_soc::Soc>(
+    mut m: esp_soc::Machine<S>,
+    cfg: &ShimArgs,
+    state: Arc<BridgeState>,
+) -> Result<(), String> {
+    use esp_soc::SocBus;
+    m.rt.enabled = !cfg.unpaced;
+    let t0 = Instant::now();
+    let mut last_log = Instant::now();
+    let mut pending_up: Option<Instant> = None;
+    eprintln!(
+        "[bridge] running {} (guest console follows)",
+        cfg.chip.name()
+    );
+    loop {
+        // Touch input queued by the control thread.
+        for ev in state.take_touch() {
+            match ev {
+                TouchEvent::Down(x, y) | TouchEvent::Move(x, y) => {
+                    m.bus.touch_input(x, y, true);
+                }
+                TouchEvent::Up => {
+                    let (_, x, y) = *state.touch_state.lock().unwrap();
+                    m.bus.touch_input(x, y, false);
+                }
+                TouchEvent::Tap(x, y) => {
+                    m.bus.touch_input(x, y, true);
+                    pending_up = Some(Instant::now() + Duration::from_millis(150));
+                }
+            }
+        }
+        if let Some(at) = pending_up {
+            if Instant::now() >= at {
+                let (_, x, y) = *state.touch_state.lock().unwrap();
+                m.bus.touch_input(x, y, false);
+                state.touch_state.lock().unwrap().0 = false;
+                pending_up = None;
+            }
+        }
+        if state.reset_requested.swap(false, Ordering::SeqCst) {
+            eprintln!("[bridge] guest reset requested over control-tcp");
+            m.reboot();
+            state.tap.reset();
+        }
+
+        let stop = m.run(2_000_000);
+        state
+            .clock_ms
+            .store((m.seconds() * 1000.0) as u64, Ordering::SeqCst);
+        match stop {
+            esp_soc::Stop::MaxInsns => {}
+            esp_soc::Stop::SwReset => {
+                eprintln!(
+                    "[bridge] chip reset at guest t={:.3}s; rebooting",
+                    m.seconds()
+                );
+                m.reboot();
+                state.tap.reset();
+            }
+            other => {
+                eprintln!(
+                    "[bridge] core stopped: {other:?} at guest t={:.3}s; holding (control/cosim stay up)",
+                    m.seconds()
+                );
+                // Hold the process: the GUI keeps its child, clock
+                // and last frame stay queryable. A control reset
+                // revives the guest.
+                loop {
+                    if state.reset_requested.swap(false, Ordering::SeqCst) {
+                        eprintln!("[bridge] guest reset after stop; rebooting");
+                        m.reboot();
+                        state.tap.reset();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+
+        if last_log.elapsed() >= Duration::from_secs(10) {
+            last_log = Instant::now();
+            let wall = t0.elapsed().as_secs_f64();
+            eprintln!(
+                "[bridge] guest {:.3}s / wall {:.1}s = {:.3}x, lcd frames {}, insns {}",
+                m.seconds(),
+                wall,
+                m.seconds() / wall,
+                state.tap.frames.load(Ordering::SeqCst),
+                m.insns(),
+            );
+        }
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "esp-emu-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Phase 1a bridge: esp32sim core behind the esp-emu cosim/control contract"
+
+# Track A (docs/core-speed-plan.md): the core is esp32sim, unmodified,
+# checked out beside this repository at the revision the Phase 0
+# spike measured:
+#   git clone https://github.com/mikroverk/esp32sim ../esp32sim
+#   git -C ../esp32sim checkout 09d6678441d15be65fe33c1a1f292c8996dc0d6a
+# Path dependencies (not a git dependency) so the bridge builds
+# against exactly that checkout and any future esp32sim patches stay
+# visible as a diff in that tree, never silently fetched. Bump the
+# pinned revision deliberately, with a re-run of the Phase 0
+# firmware checks.
+[dependencies]
+esp-soc = { path = "../../../esp32sim/esp-soc" }
+esp32s3 = { path = "../../../esp32sim/esp32s3" }
+esp32p4 = { path = "../../../esp32sim/esp32p4" }
+esp-periph = { path = "../../../esp32sim/esp-periph" }
+
+[profile.release]
+opt-level = 3
