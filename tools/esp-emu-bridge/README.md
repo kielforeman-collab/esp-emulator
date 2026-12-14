@@ -67,6 +67,11 @@ Real in this slice:
   ≤64 KiB rows messages), host generic packets as `command`
   events; `part display render` also serves the latest frame.
   Pixels are the guest framebuffer's own bytes — never faked.
+  GT911 touch model on I2C (0x5D/0x14, both buses; P4 bus 1 is
+  I2C0, where muse/AGC firmware probes) fed by `part touch input
+  down/move/up/tap`. AGC logs `touch: GT911 on I2C addr 0x5d` and
+  taps navigate its UI; the muse firmware build has touch
+  disabled, so muse proves the control path only.
 
 Stubbed, honestly — not faked:
 
@@ -81,7 +86,6 @@ Stubbed, honestly — not faked:
   pixel clock (pacing only), no tearing/partial-update fidelity,
   DW-GDMA executes only linked-list transfers into the bridge
   window (other destinations complete with a decode-error event).
-- **No P4 GT911** (next Phase 1a slice).
 - **No networking**: `--net user` is accepted for contract
   compatibility and logged as not bridged (P4 EMAC is Phase 1c).
 - **No wasm parts host**: `--cosim-board` is accepted and logged;

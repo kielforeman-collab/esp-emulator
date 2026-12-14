@@ -17,13 +17,15 @@
 //! - P4/muse + AGC: boot past DSI init on the patched esp32sim
 //!   MIPI-DSI model (patches/esp32sim/); DW-GDMA scanout frames
 //!   stream as cosim DsiEvent format/changed-rows, host generic
-//!   packets as command events.
+//!   packets as command events. GT911 touch model on I2C fed by
+//!   `part touch input ...` (muse firmware build has touch
+//!   disabled; AGC probes and reads it).
 //!
 //! Stubbed, honestly (not faked here):
 //! - No LcdEvent over cosim-tcp; RGB uses control-tcp. DSI PHY is
 //!   status-bits only, panel replies are zeros, DPI timing paces
 //!   at an assumed 80 MHz pixel clock (see patches/esp32sim/).
-//! - No P4 GT911, no EMAC/networking (`--net user` accepted, logged
+//! - No EMAC/networking (`--net user` accepted, logged
 //!   as not bridged), no wasm parts host (Phase 1b; `--cosim-board`
 //!   accepted and logged, board geometry comes from the frames).
 
@@ -86,10 +88,11 @@ impl esp_soc::BoardModel for CrowPanelBoard {
 }
 
 /// P4 board model: DSI frames from the esp32sim MIPI-DSI model
-/// (DW-GDMA scanout of the guest framebuffer) into the cosim queue.
-/// Touch is the next Phase 1a slice (P4 GT911); no I2C devices yet.
+/// (DW-GDMA scanout of the guest framebuffer) into the cosim queue,
+/// plus a GT911 touch controller on I2C (1280x800 panel geometry).
 struct DsiPanelBoard {
     state: Arc<BridgeState>,
+    touch: Arc<Mutex<esp_soc::devices::TouchState>>,
 }
 
 impl esp_soc::BoardModel for DsiPanelBoard {
@@ -111,6 +114,30 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)
+    }
+    fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+        // GT911 answers at 0x5D or 0x14 depending on its INT strap;
+        // offer both addresses sharing one touch state, as on S3.
+        // esp32sim's P4 bus attaches bus 0 to I2C1 (the bus the
+        // Waveshare BSP wires touch to); bus 1 is offered for when
+        // an I2C0 model lands and is ignored until then.
+        let mut out: Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> = Vec::new();
+        for bus in [0u8, 1] {
+            for addr in [
+                esp_soc::devices::GT911_ADDRESS_A,
+                esp_soc::devices::GT911_ADDRESS_B,
+            ] {
+                out.push((
+                    bus,
+                    addr,
+                    Box::new(esp_soc::devices::Gt911::new(self.touch.clone(), 1280, 800)),
+                ));
+            }
+        }
+        out
+    }
+    fn touch(&mut self, x: u16, y: u16, down: bool) {
+        self.touch.lock().unwrap().update(x, y, down);
     }
 }
 
@@ -228,6 +255,7 @@ fn run_p4(
         );
         m.bus.board = Box::new(DsiPanelBoard {
             state: state.clone(),
+            touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
         });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
@@ -239,6 +267,7 @@ fn run_p4(
         );
         m.bus.board = Box::new(DsiPanelBoard {
             state: state.clone(),
+            touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
         });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
