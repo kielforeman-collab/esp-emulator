@@ -151,6 +151,37 @@ deliberately, re-apply, and re-run the firmware checks below.
   and verified applying there byte-for-byte (2026-12-14); esp-periph
   149/149 and esp32p4 50/50 lib tests on that stack.
 
+- `0011-xtensa-pie-mac16-remainder-jit.patch` (2 files): the remaining
+  PIE/MAC16 native forms in the x86_64 Xtensa JIT. PIE native coverage
+  105/219 -> 201/219 table encodings (the 18 `Unimpl` entries stay in
+  the interpreter, which traps Unimplemented; undefined
+  `ee.fft.cmul.s16.st.xp` sel/upd combinations likewise). New native:
+  Vmulas (48, accx/qacc, ld.ip/xp/ldbc, qup), Vsmulas (4), fft.cmul
+  ld/st (2), SrcQ/Srcmb/SrsAccx, Vrelu/Vprelu, Ldqa/Ldhbc16,
+  accx/qacc/ua_state load-store, Slcxxp/Srcxxp, MovQacc, and Arith
+  mul at every SAR (was SAR=0 only). MAC16 memory forms native:
+  LDINC/LDDEC and mula+load (op2 0/1/4/5/8/9); op2 10-15 stay
+  interpreter (Unimplemented). Memory forms probe the TLB before any
+  commit, so a miss restarts in the interpreter with its exact
+  accumulator-before-fault ordering; CP3-disabled likewise. The
+  approximate-PIE timing modes defer their charged forms to the
+  interpreter. Also fixes three pre-existing native bugs the wider
+  differential caught: `ee.ld.128.usar.*` sar_byte from the aligned
+  address, `ee.stf.64.*` storing 16 bytes (and `ee.ldf.64.*`
+  over-reading), and broadcast loads reading past the probed range.
+  Differential (`jit_diff.rs`, now with a TLB-backed fast-memory bus
+  so memory forms provably run native — zero helper calls asserted):
+  all 219 PIE encodings x 5 SAR x {valid, faulting, CP3-off} plus
+  aliased/straddle variants (4161 cases, 1000 native-verified);
+  MAC16 1352 cases (484 native-verified) incl. faulting loads.
+  xtensa-lx7 suite and esp32s3 lib (172/172) pass; clippy clean.
+  CrowPanel firmware, VM, same binary, 20 guest-seconds, JIT on/off
+  (old reset-looping image; ratio comparable same-binary only):
+  JIT 12.4 s wall both runs (1.61x real-time) vs interpreter
+  19.5/18.4 s (1.03-1.09x), identical counts (561,844,595 +
+  7,932,456 insns, 94,279 exceptions, 613 RGB frames). Dell ratio
+  unmeasured.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):
