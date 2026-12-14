@@ -5,9 +5,11 @@ edition = "2021"
 license = "MIT"
 description = "Phase 1a bridge: esp32sim core behind the esp-emu cosim/control contract"
 
-# Track A (docs/core-speed-plan.md): the core is esp32sim, unmodified,
-# checked out beside this repository at the revision the Phase 0
-# spike measured:
+# Track A (docs/core-speed-plan.md): the core is esp32sim, checked
+# out beside this repository at the revision the Phase 0 spike
+# measured, plus the DSI patch set in patches/esp32sim/ (D5 —
+# upstream vs carry — undecided; nothing goes upstream without a
+# separate explicit decision):
 #   git clone https://github.com/mikroverk/esp32sim ../esp32sim
 #   git -C ../esp32sim checkout 09d6678441d15be65fe33c1a1f292c8996dc0d6a
 # Path dependencies (not a git dependency) so the bridge builds
