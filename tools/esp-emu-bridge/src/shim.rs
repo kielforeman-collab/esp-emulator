@@ -78,12 +78,15 @@ pub struct ShimArgs {
     /// Run unpaced (as fast as the host allows) instead of the
     /// default real-time pacing the GUI expects.
     pub unpaced: bool,
+    /// Speed limit in multiples of real time (GUI B v2 core
+    /// controls); None = no limit beyond pacing.
+    pub speed_limit: Option<f64>,
 }
 
 pub const USAGE: &str =
     "usage: esp-emu-bridge --chip esp32s3|esp32p4 --firmware <merged.bin|.hex> \
 --cosim-tcp 127.0.0.1:5597 --control-tcp 127.0.0.1:5556 [--net user] [--cosim-board <board.json>] \
-[--flash-mb N] [--psram-mb N] [--unpaced]";
+[--flash-mb N] [--psram-mb N] [--unpaced] [--speed-limit X]";
 
 pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut chip = None;
@@ -95,6 +98,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut flash_mb = None;
     let mut psram_mb = None;
     let mut unpaced = false;
+    let mut speed_limit = None;
     let mut i = 0;
     let value = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
         *i += 1;
@@ -125,6 +129,15 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
                 )
             }
             "--unpaced" => unpaced = true,
+            "--speed-limit" => {
+                let v: f64 = value(args, &mut i, "--speed-limit")?
+                    .parse()
+                    .map_err(|_| "--speed-limit needs a number".to_string())?;
+                if !(v > 0.0) || !v.is_finite() {
+                    return Err("--speed-limit must be > 0".to_string());
+                }
+                speed_limit = Some(v);
+            }
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
         i += 1;
@@ -139,6 +152,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
         flash_mb,
         psram_mb,
         unpaced,
+        speed_limit,
     })
 }
 

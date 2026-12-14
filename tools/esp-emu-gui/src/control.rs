@@ -147,6 +147,8 @@ pub struct ControlStats {
     /// Discards from the held queue (overflow, restart,
     /// shutdown) count in `dropped`, like channel drops.
     pub held: AtomicU64,
+    /// Input events held right now (paused banner).
+    pub held_now: AtomicU64,
 }
 
 /// What a reply-read timeout means, given the pause/stop
@@ -423,9 +425,15 @@ pub fn run_control(
     // Discard held input with accounting + one log line.
     // A macro because it mutates `held` and reads `stats`
     // from several loop exits.
+    macro_rules! sync_held_now {
+        () => {
+            stats.held_now.store(held.len() as u64, Ordering::Relaxed)
+        };
+    }
     macro_rules! discard_held {
         ($why:expr) => {{
             let n = held.clear();
+            sync_held_now!();
             if n > 0 {
                 stats.dropped.fetch_add(n as u64, Ordering::Relaxed);
                 log_warn!("control: discarded {n} held input event(s) ({})", $why);
@@ -524,6 +532,7 @@ pub fn run_control(
                             match held.push(ev) {
                                 HeldPush::Held => {
                                     stats.held.fetch_add(1, Ordering::Relaxed);
+                                    sync_held_now!();
                                     log_debug!("control: holding {ev:?} while paused");
                                 }
                                 HeldPush::DroppedOverflow { log_once } => {
@@ -560,7 +569,11 @@ pub fn run_control(
                     );
                     drain_announced = true;
                 }
-                held.pop_front().expect("held checked non-empty")
+                {
+                    let ev = held.pop_front().expect("held checked non-empty");
+                    sync_held_now!();
+                    ev
+                }
             } else {
                 drain_announced = false;
                 // Answer one pending query first, if any —

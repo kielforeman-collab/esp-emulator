@@ -316,6 +316,10 @@ fn run_machine<S: esp_soc::Soc>(
     use esp_soc::SocBus;
     m.rt.enabled = !cfg.unpaced;
     let t0 = Instant::now();
+    // Speed limit (GUI B v2): guest seconds may not run more
+    // than `limit`x wall seconds. Checked after each chunk;
+    // sleep is capped so control-tcp stays responsive.
+    let guest_t0 = m.seconds();
     let mut last_log = Instant::now();
     let mut pending_up: Option<Instant> = None;
     eprintln!(
@@ -355,6 +359,14 @@ fn run_machine<S: esp_soc::Soc>(
         }
 
         let stop = m.run(2_000_000);
+        if let Some(limit) = cfg.speed_limit {
+            let guest_elapsed = m.seconds() - guest_t0;
+            let target_wall = guest_elapsed / limit;
+            let wall = t0.elapsed().as_secs_f64();
+            if target_wall > wall {
+                std::thread::sleep(Duration::from_secs_f64((target_wall - wall).min(0.05)));
+            }
+        }
         for (dt, data) in m.bus.dsi_commands() {
             state.dsi.push(DsiQueued::Command { dt, data });
         }

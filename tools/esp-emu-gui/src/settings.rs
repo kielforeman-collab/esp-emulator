@@ -308,6 +308,63 @@ pub fn logical_size(physical_w: u32, physical_h: u32, scale_factor: f64) -> (u32
     )
 }
 
+/// GUI colour theme (B v2 slice 1). Dark is the default —
+/// the guest panels are dark LCARS, chrome should not glare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Theme {
+    Dark,
+    Light,
+}
+impl Default for Theme {
+    fn default() -> Self {
+        Theme::Dark
+    }
+}
+impl Theme {
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Dark => "Dark",
+            Theme::Light => "Light",
+        }
+    }
+}
+
+/// One recent session for the launcher (B v2 slice 1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RecentSession {
+    pub firmware: String,
+    #[serde(default)]
+    pub board: String,
+    #[serde(default)]
+    pub chip: String,
+    /// Unix seconds of the last launch (0 = unknown).
+    #[serde(default)]
+    pub last_run_unix: u64,
+    /// Last measured core speed, percent of real time (0 = unknown).
+    #[serde(default)]
+    pub measured_speed_pct: f64,
+}
+
+/// Persisted firmware-library metadata for one .bin path: what
+/// the scan cannot derive from the file itself.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LibraryMeta {
+    pub path: String,
+    #[serde(default)]
+    pub last_run_unix: u64,
+    #[serde(default)]
+    pub measured_speed_pct: f64,
+    #[serde(default)]
+    pub profile: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_speed_limit() -> f32 {
+    1.0
+}
+
 fn default_board() -> String {
     "examples/boards/dsi-touch/board.json".to_string()
 }
@@ -348,6 +405,34 @@ pub struct Settings {
     /// automatically, like the window size.
     #[serde(default = "default_window_scale")]
     pub window_scale: f32,
+    // --- B v2 slice 1 session state (auto-saved on exit/launch,
+    // see exit_save_session_to; not half-edited text fields) ---
+    #[serde(default)]
+    pub theme: Theme,
+    /// Session drawer open in the running view (closed = guest full-bleed).
+    #[serde(default)]
+    pub drawer_open: bool,
+    /// Console drawer open in the running view.
+    #[serde(default)]
+    pub console_open: bool,
+    #[serde(default)]
+    pub stats_open: bool,
+    /// Core controls: RV32 JIT on/off (RV32_JIT env on spawn).
+    #[serde(default = "default_true")]
+    pub jit: bool,
+    /// Real-time pacing on/off (bridge --unpaced when off).
+    #[serde(default = "default_true")]
+    pub pacing: bool,
+    /// Speed limit in multiples of real time (bridge
+    /// --speed-limit; ignored when pacing is off).
+    #[serde(default = "default_speed_limit")]
+    pub speed_limit: f32,
+    /// Launcher recents, most recent first (capped at 8).
+    #[serde(default)]
+    pub recents: Vec<RecentSession>,
+    /// Firmware library metadata by path.
+    #[serde(default)]
+    pub library: Vec<LibraryMeta>,
 }
 
 impl Default for Settings {
@@ -360,6 +445,15 @@ impl Default for Settings {
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_scale: default_window_scale(),
+            theme: Theme::Dark,
+            drawer_open: false,
+            console_open: false,
+            stats_open: false,
+            jit: true,
+            pacing: true,
+            speed_limit: 1.0,
+            recents: Vec::new(),
+            library: Vec::new(),
         }
     }
 }
@@ -481,6 +575,7 @@ impl Settings {
 /// firmware, board, scaling, and key bindings. A missing file is
 /// fine: defaults plus the window fields are written. Returns
 /// the settings that were written.
+#[allow(dead_code)] // kept for tests + API stability; main uses exit_save_session_to
 pub fn exit_save_to(
     path: &std::path::Path,
     window_width: u32,
@@ -505,6 +600,90 @@ pub fn exit_save_to(
     s.window_height = window_height;
     s.save_to(path)
         .map_err(|e| format!("window size save to {path:?} failed: {e}"))?;
+    Ok(s)
+}
+
+impl Settings {
+    /// Record a launch in recents + library metadata (B v2
+    /// slice 1). Most-recent-first, deduped by firmware+board,
+    /// capped at 8 recents.
+    pub fn record_launch(&mut self, firmware: &str, board: &str, chip: &str, now_unix: u64) {
+        self.recents
+            .retain(|r| !(r.firmware == firmware && r.board == board));
+        self.recents.insert(
+            0,
+            RecentSession {
+                firmware: firmware.to_string(),
+                board: board.to_string(),
+                chip: chip.to_string(),
+                last_run_unix: now_unix,
+                measured_speed_pct: 0.0,
+            },
+        );
+        self.recents.truncate(8);
+        if let Some(m) = self.library.iter_mut().find(|m| m.path == firmware) {
+            m.last_run_unix = now_unix;
+        } else {
+            self.library.push(LibraryMeta {
+                path: firmware.to_string(),
+                last_run_unix: now_unix,
+                measured_speed_pct: 0.0,
+                profile: String::new(),
+            });
+        }
+    }
+    /// Record a measured core speed for a firmware (launcher /
+    /// library "measured speed" column).
+    pub fn record_speed(&mut self, firmware: &str, pct: f64) {
+        if pct <= 0.0 {
+            return;
+        }
+        for r in self.recents.iter_mut().filter(|r| r.firmware == firmware) {
+            r.measured_speed_pct = pct;
+        }
+        if let Some(m) = self.library.iter_mut().find(|m| m.path == firmware) {
+            m.measured_speed_pct = pct;
+        }
+    }
+}
+
+/// Session-state exit save (B v2 slice 1): like `exit_save_to`
+/// but also merges the auto-saved session fields (theme,
+/// drawers, core controls, recents, library) from the live
+/// snapshot. Firmware/board/scaling/keys keep explicit-save
+/// semantics: they come from disk, never from a half-edited
+/// snapshot. Refuses to overwrite an unparsable config (M5).
+pub fn exit_save_session_to(
+    path: &std::path::Path,
+    window_width: u32,
+    window_height: u32,
+    snapshot: &Settings,
+) -> Result<Settings, String> {
+    let mut s = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<Settings>(&text).map_err(|e| {
+            format!("config {path:?} unparsable ({e}); refusing to overwrite it on exit")
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(e) => {
+            return Err(format!(
+                "cannot read config {path:?} ({e}); refusing to overwrite it on exit"
+            ))
+        }
+    };
+    s.window_width = window_width;
+    s.window_height = window_height;
+    s.window_scale = snapshot.window_scale;
+    s.theme = snapshot.theme;
+    s.drawer_open = snapshot.drawer_open;
+    s.console_open = snapshot.console_open;
+    s.stats_open = snapshot.stats_open;
+    s.jit = snapshot.jit;
+    s.pacing = snapshot.pacing;
+    s.speed_limit = snapshot.speed_limit;
+    s.recents = snapshot.recents.clone();
+    s.library = snapshot.library.clone();
+    s.save_to(path)
+        .map_err(|e| format!("session save to {path:?} failed: {e}"))?;
     Ok(s)
 }
 
