@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911 slices
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -36,6 +36,23 @@ deliberately, re-apply, and re-run the firmware checks below.
   source 44) mirroring I2C1 — board bus 1 attaches to I2C0, bus 0
   stays I2C1. Muse/AGC firmware probes GT911 on I2C0 (SDA GPIO7 /
   SCL GPIO8, 0x5D with 0x14 fallback).
+
+- `0003-esp32p4-tick-deferral.patch` (2 files): Phase 2 core-speed
+  work (`docs/core-speed-plan.md`). The P4 bus batched no device
+  time: every 64-cycle scheduling round ran the full peripheral
+  tick plus interrupt re-derivation, and sleeping cores could skip
+  only 64 cycles (`IDLE_CHUNK`). Phase profiling (VM, muse/AGC
+  headless) put `after_round` at ~340 ns/round — 43% of wall time
+  on muse, 73% on AGC, whose cores mostly sleep. The patch mirrors
+  the S3 bus: device time accumulates until the earliest device
+  deadline (timers, DSI vsync, DW-GDMA completion, queued UART
+  input, timed SD, board deadline; 256-cycle cap while a
+  deadline-less device is active, 32768 otherwise), a register
+  access flushes it first so registers show exact time, `tick`
+  reports interrupt movement only when lines may have moved, and
+  `idle_skip_limit` lets sleeping cores skip to that deadline
+  (`IDLE_CHUNK` 64 → 512). No guest-visible semantics change:
+  interrupts land at their deadline, register reads are exact.
 
 ## What is modelled, what is not
 

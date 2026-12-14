@@ -1,0 +1,230 @@
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -187,6 +187,11 @@
+     /// Host input is queued on a UART or an INT_ENA latency is pending: the only time the tick and the idle
+     /// deadline look at the UARTs, so an ordinary run pays one flag test for them.
+     pub(crate) uart_busy: bool,
++    /// Device time owed to the models: `tick` batches it (as the S3 bus does) and
++    /// `flush_ticks` delivers it at the deadline, or before a register access, so
++    /// registers always show exact time and interrupts land at their deadline.
++    tick_pending: u32,
++    tick_budget: u32,
+     pub gpio_events: Option<Vec<(u64, u8, bool)>>,
+     pub debug: esp_soc::DebugFlags,
+     /// the core the machine is running, for the core-local CLIC window (`Soc::select_core`)
+@@ -208,7 +213,7 @@
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
+         }
+     }
+ 
+@@ -334,6 +339,7 @@
+     fn clic_view(&self, a: u32) -> u32 { if self.cur_core == 1 && (CLIC_LOW..CLIC_HIGH).contains(&a) { a ^ 0x1_0000 } else { a } }
+ 
+     fn periph_read(&mut self, addr: u32, size: u32) -> u32 {
++        self.flush_ticks();   // registers must show exact time
+         let a = self.clic_view(addr & !3);
+         let uart = UART_FIFOS.iter().position(|&f| f == a);
+         let before = uart.map(|i| self.periph.uart[i].irq());
+@@ -347,18 +353,20 @@
+     }
+ 
+     fn periph_write(&mut self, addr: u32, v: u32, size: u32) {
++        self.flush_ticks_unbudgeted();   // exact time; the budget is re-derived below
+         let a = self.clic_view(addr & !3);
+         let merge = |old: u32| match size {
+             4 => v,
+             1 => { let sh = (addr & 3) * 8; (old & !(0xff << sh)) | ((v & 0xff) << sh) }
+             _ => { let sh = (addr & 2) * 8; (old & !(0xffff << sh)) | ((v & 0xffff) << sh) }
+         };
+-        if let Some((m, o)) = Self::mmu_reg(a) { let old = self.mmu_read(m, o); self.mmu_write(m, o, merge(old)); return; }
++        if let Some((m, o)) = Self::mmu_reg(a) { let old = self.mmu_read(m, o); self.mmu_write(m, o, merge(old)); self.refresh_tick_budget(); return; }
+         // The CLIC's control words are four byte registers: a byte write touches its own only.
+         if (CLIC_LOW..CLIC_HIGH).contains(&a) {
+             let lanes = match size { 4 => 0xf, 1 => 1 << (addr & 3), _ => 3 << (addr & 2) };
+             self.periph.clic.write_lanes(a - CLIC_LOW, merge(0), lanes);
+             self.irq_dirty = true;
++            self.refresh_tick_budget();
+             return;
+         }
+         // A sub-word store to a UART FIFO must not read (pop) a received byte to merge into.
+@@ -383,6 +391,7 @@
+             Some(i) => { if self.ena_latency.on_write(old_ena, self.periph.uart[i].int_ena) { self.irq_dirty = true; } else { self.uart_busy = true; } }
+             None => self.irq_dirty = true,
+         }
++        self.refresh_tick_budget();   // the write may have armed something
+     }
+ 
+     /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
+@@ -396,6 +405,7 @@
+             }
+         }
+         for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
++        self.refresh_tick_budget();
+     }
+ 
+     /// I2S1's transmit DMA through the AHB-GDMA (trigger 4), paced by the frame rate: the frames
+@@ -684,6 +694,64 @@
+         }
+     }
+ 
++    /// Devices that need a frequent tick because they have no deadline the budget
++    /// can bound (the S3 bus's `cadence_active`): while one is active the deferral
++    /// cap stays at the original 256-cycle cadence.
++    fn cadence_active(&mut self) -> bool {
++        let p = &mut self.periph;
++        p.spi_exec || p.psram_exec || p.i2s1.poll_active()
++            || p.spi2.dma_tx_pending.is_some() || p.spi2.has_pending_transfer()
++            || !p.gpio.g.changes.is_empty() || !p.gpio.g.input_changes.is_empty()
++            || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
++            || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
++            || self.board.uses_gpio_edges()
++    }
++
++    /// Re-derive how much device time may be deferred: the earliest device
++    /// deadline (timers, DSI vsync, DW-GDMA completion — `cycles_until_timer`
++    /// covers every device with a deadline), queued UART input, a timed SD
++    /// event, or the board's deadline, capped by the cadence above.
++    pub fn refresh_tick_budget(&mut self) {
++        let cap: u64 = if self.cadence_active() { 256 } else { 32768 };
++        let mut budget = (self.periph.cycles_until_timer() as u64).clamp(1, cap);
++        if self.uart_busy {
++            if let Some(d) = self.uart_deadline() { budget = budget.min(d.clamp(1, cap)); }
++        }
++        if self.periph.sdmmc.timed {
++            if let Some(d) = self.timed_sd_deadline(u32::MAX) { budget = budget.min(d.clamp(1, cap)); }
++        }
++        if let Some(d) = self.board.next_deadline() {
++            let until = u64::from(self.tick_pending).saturating_add(d.saturating_sub(self.cycles)).clamp(1, cap);
++            budget = budget.min(until);
++        }
++        self.tick_budget = budget as u32;
++    }
++
++    /// Deliver the deferred device time now.
++    pub fn flush_ticks(&mut self) {
++        let c = std::mem::take(&mut self.tick_pending);
++        if c == 0 { return; }
++        self.devices(c);
++        self.refresh_tick_budget();
++    }
++
++    /// `flush_ticks` for a caller that re-derives the budget itself before
++    /// anything reads it (`tick` and `next_deadline` are its only readers).
++    #[inline]
++    fn flush_ticks_unbudgeted(&mut self) {
++        let c = std::mem::take(&mut self.tick_pending);
++        if c != 0 { self.devices(c); }
++    }
++
++    /// A chip reset recreates the peripherals: no device time is owed to them.
++    pub(crate) fn reset_tick_state(&mut self) { self.tick_pending = 0; self.tick_budget = 1; }
++
++    /// CPU cycles until deferred device work must run.
++    pub fn tick_deadline(&self) -> u64 {
++        let work = self.tick_budget.saturating_sub(self.tick_pending).max(1) as u64;
++        match self.uart_deadline() { Some(d) => work.min(d.max(1)), None => work }
++    }
++
+     fn devices(&mut self, cycles: u32) {
+         if self.periph.spi_exec { self.run_spi(); }
+         // board time first, its input edges after the peripherals (as the S3 bus does)
+@@ -782,11 +850,16 @@
+     fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
+         match self.fetch_bytes(pc) { Some(r) => Ok(r), None => { self.last_fault = Some((pc, false)); Err(Fault::Unmapped) } }
+     }
++    /// Batch device time until the budget deadline (see `refresh_tick_budget`);
++    /// non-zero only when interrupt lines may have moved.
+     fn tick(&mut self, cycles: u32) -> u32 {
+         self.cycles += cycles as u64;
+-        if self.uart_busy && self.ena_latency.tick(cycles as u64) { self.irq_dirty = true; }
+-        self.devices(cycles);
+-        1
++        self.tick_pending += cycles;
++        let due = self.uart_busy && self.ena_latency.tick(cycles as u64);
++        if due { self.irq_dirty = true; }
++        if self.tick_pending < self.tick_budget { return u32::from(due); }
++        self.flush_ticks();
++        u32::from(self.irq_dirty)
+     }
+     #[inline(always)]
+     fn note_pc(&mut self, pc: u32) { self.periph.misc.cur_pc = pc; }
+@@ -1261,6 +1334,26 @@
+         assert_eq!(runs[0].1 > 0, riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none_or(|v| v != "0"), "the outer loop was compiled where there is a JIT");
+     }
+ 
++    /// Device time is batched until the tick budget deadline, and a register
++    /// access flushes it first so registers show exact time.
++    #[test]
++    fn tick_time_is_batched_and_flushed_by_register_access() {
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.refresh_tick_budget();
++        assert!(b.tick_budget > 64, "quiet bus defers past a round: {}", b.tick_budget);
++        assert_eq!(b.tick(64), 0, "no interrupt lines moved");
++        assert_eq!((b.cycles, b.tick_pending), (64, 64));
++        assert_eq!(b.periph.now_ns(), 0, "device time not delivered yet");
++        let _ = b.read32(0x500e_2000).unwrap();   // SYSTIMER: exact time
++        assert_eq!(b.tick_pending, 0);
++        assert!(b.periph.now_ns() > 0, "the read flushed device time");
++        // The deadline bounds the batch: ticking past it flushes in `tick`.
++        b.refresh_tick_budget();
++        let budget = b.tick_budget;
++        assert_eq!(b.tick(budget), u32::from(b.irq_dirty));
++        assert_eq!(b.tick_pending, 0);
++    }
++
+     #[test]
+     fn byte_writes_merge_into_clic_control_words() {
+         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -108,7 +108,7 @@
+     const ROM_ELF: &'static str = R::ROM_ELF;
+     const CPU_HZ: u64 = periph::CPU_HZ;
+     const CORES: usize = 2;
+-    const IDLE_CHUNK: u64 = 64;
++    const IDLE_CHUNK: u64 = 512;
+     const ROM_BOOT_DEFAULT: bool = true;
+     /// 12-byte (dst_start, dst_end, rom_src) entries, as on the C6.
+     const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
+@@ -154,15 +154,13 @@
+ 
+ impl esp_soc::SocBus for SocBus {
+     fn cycles(&self) -> u64 { self.cycles }
+-    fn next_deadline(&self) -> Option<u64> {
+-        let c = self.periph.cycles_until_timer();
+-        // Only while UART input is queued or an INT_ENA latency is pending (one flag test otherwise).
+-        let uart = if self.uart_busy { self.uart_deadline() } else { None };
+-        if self.periph.sdmmc.timed { return self.timed_sd_deadline(c).into_iter().chain(uart).min(); }
+-        match c { u32::MAX => uart, c => Some((c.max(1) as u64).min(uart.unwrap_or(u64::MAX))) }
+-    }
++    fn next_deadline(&self) -> Option<u64> { Some(self.tick_deadline()) }
++    /// `next_deadline` bounds every timed change (the tick budget is derived
++    /// from the device deadlines), so sleeping cores may skip to it.
++    fn idle_skip_limit(&self) -> u64 { self.tick_deadline() }
++    fn flush_ticks(&mut self) { SocBus::flush_ticks(self) }
+     fn irq_dirty(&mut self) -> &mut bool { &mut self.irq_dirty }
+-    fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }
++    fn refresh_irq(&mut self) -> bool { self.periph.refresh_lines(); true }   // a matrix/control/threshold write moves the candidate with sources unchanged
+     fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
+     fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
+     fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
+@@ -247,6 +245,7 @@
+         self.mmu_psram_index = 0;
+         self.invalidate_code();
+         self.reservation = [None; 2];
++        self.reset_tick_state();
+         self.board.guest_reset(self.cycles, cause);
+         self.attach_board_devices();                     // the board's I2C devices, on the new controller
+         for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
+@@ -270,6 +269,7 @@
+         u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
+         self.uart_busy = true;
+         self.irq_dirty |= before != u.irq();
++        self.refresh_tick_budget();   // queued input is paced from the tick
+     }
+     fn uart_input_room(&self, n: usize) -> usize { self.periph.uart.get(n).map_or(0, |u| u.input_room()) }
+     fn pwm_output(&self, pin: u8) -> Option<(f64, u32)> { self.periph.ledc.output(&self.periph.gpio.g, pin).or_else(|| self.periph.mcpwm.iter().find_map(|pwm| pwm.output(&self.periph.gpio.g, pin))) }
