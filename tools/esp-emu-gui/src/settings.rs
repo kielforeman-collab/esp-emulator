@@ -358,6 +358,186 @@ pub struct LibraryMeta {
     pub profile: String,
 }
 
+/// Pointer/keyboard capture mode (B v2 slice 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CaptureMode {
+    /// Direct touch: pointer position is the finger (default).
+    #[default]
+    Touch,
+    /// Mouse capture: click the guest to grab the cursor;
+    /// relative motion moves the finger, left button is
+    /// down/up, Esc releases.
+    Mouse,
+    /// Keyboard capture: arrows move the finger, Space/Enter
+    /// tap, Esc releases; key bindings are suspended while
+    /// captured.
+    Keyboard,
+}
+impl CaptureMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMode::Touch => "Touch",
+            CaptureMode::Mouse => "Mouse capture",
+            CaptureMode::Keyboard => "Keyboard capture",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "touch" => Some(Self::Touch),
+            "mouse" => Some(Self::Mouse),
+            "keyboard" => Some(Self::Keyboard),
+            _ => None,
+        }
+    }
+}
+
+/// Guest zoom mode (B v2 slice 2): fit uses window_scale,
+/// 1:1 / 2:1 size the window to exact guest multiples.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ZoomMode {
+    #[default]
+    Fit,
+    OneToOne,
+    TwoToOne,
+}
+impl ZoomMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ZoomMode::Fit => "Fit",
+            ZoomMode::OneToOne => "1:1",
+            ZoomMode::TwoToOne => "2:1",
+        }
+    }
+    pub fn factor(self, window_scale: f32) -> f32 {
+        match self {
+            ZoomMode::Fit => window_scale.clamp(0.25, 4.0),
+            ZoomMode::OneToOne => 1.0,
+            ZoomMode::TwoToOne => 2.0,
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "fit" => Some(Self::Fit),
+            "1:1" | "1" => Some(Self::OneToOne),
+            "2:1" | "2" => Some(Self::TwoToOne),
+            _ => None,
+        }
+    }
+}
+
+/// One session profile/preset (B v2 slice 2). Empty
+/// firmware/board = keep the current session's.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionProfile {
+    pub name: String,
+    #[serde(default)]
+    pub firmware: String,
+    #[serde(default)]
+    pub board: String,
+    #[serde(default)]
+    pub scaling: Scaling,
+    #[serde(default)]
+    pub theme: Theme,
+    #[serde(default = "default_true")]
+    pub jit: bool,
+    #[serde(default = "default_true")]
+    pub pacing: bool,
+    #[serde(default = "default_speed_limit")]
+    pub speed_limit: f32,
+    #[serde(default)]
+    pub drawer_open: bool,
+    #[serde(default)]
+    pub console_open: bool,
+    #[serde(default)]
+    pub stats_open: bool,
+    #[serde(default)]
+    pub peripherals_open: bool,
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub zoom_mode: ZoomMode,
+    #[serde(default)]
+    pub pixel_grid: bool,
+    #[serde(default = "default_true")]
+    pub touch_viz: bool,
+    /// Hide the chrome on apply (Headless preset).
+    #[serde(default)]
+    pub hide_chrome: bool,
+}
+impl SessionProfile {
+    pub fn builtin(name: &str) -> Self {
+        let mut p = Self {
+            name: name.to_string(),
+            firmware: String::new(),
+            board: String::new(),
+            scaling: Scaling::Nearest,
+            theme: Theme::Dark,
+            jit: true,
+            pacing: true,
+            speed_limit: 1.0,
+            drawer_open: false,
+            console_open: false,
+            stats_open: false,
+            peripherals_open: false,
+            capture_mode: CaptureMode::Touch,
+            zoom_mode: ZoomMode::Fit,
+            pixel_grid: false,
+            touch_viz: true,
+            hide_chrome: false,
+        };
+        match name {
+            "Desk demo" => {
+                p.stats_open = true;
+            }
+            "Touch test" => {
+                p.console_open = true;
+                p.peripherals_open = true;
+                p.stats_open = true;
+            }
+            "Perf" => {
+                p.stats_open = true;
+                p.peripherals_open = true;
+                p.pacing = false;
+                p.speed_limit = 4.0;
+            }
+            "Headless" => {
+                p.hide_chrome = true;
+                p.touch_viz = false;
+            }
+            _ => {}
+        }
+        p
+    }
+    pub fn builtins() -> Vec<Self> {
+        ["Desk demo", "Touch test", "Perf", "Headless"]
+            .iter()
+            .map(|n| Self::builtin(n))
+            .collect()
+    }
+    /// Capture the live settings as a named profile.
+    pub fn from_settings(name: &str, s: &Settings) -> Self {
+        Self {
+            name: name.to_string(),
+            firmware: s.firmware.clone(),
+            board: s.board.clone(),
+            scaling: s.scaling,
+            theme: s.theme,
+            jit: s.jit,
+            pacing: s.pacing,
+            speed_limit: s.speed_limit,
+            drawer_open: s.drawer_open,
+            console_open: s.console_open,
+            stats_open: s.stats_open,
+            peripherals_open: s.peripherals_open,
+            capture_mode: s.capture_mode,
+            zoom_mode: s.zoom_mode,
+            pixel_grid: s.pixel_grid,
+            touch_viz: s.touch_viz,
+            hide_chrome: false,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -433,6 +613,22 @@ pub struct Settings {
     /// Firmware library metadata by path.
     #[serde(default)]
     pub library: Vec<LibraryMeta>,
+    // --- B v2 slice 2 ---
+    #[serde(default)]
+    pub capture_mode: CaptureMode,
+    #[serde(default)]
+    pub zoom_mode: ZoomMode,
+    #[serde(default)]
+    pub pixel_grid: bool,
+    #[serde(default = "default_true")]
+    pub touch_viz: bool,
+    #[serde(default)]
+    pub peripherals_open: bool,
+    /// User session profiles (builtins are computed, not stored).
+    #[serde(default)]
+    pub profiles: Vec<SessionProfile>,
+    #[serde(default)]
+    pub active_profile: String,
 }
 
 impl Default for Settings {
@@ -454,6 +650,13 @@ impl Default for Settings {
             speed_limit: 1.0,
             recents: Vec::new(),
             library: Vec::new(),
+            capture_mode: CaptureMode::Touch,
+            zoom_mode: ZoomMode::Fit,
+            pixel_grid: false,
+            touch_viz: true,
+            peripherals_open: false,
+            profiles: Vec::new(),
+            active_profile: String::new(),
         }
     }
 }
@@ -607,6 +810,35 @@ impl Settings {
     /// Record a launch in recents + library metadata (B v2
     /// slice 1). Most-recent-first, deduped by firmware+board,
     /// capped at 8 recents.
+    /// Apply a session profile to these settings. Firmware/
+    /// board only change when the profile names them. Returns
+    /// true when core controls changed (restart to apply).
+    pub fn apply_profile(&mut self, p: &SessionProfile) -> bool {
+        let core_changed = self.jit != p.jit
+            || self.pacing != p.pacing
+            || (self.speed_limit - p.speed_limit).abs() > f32::EPSILON;
+        if !p.firmware.is_empty() {
+            self.firmware = p.firmware.clone();
+        }
+        if !p.board.is_empty() {
+            self.board = p.board.clone();
+        }
+        self.scaling = p.scaling;
+        self.theme = p.theme;
+        self.jit = p.jit;
+        self.pacing = p.pacing;
+        self.speed_limit = p.speed_limit;
+        self.drawer_open = p.drawer_open;
+        self.console_open = p.console_open;
+        self.stats_open = p.stats_open;
+        self.peripherals_open = p.peripherals_open;
+        self.capture_mode = p.capture_mode;
+        self.zoom_mode = p.zoom_mode;
+        self.pixel_grid = p.pixel_grid;
+        self.touch_viz = p.touch_viz;
+        self.active_profile = p.name.clone();
+        core_changed
+    }
     pub fn record_launch(&mut self, firmware: &str, board: &str, chip: &str, now_unix: u64) {
         self.recents
             .retain(|r| !(r.firmware == firmware && r.board == board));
@@ -682,6 +914,13 @@ pub fn exit_save_session_to(
     s.speed_limit = snapshot.speed_limit;
     s.recents = snapshot.recents.clone();
     s.library = snapshot.library.clone();
+    s.capture_mode = snapshot.capture_mode;
+    s.zoom_mode = snapshot.zoom_mode;
+    s.pixel_grid = snapshot.pixel_grid;
+    s.touch_viz = snapshot.touch_viz;
+    s.peripherals_open = snapshot.peripherals_open;
+    s.profiles = snapshot.profiles.clone();
+    s.active_profile = snapshot.active_profile.clone();
     s.save_to(path)
         .map_err(|e| format!("session save to {path:?} failed: {e}"))?;
     Ok(s)
@@ -915,6 +1154,33 @@ mod tests {
         assert!(warn.is_none());
         assert_eq!(back.firmware, "two.bin");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profiles_builtin_and_apply() {
+        let names: Vec<_> = SessionProfile::builtins()
+            .iter()
+            .map(|p| p.name.clone())
+            .collect();
+        assert_eq!(names, vec!["Desk demo", "Touch test", "Perf", "Headless"]);
+        let mut s = Settings::default();
+        s.firmware = "keep.bin".to_string();
+        let perf = SessionProfile::builtin("Perf");
+        assert!(s.apply_profile(&perf));
+        assert_eq!(s.firmware, "keep.bin"); // empty = keep current
+        assert!(!s.pacing && s.stats_open && s.peripherals_open);
+        assert_eq!(s.active_profile, "Perf");
+        // Round-trip through TOML incl. user profile.
+        s.profiles.push(SessionProfile::from_settings("Mine", &s));
+        s.capture_mode = CaptureMode::Keyboard;
+        s.zoom_mode = ZoomMode::TwoToOne;
+        s.pixel_grid = true;
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(back.profiles.len(), 1);
+        assert_eq!(back.capture_mode, CaptureMode::Keyboard);
+        assert_eq!(back.zoom_mode.factor(1.5), 2.0);
+        assert_eq!(ZoomMode::Fit.factor(1.5), 1.5);
+        assert!(back.pixel_grid && back.touch_viz);
     }
 
     #[test]

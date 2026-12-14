@@ -132,6 +132,13 @@ fn main() {
         log_level,
         screen_launcher,
         pause_at,
+        profile: cli_profile,
+        capture: cli_capture,
+        zoom: cli_zoom,
+        pixel_grid: cli_pixel_grid,
+        touch_viz: cli_touch_viz,
+        overlay: cli_overlay,
+        hold_touch,
     } = cli;
     // Audit L5: levelled logging from here on; the file tee
     // attaches when the log file is created below (earlier
@@ -155,6 +162,35 @@ fn main() {
     }
     if let Some(scaling) = cli_scaling {
         settings.scaling = scaling;
+    }
+    // B v2 slice 2 CLI overrides.
+    if !cli_profile.is_empty() {
+        let prof = settings::SessionProfile::builtins()
+            .into_iter()
+            .chain(settings.profiles.iter().cloned())
+            .find(|p| p.name.eq_ignore_ascii_case(&cli_profile));
+        match prof {
+            Some(p) => {
+                settings.apply_profile(&p);
+                log_info!("gui: profile applied: {}", p.name);
+            }
+            None => {
+                log_error!("gui: unknown --profile {cli_profile:?}");
+                usage();
+            }
+        }
+    }
+    if let Some(c) = cli_capture {
+        settings.capture_mode = c;
+    }
+    if let Some(z) = cli_zoom {
+        settings.zoom_mode = z;
+    }
+    if cli_pixel_grid {
+        settings.pixel_grid = true;
+    }
+    if let Some(v) = cli_touch_viz {
+        settings.touch_viz = v;
     }
     let firmware = settings.firmware.clone();
     let board = settings.board.clone();
@@ -321,12 +357,12 @@ fn main() {
     // restart).
     let paused_flag = Arc::new(AtomicBool::new(false));
     let session_gen = Arc::new(AtomicU64::new(0));
-    let mut input_sender: Option<std::sync::mpsc::SyncSender<GuiInput>> = None;
+    let mut input_sender: Option<std::sync::mpsc::SyncSender<(GuiInput, Instant)>> = None;
     let mut query_sender: Option<std::sync::mpsc::SyncSender<ControlQuery>> = None;
     let input_handle = if false {
         None
     } else {
-        let (input_tx, input_rx) = sync_channel::<GuiInput>(64);
+        let (input_tx, input_rx) = sync_channel::<(GuiInput, Instant)>(64);
         let (query_tx, query_rx) = sync_channel::<ControlQuery>(16);
         let ctl_stats = control_stats.clone();
         let ctl_stop = stop.clone();
@@ -384,6 +420,12 @@ fn main() {
             scripted.push_back((base + step * k, GuiInput::TouchMove(x, y)));
         }
         scripted.push_back((base + step * 4, GuiInput::TouchUp));
+    }
+    if let Some(h) = hold_touch {
+        scripted.push_back((
+            Duration::from_secs_f64(h.at_secs),
+            GuiInput::TouchDown(h.x, h.y),
+        ));
     }
     // Sort by fire time (taps and drags interleave).
     {
@@ -464,6 +506,11 @@ fn main() {
     chrome.has_session = !launcher_first;
     if launcher_first || screen_launcher {
         chrome.screen = crate::chrome::Screen::Launcher;
+    }
+    match cli_overlay.as_str() {
+        "palette" => chrome.palette_open = true,
+        "shortcuts" => chrome.shortcuts_open = true,
+        _ => {}
     }
     if !launcher_first {
         chrome
@@ -570,6 +617,11 @@ fn main() {
         pending_release: false,
         last_chrome_pass: Instant::now(),
         pause_at: pause_at.map(Duration::from_secs_f64),
+        modifiers: winit::event::Modifiers::default(),
+        capture_active: false,
+        finger: (640, 400),
+        active_touches: std::collections::HashMap::new(),
+        recent_tap: None,
     };
     let r = event_loop.run(move |event, elwt| app.handle_event(event, elwt));
     if let Err(e) = r {
@@ -666,6 +718,12 @@ fn main() {
         control_stats.errors.load(Ordering::Relaxed),
         control_stats.dropped.load(Ordering::Relaxed),
         control_stats.held.load(Ordering::Relaxed)
+    );
+    log_info!(
+        "gui:   input ack latency: avg {:.2} ms max {:.2} ms ({} samples)",
+        control_stats.latency_avg_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        control_stats.latency_max_us.load(Ordering::Relaxed) as f64 / 1000.0,
+        control_stats.latency_samples.load(Ordering::Relaxed)
     );
     log_info!(
         "gui:   queries answered: {} restarts: {} console lines: {}",

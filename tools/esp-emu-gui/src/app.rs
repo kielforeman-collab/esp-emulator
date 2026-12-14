@@ -10,7 +10,7 @@
 //! arms — those two copies had already diverged once (see
 //! `present`).
 
-use crate::chrome::{Chrome, ConsoleLog, HudData, Screen};
+use crate::chrome::{Chrome, ConsoleLog, HudData, Screen, TouchPoint};
 use crate::control::{send_input, ControlQuery, ControlStats, GuiInput, PartInfo};
 use crate::cosim::CosimStats;
 use crate::emu::{poll_core_died, restart_emu, set_paused, stop_emu, EmuConfig, EmuProc};
@@ -26,9 +26,13 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Event, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
+use winit::event::{
+    DeviceEvent, ElementState, Event, KeyEvent, Modifiers, MouseButton, Touch, TouchPhase,
+    WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::CursorGrabMode;
 use winit::window::Window;
 
 fn write_png(frame: &Frame, path: &str) -> std::io::Result<()> {
@@ -261,7 +265,7 @@ pub(crate) struct App {
     pub(crate) shared: Arc<SharedFrame>,
     pub(crate) stats: Arc<CosimStats>,
     pub(crate) console: Arc<ConsoleLog>,
-    pub(crate) input_tx: Option<SyncSender<GuiInput>>,
+    pub(crate) input_tx: Option<SyncSender<(GuiInput, Instant)>>,
     pub(crate) query_tx: Option<SyncSender<ControlQuery>>,
     pub(crate) control_stats: Arc<ControlStats>,
     pub(crate) part_info: Arc<PartInfo>,
@@ -369,9 +373,120 @@ pub(crate) struct App {
     /// Last chrome (egui) pass time, for the ~60/s chrome-only
     /// pass throttle (spin fix, see `on_redraw`).
     pub(crate) last_chrome_pass: Instant,
+    // --- B v2 slice 2 ---
+    pub(crate) modifiers: Modifiers,
+    /// Mouse/keyboard capture grabbed (Esc releases).
+    pub(crate) capture_active: bool,
+    /// Virtual finger for mouse/keyboard capture (guest px).
+    pub(crate) finger: (u16, u16),
+    /// Active touch points by source id (0 = mouse/scripted,
+    /// winit touch ids otherwise) for visualization. Only the
+    /// first drives the guest (GT911 model is single-point);
+    /// extras are indicators, labelled as such.
+    pub(crate) active_touches: std::collections::HashMap<u64, (u16, u16)>,
+    /// Last tap flash (pos, when) for touch visualization.
+    pub(crate) recent_tap: Option<(u16, u16, Instant)>,
 }
 
 impl App {
+    fn send_touch(&mut self, ev: GuiInput) {
+        match ev {
+            GuiInput::TouchDown(x, y) | GuiInput::TouchMove(x, y) => {
+                self.active_touches.insert(0, (x, y));
+                self.finger = (x, y);
+            }
+            GuiInput::TouchTap(x, y) => {
+                self.recent_tap = Some((x, y, Instant::now()));
+                self.finger = (x, y);
+            }
+            GuiInput::TouchUp => {
+                if let Some((x, y)) = self.active_touches.remove(&0) {
+                    self.recent_tap = Some((x, y, Instant::now()));
+                }
+            }
+            GuiInput::Reset => {}
+        }
+        if let Some(tx) = self.input_tx.as_ref() {
+            send_input(tx, &self.control_stats, ev);
+        }
+    }
+
+    fn touch_points(&self) -> Vec<TouchPoint> {
+        let mut pts: Vec<TouchPoint> = self
+            .active_touches
+            .iter()
+            .map(|(id, (x, y))| TouchPoint {
+                gx: *x,
+                gy: *y,
+                active: true,
+                label: if *id == 0 {
+                    "touch".into()
+                } else {
+                    format!("touch#{id}")
+                },
+            })
+            .collect();
+        if pts.is_empty() {
+            if let Some((x, y, at)) = self.recent_tap {
+                if at.elapsed() < Duration::from_secs(3) {
+                    pts.push(TouchPoint {
+                        gx: x,
+                        gy: y,
+                        active: false,
+                        label: "tap".into(),
+                    });
+                }
+            }
+        }
+        pts
+    }
+
+    fn apply_zoom(&self) {
+        let (f, _) = self.shared.get();
+        let zoom = self
+            .chrome
+            .settings
+            .zoom_mode
+            .factor(self.chrome.settings.window_scale);
+        let _ = self.window.request_inner_size(LogicalSize::new(
+            f.width as f64 * zoom as f64,
+            f.height as f64 * zoom as f64,
+        ));
+    }
+
+    fn set_capture(&mut self, grab: bool) {
+        use crate::settings::CaptureMode;
+        if grab && self.chrome.settings.capture_mode == CaptureMode::Touch {
+            self.chrome.status = "touch capture is direct — nothing to grab".into();
+            return;
+        }
+        if grab && self.chrome.settings.capture_mode == CaptureMode::Mouse {
+            let locked = self.window.set_cursor_grab(CursorGrabMode::Locked);
+            if locked.is_err() {
+                let _ = self.window.set_cursor_grab(CursorGrabMode::Confined);
+            }
+            self.window.set_cursor_visible(false);
+        }
+        if !grab {
+            let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            self.window.set_cursor_visible(true);
+            if self.pressed {
+                self.pressed = false;
+                self.send_touch(GuiInput::TouchUp);
+            }
+        }
+        self.capture_active = grab;
+        self.chrome.status = if grab {
+            format!(
+                "{} grabbed — Esc releases",
+                self.chrome.settings.capture_mode.label()
+            )
+        } else {
+            "capture released".into()
+        };
+        self.window.request_redraw();
+    }
+
     /// Pause/resume toggle (button and key share this).
     /// Ordering matters for audit L9: pausing sets the shared
     /// flag *before* SIGSTOP so the control thread holds new
@@ -518,9 +633,7 @@ impl App {
                         position.y,
                         self.chrome.settings.scaling,
                     );
-                    if let Some(tx) = self.input_tx.as_ref() {
-                        send_input(tx, &self.control_stats, GuiInput::TouchMove(gx, gy));
-                    }
+                    self.send_touch(GuiInput::TouchMove(gx, gy));
                 }
             }
             Event::WindowEvent {
@@ -533,6 +646,15 @@ impl App {
                 ..
             } => match state {
                 ElementState::Pressed => {
+                    if self.capture_active
+                        && self.chrome.settings.capture_mode == crate::settings::CaptureMode::Mouse
+                    {
+                        if !self.pressed {
+                            self.pressed = true;
+                            self.send_touch(GuiInput::TouchDown(self.finger.0, self.finger.1));
+                        }
+                        return;
+                    }
                     if egui_consumed {
                         // egui already knows this press is over a
                         // panel (prior hover): it will evaluate the
@@ -550,9 +672,7 @@ impl App {
                             self.cursor.1,
                             self.chrome.settings.scaling,
                         );
-                        if let Some(tx) = self.input_tx.as_ref() {
-                            send_input(tx, &self.control_stats, GuiInput::TouchDown(gx, gy));
-                        }
+                        self.send_touch(GuiInput::TouchDown(gx, gy));
                         return;
                     }
                     // Chrome hidden but the cursor position was
@@ -597,16 +717,17 @@ impl App {
                         self.pending_release = true;
                     } else if self.pressed {
                         self.pressed = false;
-                        if let Some(tx) = self.input_tx.as_ref() {
-                            send_input(tx, &self.control_stats, GuiInput::TouchUp);
-                        }
+                        self.send_touch(GuiInput::TouchUp);
                     }
                 }
             },
             Event::WindowEvent {
                 event:
                     WindowEvent::Touch(Touch {
-                        phase, location, ..
+                        phase,
+                        location,
+                        id,
+                        ..
                     }),
                 ..
             } => {
@@ -622,13 +743,20 @@ impl App {
                         if egui_consumed {
                             return;
                         }
+                        // Multi-touch: extra fingers are
+                        // indicators only (GT911 model is
+                        // single-point); first finger drives.
+                        if !self.active_touches.is_empty() && id != 0 {
+                            self.active_touches.insert(id, (gx, gy));
+                            self.window.request_redraw();
+                            return;
+                        }
+                        self.active_touches.insert(id, (gx, gy));
                         self.cursor = (location.x, location.y);
                         self.cursor_known = true;
                         if !self.chrome.visible {
                             self.pressed = true;
-                            if let Some(tx) = self.input_tx.as_ref() {
-                                send_input(tx, &self.control_stats, GuiInput::TouchDown(gx, gy));
-                            }
+                            self.send_touch(GuiInput::TouchDown(gx, gy));
                             return;
                         }
                         // Same deferral as a mouse press: a tap
@@ -649,21 +777,22 @@ impl App {
                         }
                     }
                     TouchPhase::Moved => {
+                        if self.active_touches.contains_key(&id) && id != 0 {
+                            self.active_touches.insert(id, (gx, gy));
+                            self.window.request_redraw();
+                        }
                         self.cursor = (location.x, location.y);
                         if self.pressed && !egui_consumed {
-                            if let Some(tx) = self.input_tx.as_ref() {
-                                send_input(tx, &self.control_stats, GuiInput::TouchMove(gx, gy));
-                            }
+                            self.send_touch(GuiInput::TouchMove(gx, gy));
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.active_touches.remove(&id);
                         if self.pending_press.is_some() {
                             self.pending_release = true;
                         } else if self.pressed {
                             self.pressed = false;
-                            if let Some(tx) = self.input_tx.as_ref() {
-                                send_input(tx, &self.control_stats, GuiInput::TouchUp);
-                            }
+                            self.send_touch(GuiInput::TouchUp);
                         }
                     }
                 }
@@ -682,9 +811,11 @@ impl App {
                 }
                 if self.pressed {
                     self.pressed = false;
-                    if let Some(tx) = self.input_tx.as_ref() {
-                        send_input(tx, &self.control_stats, GuiInput::TouchUp);
-                    }
+                    self.send_touch(GuiInput::TouchUp);
+                }
+                self.active_touches.clear();
+                if self.capture_active {
+                    self.set_capture(false);
                 }
             }
             Event::WindowEvent {
@@ -707,6 +838,54 @@ impl App {
                 // Run H (one X press, two log lines) were a repeat
                 // (or the exit screenshot, now labelled "exit").
                 if repeat || captured_key {
+                    return;
+                }
+                // Slice 2 chords, before bindings/text fields:
+                // Ctrl/Cmd-K palette, Esc releases capture.
+                let mods = self.modifiers.state();
+                if code == KeyCode::KeyK && (mods.control_key() || mods.super_key()) {
+                    self.chrome.visible = true;
+                    self.chrome.palette_open = !self.chrome.palette_open;
+                    self.window.request_redraw();
+                    return;
+                }
+                if code == KeyCode::Escape && self.capture_active {
+                    self.set_capture(false);
+                    return;
+                }
+                if self.capture_active
+                    && self.chrome.settings.capture_mode == crate::settings::CaptureMode::Keyboard
+                {
+                    let step: i32 = if mods.shift_key() { 1 } else { 10 };
+                    let (f, _) = self.shared.get();
+                    let (mut x, mut y) = (self.finger.0 as i32, self.finger.1 as i32);
+                    match code {
+                        KeyCode::ArrowLeft => x -= step,
+                        KeyCode::ArrowRight => x += step,
+                        KeyCode::ArrowUp => y -= step,
+                        KeyCode::ArrowDown => y += step,
+                        KeyCode::Space => {
+                            if !self.pressed {
+                                self.pressed = true;
+                                self.send_touch(GuiInput::TouchDown(self.finger.0, self.finger.1));
+                            }
+                            return;
+                        }
+                        KeyCode::Enter => {
+                            self.send_touch(GuiInput::TouchTap(self.finger.0, self.finger.1));
+                            return;
+                        }
+                        _ => return, // bindings suspended while captured
+                    }
+                    self.finger = (
+                        x.clamp(0, (f.width.max(1) - 1) as i32) as u16,
+                        y.clamp(0, (f.height.max(1) - 1) as i32) as u16,
+                    );
+                    self.active_touches.insert(0, self.finger);
+                    if self.pressed {
+                        self.send_touch(GuiInput::TouchMove(self.finger.0, self.finger.1));
+                    }
+                    self.window.request_redraw();
                     return;
                 }
                 // Bindings yield only when a text field has
@@ -784,6 +963,58 @@ impl App {
                 event: WindowEvent::CloseRequested,
                 ..
             } => elwt.exit(),
+            Event::WindowEvent {
+                event: WindowEvent::ModifiersChanged(m),
+                ..
+            } => {
+                self.modifiers = m;
+            }
+            Event::DeviceEvent {
+                event: DeviceEvent::MouseMotion { delta },
+                ..
+            } => {
+                // Mouse capture: relative motion moves the
+                // virtual finger; button state is touch down/up.
+                if self.capture_active
+                    && self.chrome.settings.capture_mode == crate::settings::CaptureMode::Mouse
+                {
+                    let (f, _) = self.shared.get();
+                    let nx = (self.finger.0 as f64 + delta.0)
+                        .clamp(0.0, (f.width.max(1) - 1) as f64)
+                        as u16;
+                    let ny = (self.finger.1 as f64 + delta.1)
+                        .clamp(0.0, (f.height.max(1) - 1) as f64)
+                        as u16;
+                    self.finger = (nx, ny);
+                    self.active_touches.insert(0, (nx, ny));
+                    if self.pressed {
+                        self.send_touch(GuiInput::TouchMove(nx, ny));
+                    }
+                    self.window.request_redraw();
+                }
+            }
+            Event::WindowEvent {
+                event:
+                    WindowEvent::KeyboardInput {
+                        event:
+                            KeyEvent {
+                                physical_key: PhysicalKey::Code(code),
+                                state: ElementState::Released,
+                                ..
+                            },
+                        ..
+                    },
+                ..
+            } => {
+                if self.capture_active
+                    && self.chrome.settings.capture_mode == crate::settings::CaptureMode::Keyboard
+                    && code == KeyCode::Space
+                    && self.pressed
+                {
+                    self.pressed = false;
+                    self.send_touch(GuiInput::TouchUp);
+                }
+            }
             Event::AboutToWait => self.on_about_to_wait(elwt),
             _ => {}
         }
@@ -893,6 +1124,17 @@ impl App {
                 held_now: self.control_stats.held_now.load(Ordering::Relaxed),
                 input_acked: self.control_stats.acked.load(Ordering::Relaxed),
                 input_errors: self.control_stats.errors.load(Ordering::Relaxed),
+                latency_last_ms: self.control_stats.latency_last_us.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                latency_avg_ms: self.control_stats.latency_avg_us.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                latency_max_ms: self.control_stats.latency_max_us.load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                latency_samples: self.control_stats.latency_samples.load(Ordering::Relaxed),
+                touch_points: self.touch_points(),
+                board: self.board.clone(),
+                chip: self.cfg.chip.clone(),
+                capture_active: self.capture_active,
                 state: if self.chrome.core_died.is_some() {
                     "core died".to_string()
                 } else if self.chrome.paused {
@@ -924,11 +1166,7 @@ impl App {
                 self.chrome.visible = false;
             }
             if cf.actions.fit_window {
-                let zoom = self.chrome.settings.window_scale.clamp(0.25, 4.0);
-                let _ = self.window.request_inner_size(LogicalSize::new(
-                    f.width as f64 * zoom as f64,
-                    f.height as f64 * zoom as f64,
-                ));
+                self.apply_zoom();
             }
             if cf.actions.screenshot {
                 let path = if self.screenshot_path.is_empty() {
@@ -1008,6 +1246,62 @@ impl App {
                     }
                 }
             }
+            if cf.actions.zoom_changed {
+                self.apply_zoom();
+            }
+            if cf.actions.capture_toggle {
+                let grab = !self.capture_active;
+                self.set_capture(grab);
+            }
+            if cf.actions.open_file {
+                // rfd native dialog (slice 2; deferred from
+                // slice 1 when the crate was unavailable).
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Firmware", &["bin"])
+                    .set_title("Open firmware .bin")
+                    .pick_file()
+                {
+                    let p = path.to_string_lossy().into_owned();
+                    let chip = library::detect_chip(&path).unwrap_or("unknown");
+                    self.chrome.settings.firmware = p.clone();
+                    if !self.chrome.firmware_files.contains(&p) {
+                        self.chrome.firmware_files.push(p.clone());
+                    }
+                    self.chrome.invalidate_library();
+                    self.chrome.screen = Screen::Launcher;
+                    self.chrome.status = format!("added {p} (detected chip: {chip})");
+                }
+            }
+            if let Some(profile) = cf.actions.apply_profile {
+                let core_changed = self.chrome.settings.apply_profile(&profile);
+                self.pixels
+                    .set_scaling_mode(self.chrome.settings.scaling.pixels_mode());
+                let sz = self.window.inner_size();
+                let _ = self.pixels.resize_surface(sz.width, sz.height);
+                self.cfg.jit = self.chrome.settings.jit;
+                self.cfg.pacing = self.chrome.settings.pacing;
+                self.cfg.speed_limit = self.chrome.settings.speed_limit;
+                if profile.hide_chrome {
+                    self.chrome.visible = false;
+                }
+                self.chrome.status = format!("profile applied: {}", profile.name);
+                if !profile.firmware.is_empty() {
+                    let chip = library::detect_chip(std::path::Path::new(&profile.firmware))
+                        .unwrap_or("")
+                        .to_string();
+                    self.launch_pending = Some((
+                        profile.firmware.clone(),
+                        self.chrome.settings.board.clone(),
+                        chip,
+                    ));
+                } else if core_changed && self.chrome.has_session {
+                    self.restart_pending = Some((
+                        self.chrome.settings.firmware.clone(),
+                        self.chrome.settings.board.clone(),
+                    ));
+                }
+                self.apply_zoom();
+            }
             // Render: guest texture first, chrome panels over
             // it, one present. A chrome-only redraw still
             // presents the current guest frame — that is not
@@ -1075,15 +1369,11 @@ impl App {
         );
         self.cursor = (px, py);
         self.pressed = true;
-        if let Some(tx) = self.input_tx.as_ref() {
-            send_input(tx, &self.control_stats, GuiInput::TouchDown(gx, gy));
-        }
+        self.send_touch(GuiInput::TouchDown(gx, gy));
         if self.pending_release {
             self.pending_release = false;
             self.pressed = false;
-            if let Some(tx) = self.input_tx.as_ref() {
-                send_input(tx, &self.control_stats, GuiInput::TouchUp);
-            }
+            self.send_touch(GuiInput::TouchUp);
         }
     }
 
@@ -1152,9 +1442,7 @@ impl App {
         while let Some((at, _)) = self.scripted.front() {
             if self.start.elapsed() >= *at {
                 let (_, ev) = self.scripted.pop_front().unwrap();
-                if let Some(tx) = self.input_tx.as_ref() {
-                    send_input(tx, &self.control_stats, ev);
-                }
+                self.send_touch(ev);
             } else {
                 break;
             }

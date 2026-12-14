@@ -20,9 +20,12 @@
 //! button while running (the session keeps running behind
 //! it; launching another firmware restarts the core).
 
+use crate::input::{guest_rect, guest_to_window};
 use crate::library::{self, FirmwareInfo, BOARD_CARDS};
 use crate::log::Level;
-use crate::settings::{BindingAction, Scaling, Settings, Theme};
+use crate::settings::{
+    BindingAction, CaptureMode, Scaling, SessionProfile, Settings, Theme, ZoomMode,
+};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +98,28 @@ pub struct HudData {
     pub input_errors: u64,
     /// "running" / "paused" / "core died" / "launcher".
     pub state: String,
+    // --- B v2 slice 2 ---
+    /// Input ack latency ms (queue -> control-tcp ok).
+    pub latency_last_ms: f64,
+    pub latency_avg_ms: f64,
+    pub latency_max_ms: f64,
+    pub latency_samples: u64,
+    /// Active/recent touch points for visualization.
+    pub touch_points: Vec<TouchPoint>,
+    pub board: String,
+    pub chip: String,
+    /// Mouse/keyboard capture currently grabbed.
+    pub capture_active: bool,
+}
+
+/// One touch-visualization marker (guest coordinates).
+#[derive(Clone)]
+pub struct TouchPoint {
+    pub gx: u16,
+    pub gy: u16,
+    /// Finger currently down (vs recent-tap flash).
+    pub active: bool,
+    pub label: String,
 }
 
 /// Actions the chrome requests. app.rs acts after the pass.
@@ -122,6 +147,13 @@ pub struct ChromeActions {
     pub log_level: Option<Level>,
     /// Export console lines to this path.
     pub export_console: Option<String>,
+    // --- B v2 slice 2 ---
+    pub apply_profile: Option<SessionProfile>,
+    pub open_file: bool,
+    /// Zoom mode changed: resize window to guest x factor.
+    pub zoom_changed: bool,
+    /// Toggle mouse/keyboard capture grab.
+    pub capture_toggle: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +168,7 @@ struct Sample {
     fps: f64,
     frame_ms: f64,
     core_pct: f64,
+    latency_ms: f64,
 }
 
 pub struct Chrome {
@@ -171,6 +204,12 @@ pub struct Chrome {
     last_sample: Instant,
     console_level: Option<Level>,
     applied_theme: Option<Theme>,
+    // --- B v2 slice 2 ---
+    pub palette_open: bool,
+    palette_filter: String,
+    palette_sel: usize,
+    pub shortcuts_open: bool,
+    profile_name_input: String,
 }
 
 pub struct ChromeFrame {
@@ -237,6 +276,11 @@ impl Chrome {
             last_sample: Instant::now(),
             console_level: None,
             applied_theme: None,
+            palette_open: false,
+            palette_filter: String::new(),
+            palette_sel: 0,
+            shortcuts_open: false,
+            profile_name_input: String::new(),
         }
     }
 
@@ -378,6 +422,7 @@ impl Chrome {
                 fps: hud.fps_instant,
                 frame_ms,
                 core_pct: hud.core_speed_pct,
+                latency_ms: hud.latency_last_ms,
             });
             while self.stats.len() > 240 {
                 self.stats.pop_front();
@@ -386,9 +431,24 @@ impl Chrome {
         let raw_input = self.state.take_egui_input(window);
         let mut actions = ChromeActions::default();
         let ctx = self.ctx.clone();
-        let full_output = ctx.run_ui(raw_input, |ui| match self.screen {
-            Screen::Launcher => self.launcher_ui(ui, &mut actions),
-            Screen::Running => self.running_ui(ui, window, hud, console, &mut actions),
+        // Ctrl/Cmd-K opens the command palette (egui sees the
+        // chord; app.rs handles it too when chrome is hidden).
+        if ctx.input(|i| i.key_pressed(egui::Key::K) && (i.modifiers.command || i.modifiers.ctrl)) {
+            self.palette_open = !self.palette_open;
+            self.palette_filter.clear();
+            self.palette_sel = 0;
+        }
+        let full_output = ctx.run_ui(raw_input, |ui| {
+            match self.screen {
+                Screen::Launcher => self.launcher_ui(ui, &mut actions),
+                Screen::Running => self.running_ui(ui, window, hud, console, &mut actions),
+            }
+            if self.palette_open {
+                self.palette_ui(ui, &mut actions);
+            }
+            if self.shortcuts_open {
+                self.shortcuts_ui(ui);
+            }
         });
         if let Ok(mut snap) = self.snapshot.lock() {
             *snap = self.settings.clone();
@@ -575,6 +635,20 @@ impl Chrome {
                     ui.label("No .bin files discovered in the launch directory.");
                 }
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open .bin file…").clicked() {
+                        actions.open_file = true;
+                    }
+                    if ui.button("Command palette (Ctrl-K)").clicked() {
+                        self.palette_open = true;
+                    }
+                    if ui.button("Shortcuts").clicked() {
+                        self.shortcuts_open = true;
+                    }
+                });
+                ui.add_space(8.0);
+                self.profiles_ui(ui, actions);
+                ui.add_space(8.0);
                 self.core_controls_ui(ui, actions);
                 if !self.status.is_empty() {
                     ui.label(&self.status);
@@ -641,6 +715,14 @@ impl Chrome {
                 ui.toggle_value(&mut self.settings.drawer_open, "Session");
                 ui.toggle_value(&mut self.settings.console_open, "Console");
                 ui.toggle_value(&mut self.settings.stats_open, "Stats");
+                ui.toggle_value(&mut self.settings.peripherals_open, "Peripherals");
+                if ui
+                    .button("⌘K")
+                    .on_hover_text("Command palette (Ctrl/Cmd-K)")
+                    .clicked()
+                {
+                    self.palette_open = true;
+                }
                 ui.separator();
                 theme_toggle(ui, &mut self.settings.theme);
                 if ui
@@ -730,6 +812,16 @@ impl Chrome {
                     "core ~{:.0}% · gui ~{:.1}% · input ack {} err {}",
                     hud.core_speed_pct, hud.gui_cpu_pct, hud.input_acked, hud.input_errors
                 ));
+                if hud.latency_samples > 0 {
+                    ui.separator();
+                    ui.label(format!("ack {:.1} ms", hud.latency_avg_ms));
+                }
+                ui.separator();
+                ui.label(format!(
+                    "{}{}",
+                    self.settings.capture_mode.label(),
+                    if hud.capture_active { " ●" } else { "" }
+                ));
                 if !hud.parts.is_empty() {
                     let names: Vec<&str> = hud.parts.iter().map(|(n, _)| n.as_str()).collect();
                     ui.separator();
@@ -778,9 +870,31 @@ impl Chrome {
                         "identity: pres {} + coal {} vs recv {}",
                         hud.frames_presented, hud.frames_coalesced, hud.frames_received
                     ));
+                    sparkline(
+                        ui,
+                        "ack ms",
+                        &self.stats.iter().map(|s| s.latency_ms).collect::<Vec<_>>(),
+                        hud.latency_last_ms,
+                    );
+                    ui.label(format!(
+                        "ack latency avg {:.2} ms · max {:.2} · {} samples",
+                        hud.latency_avg_ms, hud.latency_max_ms, hud.latency_samples
+                    ));
                     ui.label(format!("held input now: {}", hud.held_now));
                 });
         }
+        // Peripherals panel (right, slice 2).
+        if self.settings.peripherals_open {
+            egui::Panel::right("chrome-peripherals")
+                .resizable(true)
+                .default_size(300.0)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        self.peripherals_ui(ui, hud);
+                    });
+                });
+        }
+        self.overlay_ui(ui, window, hud);
         // Console drawer (bottom, above status bar).
         if self.settings.console_open {
             egui::Panel::bottom("chrome-console")
@@ -845,6 +959,51 @@ impl Chrome {
         if !self.status.is_empty() {
             ui.label(&self.status);
         }
+        ui.separator();
+        self.profiles_ui(ui, actions);
+        ui.separator();
+        ui.label(egui::RichText::new("Capture / zoom / overlay").strong());
+        ui.horizontal(|ui| {
+            for mode in [
+                CaptureMode::Touch,
+                CaptureMode::Mouse,
+                CaptureMode::Keyboard,
+            ] {
+                if ui
+                    .selectable_label(self.settings.capture_mode == mode, mode.label())
+                    .clicked()
+                {
+                    self.settings.capture_mode = mode;
+                }
+            }
+            if self.settings.capture_mode != CaptureMode::Touch
+                && ui.button("Grab / release (Esc)").clicked()
+            {
+                actions.capture_toggle = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Zoom:");
+            for zm in [ZoomMode::Fit, ZoomMode::OneToOne, ZoomMode::TwoToOne] {
+                if ui
+                    .selectable_label(self.settings.zoom_mode == zm, zm.label())
+                    .clicked()
+                {
+                    self.settings.zoom_mode = zm;
+                    actions.zoom_changed = true;
+                }
+            }
+            ui.toggle_value(&mut self.settings.pixel_grid, "Pixel grid");
+            ui.toggle_value(&mut self.settings.touch_viz, "Touch viz");
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Open .bin file…").clicked() {
+                actions.open_file = true;
+            }
+            if ui.button("Shortcuts").clicked() {
+                self.shortcuts_open = true;
+            }
+        });
         ui.separator();
         self.core_controls_ui(ui, actions);
         ui.separator();
@@ -949,6 +1108,444 @@ impl Chrome {
         }
     }
 
+    /// Command palette (Ctrl/Cmd-K): filter + arrow/enter/click.
+    fn palette_ui(&mut self, ui: &mut egui::Ui, actions: &mut ChromeActions) {
+        let cmds = self.palette_commands();
+        let filter = self.palette_filter.to_lowercase();
+        let shown: Vec<usize> = cmds
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| filter.is_empty() || name.to_lowercase().contains(&filter))
+            .map(|(i, _)| i)
+            .collect();
+        if self.palette_sel >= shown.len() {
+            self.palette_sel = shown.len().saturating_sub(1);
+        }
+        let mut run: Option<usize> = None;
+        let (down, up, enter, esc) = ui.ctx().input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if esc {
+            self.palette_open = false;
+            return;
+        }
+        if down && !shown.is_empty() {
+            self.palette_sel = (self.palette_sel + 1) % shown.len();
+        }
+        if up && !shown.is_empty() {
+            self.palette_sel = (self.palette_sel + shown.len() - 1) % shown.len();
+        }
+        if enter {
+            run = shown.get(self.palette_sel).copied();
+        }
+        egui::Window::new("Command palette")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+            .show(ui.ctx(), |ui| {
+                ui.set_width(460.0);
+                let resp = ui.text_edit_singleline(&mut self.palette_filter);
+                resp.request_focus();
+                if resp.changed() {
+                    self.palette_sel = 0;
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (row, &ci) in shown.iter().enumerate() {
+                            let (name, hint) = &cmds[ci];
+                            let label = if hint.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{name}    {hint}")
+                            };
+                            if ui
+                                .selectable_label(row == self.palette_sel, label)
+                                .clicked()
+                            {
+                                run = Some(ci);
+                            }
+                        }
+                        if shown.is_empty() {
+                            ui.label("No matching command");
+                        }
+                    });
+                ui.label("↑↓ select · Enter run · Esc close");
+            });
+        if let Some(ci) = run {
+            self.palette_open = false;
+            self.run_palette_command(ci, actions);
+        }
+    }
+
+    fn palette_commands(&self) -> Vec<(String, String)> {
+        let k = &self.settings.keys;
+        let mut v: Vec<(String, String)> = vec![
+            ("Home (launcher)".into(), "".into()),
+            ("Back to session".into(), "".into()),
+            ("Stop core".into(), "".into()),
+            (
+                "Reset (full restart)".into(),
+                k.short_name(BindingAction::FullReset).into(),
+            ),
+            (
+                "Guest reset".into(),
+                k.short_name(BindingAction::GuestReset).into(),
+            ),
+            (
+                "Pause / resume".into(),
+                k.short_name(BindingAction::Pause).into(),
+            ),
+            (
+                "Screenshot".into(),
+                k.short_name(BindingAction::Screenshot).into(),
+            ),
+            (
+                "Hide chrome".into(),
+                k.short_name(BindingAction::HideChrome).into(),
+            ),
+            (
+                "Fit window to guest".into(),
+                k.short_name(BindingAction::FitWindow).into(),
+            ),
+            ("Zoom fit".into(), "".into()),
+            ("Zoom 1:1".into(), "".into()),
+            ("Zoom 2:1".into(), "".into()),
+            ("Toggle pixel grid".into(), "".into()),
+            ("Toggle touch visualization".into(), "".into()),
+            ("Toggle session drawer".into(), "".into()),
+            ("Toggle console drawer".into(), "".into()),
+            ("Toggle stats drawer".into(), "".into()),
+            ("Toggle peripherals panel".into(), "".into()),
+            ("Toggle theme".into(), "".into()),
+            ("Capture: touch".into(), "".into()),
+            ("Capture: mouse".into(), "Esc releases".into()),
+            ("Capture: keyboard".into(), "Esc releases".into()),
+            ("Open .bin file…".into(), "".into()),
+            ("Export console".into(), "".into()),
+            ("Keyboard shortcuts".into(), "".into()),
+        ];
+        for p in SessionProfile::builtins()
+            .iter()
+            .chain(self.settings.profiles.iter())
+        {
+            v.push((format!("Profile: {}", p.name), "".into()));
+        }
+        v
+    }
+
+    fn run_palette_command(&mut self, idx: usize, actions: &mut ChromeActions) {
+        match idx {
+            0 => actions.home = true,
+            1 => actions.back_to_session = true,
+            2 => actions.stop_session = true,
+            3 => actions.reset = true,
+            4 => actions.guest_reset = true,
+            5 => actions.pause_toggle = true,
+            6 => actions.screenshot = true,
+            7 => actions.hide = true,
+            8 => actions.fit_window = true,
+            9 => {
+                self.settings.zoom_mode = ZoomMode::Fit;
+                actions.zoom_changed = true;
+            }
+            10 => {
+                self.settings.zoom_mode = ZoomMode::OneToOne;
+                actions.zoom_changed = true;
+            }
+            11 => {
+                self.settings.zoom_mode = ZoomMode::TwoToOne;
+                actions.zoom_changed = true;
+            }
+            12 => self.settings.pixel_grid = !self.settings.pixel_grid,
+            13 => self.settings.touch_viz = !self.settings.touch_viz,
+            14 => self.settings.drawer_open = !self.settings.drawer_open,
+            15 => self.settings.console_open = !self.settings.console_open,
+            16 => self.settings.stats_open = !self.settings.stats_open,
+            17 => self.settings.peripherals_open = !self.settings.peripherals_open,
+            18 => {
+                self.settings.theme = match self.settings.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                }
+            }
+            19 => self.settings.capture_mode = CaptureMode::Touch,
+            20 => {
+                self.settings.capture_mode = CaptureMode::Mouse;
+                actions.capture_toggle = true;
+            }
+            21 => {
+                self.settings.capture_mode = CaptureMode::Keyboard;
+                actions.capture_toggle = true;
+            }
+            22 => actions.open_file = true,
+            23 => actions.export_console = Some("esp-emu-console-export.log".into()),
+            24 => self.shortcuts_open = true,
+            _ => {
+                let profiles: Vec<SessionProfile> = SessionProfile::builtins()
+                    .into_iter()
+                    .chain(self.settings.profiles.iter().cloned())
+                    .collect();
+                if let Some(p) = profiles.get(idx - 25) {
+                    actions.apply_profile = Some(p.clone());
+                }
+            }
+        }
+    }
+
+    fn shortcuts_ui(&mut self, ui: &mut egui::Ui) {
+        let mut open = self.shortcuts_open;
+        egui::Window::new("Keyboard shortcuts")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ui.ctx(), |ui| {
+                ui.set_width(420.0);
+                egui::Grid::new("shortcuts")
+                    .striped(true)
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        for action in BindingAction::all() {
+                            ui.label(action.label());
+                            ui.monospace(self.settings.keys.name(action));
+                            ui.end_row();
+                        }
+                        for (label, key) in [
+                            ("Command palette", "Ctrl/Cmd-K"),
+                            ("Release mouse/keyboard capture", "Esc"),
+                            ("Keyboard capture: move finger", "Arrow keys"),
+                            ("Keyboard capture: tap", "Space / Enter"),
+                            ("Palette: select / run / close", "↑↓ / Enter / Esc"),
+                        ] {
+                            ui.label(label);
+                            ui.monospace(key);
+                            ui.end_row();
+                        }
+                    });
+                ui.label("Bindings are rebindable in Session → Settings.");
+            });
+        self.shortcuts_open = open;
+    }
+
+    /// Session profiles: builtins + user, apply/save/delete.
+    fn profiles_ui(&mut self, ui: &mut egui::Ui, actions: &mut ChromeActions) {
+        ui.label(egui::RichText::new("Session profiles").strong());
+        if !self.settings.active_profile.is_empty() {
+            ui.label(format!("active: {}", self.settings.active_profile));
+        }
+        ui.horizontal_wrapped(|ui| {
+            for p in SessionProfile::builtins() {
+                if ui.button(&p.name).clicked() {
+                    actions.apply_profile = Some(p);
+                }
+            }
+        });
+        let mut delete: Option<usize> = None;
+        for (i, p) in self.settings.profiles.clone().iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.button(format!("▶ {}", p.name)).clicked() {
+                    actions.apply_profile = Some(p.clone());
+                }
+                if ui
+                    .small_button("✕")
+                    .on_hover_text("Delete profile")
+                    .clicked()
+                {
+                    delete = Some(i);
+                }
+                if !p.firmware.is_empty() {
+                    ui.label(short_name(&p.firmware));
+                }
+            });
+        }
+        if let Some(i) = delete {
+            self.settings.profiles.remove(i);
+            self.settings_dirty = true;
+        }
+        ui.horizontal(|ui| {
+            ui.text_edit_singleline(&mut self.profile_name_input)
+                .on_hover_text("New profile name");
+            if ui.button("Save current as profile").clicked() {
+                let name = self.profile_name_input.trim().to_string();
+                if name.is_empty() {
+                    self.status = "profile name is empty".to_string();
+                } else {
+                    self.settings.profiles.retain(|p| p.name != name);
+                    let prof = SessionProfile::from_settings(&name, &self.settings);
+                    self.settings.profiles.push(prof);
+                    self.settings.active_profile = name;
+                    self.profile_name_input.clear();
+                    self.settings_dirty = true;
+                    self.status = "profile saved (Save settings to persist)".to_string();
+                }
+            }
+        });
+    }
+
+    /// Peripherals panel: display, GT911/touch, parts detail,
+    /// input latency. Part states are the control-tcp
+    /// `part NAME state` lines, refreshed every 2 s.
+    fn peripherals_ui(&mut self, ui: &mut egui::Ui, hud: &HudData) {
+        ui.heading("Peripherals");
+        ui.label(egui::RichText::new("Display").strong());
+        ui.label(format!(
+            "{}×{} {} · {:.1} fps instant · avg {:.2}",
+            hud.geometry.0, hud.geometry.1, hud.format, hud.fps_instant, hud.fps
+        ));
+        ui.label(format!(
+            "identity: pres {} + coal {} vs recv {}",
+            hud.frames_presented, hud.frames_coalesced, hud.frames_received
+        ));
+        ui.separator();
+        ui.label(egui::RichText::new("Board / chip").strong());
+        ui.label(format!(
+            "chip: {}",
+            if hud.chip.is_empty() { "?" } else { &hud.chip }
+        ));
+        ui.label(format!("board: {}", hud.board));
+        ui.label(format!(
+            "core: JIT {} · pacing {} · speed limit ×{:.2} · ~{:.0}%",
+            if self.settings.jit { "on" } else { "off" },
+            if self.settings.pacing { "on" } else { "off" },
+            self.settings.speed_limit,
+            hud.core_speed_pct
+        ));
+        ui.separator();
+        ui.label(egui::RichText::new("Touch (GT911)").strong());
+        ui.label(format!(
+            "capture: {}{} · viz {}",
+            self.settings.capture_mode.label(),
+            if hud.capture_active {
+                " (grabbed, Esc releases)"
+            } else {
+                ""
+            },
+            if self.settings.touch_viz { "on" } else { "off" }
+        ));
+        ui.label(format!(
+            "input ack {} · err {} · held {}",
+            hud.input_acked, hud.input_errors, hud.held_now
+        ));
+        if hud.latency_samples > 0 {
+            ui.label(format!(
+                "ack latency: last {:.2} ms · avg {:.2} · max {:.2} ({} samples)",
+                hud.latency_last_ms, hud.latency_avg_ms, hud.latency_max_ms, hud.latency_samples
+            ));
+            ui.label("queue → control-tcp ok; guest poll + present add on top");
+        } else {
+            ui.label("ack latency: no samples yet");
+        }
+        for tp in &hud.touch_points {
+            ui.label(format!(
+                "{} touch at {},{}",
+                if tp.active { "●" } else { "○" },
+                tp.gx,
+                tp.gy
+            ));
+        }
+        ui.separator();
+        ui.label(egui::RichText::new("Parts").strong());
+        if hud.parts.is_empty() {
+            ui.label("(no part states yet — queried every 2 s)");
+        } else {
+            for (name, state) in &hud.parts {
+                ui.label(egui::RichText::new(name).strong());
+                ui.monospace(state);
+            }
+        }
+    }
+
+    /// Touch-visualization + pixel-grid overlay over the guest
+    /// rect. Coordinates go through the same letterbox math as
+    /// input mapping (input::guest_rect), in egui points.
+    fn overlay_ui(&self, ui: &egui::Ui, window: &winit::window::Window, hud: &HudData) {
+        if !self.settings.touch_viz && !self.settings.pixel_grid {
+            return;
+        }
+        let size = window.inner_size();
+        let sf = window.scale_factor();
+        let (ox, oy, sw, sh, scale) = guest_rect(
+            size.width as f64,
+            size.height as f64,
+            hud.geometry.0,
+            hud.geometry.1,
+            self.settings.scaling,
+        );
+        if scale <= 0.0 {
+            return;
+        }
+        let to_pt = |x: f64, y: f64| egui::pos2((x / sf) as f32, (y / sf) as f32);
+        let rect = egui::Rect::from_min_max(to_pt(ox, oy), to_pt(ox + sw, oy + sh));
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("guest-overlay"),
+        ));
+        let painter = painter.with_clip_rect(rect);
+        if self.settings.pixel_grid {
+            // Guest-pixel lines when magnified; every 10 guest
+            // px at 1:1 or below (1 px grid would be solid).
+            let step_guest = if scale >= 2.0 { 1.0 } else { 10.0 };
+            let stroke = egui::Stroke::new(
+                1.0,
+                egui::Color32::from_rgba_unmultiplied(120, 200, 255, 70),
+            );
+            let mut gx = 0.0;
+            while gx <= hud.geometry.0 as f64 {
+                let x = ox + gx * scale;
+                painter.line_segment([to_pt(x, oy), to_pt(x, oy + sh)], stroke);
+                gx += step_guest;
+            }
+            let mut gy = 0.0;
+            while gy <= hud.geometry.1 as f64 {
+                let y = oy + gy * scale;
+                painter.line_segment([to_pt(ox, y), to_pt(ox + sw, y)], stroke);
+                gy += step_guest;
+            }
+        }
+        if self.settings.touch_viz {
+            for tp in &hud.touch_points {
+                let (wx, wy) = guest_to_window(
+                    tp.gx as f64,
+                    tp.gy as f64,
+                    size.width as f64,
+                    size.height as f64,
+                    hud.geometry.0,
+                    hud.geometry.1,
+                    self.settings.scaling,
+                );
+                let c = to_pt(wx, wy);
+                let color = if tp.active {
+                    egui::Color32::from_rgb(255, 170, 40)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 170, 40, 140)
+                };
+                painter.circle_stroke(c, 18.0, egui::Stroke::new(2.5, color));
+                painter.circle_filled(c, 3.5, color);
+                painter.line_segment(
+                    [egui::pos2(c.x - 26.0, c.y), egui::pos2(c.x + 26.0, c.y)],
+                    egui::Stroke::new(1.5, color),
+                );
+                painter.line_segment(
+                    [egui::pos2(c.x, c.y - 26.0), egui::pos2(c.x, c.y + 26.0)],
+                    egui::Stroke::new(1.5, color),
+                );
+                painter.text(
+                    egui::pos2(c.x + 22.0, c.y - 22.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    format!("{} {},{}", tp.label, tp.gx, tp.gy),
+                    egui::FontId::monospace(12.0),
+                    color,
+                );
+            }
+        }
+    }
+
     fn console_ui(&mut self, ui: &mut egui::Ui, console: &ConsoleLog, actions: &mut ChromeActions) {
         ui.horizontal(|ui| {
             ui.label("Console");
@@ -1000,6 +1597,7 @@ impl Chrome {
         let mut shown = 0usize;
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
+            .max_height(160.0)
             .show(ui, |ui| {
                 for (line, lower) in self
                     .console_cache
@@ -1163,6 +1761,14 @@ mod tests {
         assert!(!level_visible("[+1.0s INFO] x", Level::Error));
         assert!(level_visible("[+1.0s WARN] x", Level::Info));
         assert!(level_visible("guest boot line", Level::Error));
+    }
+
+    #[test]
+    fn palette_commands_cover_profiles() {
+        // Command indices in run_palette_command must match
+        // palette_commands order; profiles start at 25.
+        let cmds_len = 25 + SessionProfile::builtins().len();
+        assert_eq!(cmds_len, 29);
     }
 
     #[test]

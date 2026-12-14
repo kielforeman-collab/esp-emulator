@@ -149,6 +149,28 @@ pub struct ControlStats {
     pub held: AtomicU64,
     /// Input events held right now (paused banner).
     pub held_now: AtomicU64,
+    /// Input latency (B v2 slice 2): GUI queue -> control-tcp
+    /// `ok` reply, microseconds. Held-while-paused time is
+    /// excluded (stamp resets on resume delivery), so this is
+    /// queue + round-trip, not pause duration. It is NOT
+    /// guest-visible latency (firmware poll + frame present
+    /// add on top) — the UI labels it as ack latency.
+    pub latency_last_us: AtomicU64,
+    pub latency_avg_us: AtomicU64,
+    pub latency_max_us: AtomicU64,
+    pub latency_samples: AtomicU64,
+}
+
+impl ControlStats {
+    pub fn record_latency(&self, us: u64) {
+        self.latency_last_us.store(us, Ordering::Relaxed);
+        let n = self.latency_samples.fetch_add(1, Ordering::Relaxed);
+        // EMA with alpha 1/8 after the first sample.
+        let avg = self.latency_avg_us.load(Ordering::Relaxed);
+        let next = if n == 0 { us } else { avg + us / 8 - avg / 8 };
+        self.latency_avg_us.store(next, Ordering::Relaxed);
+        self.latency_max_us.fetch_max(us, Ordering::Relaxed);
+    }
 }
 
 /// What a reply-read timeout means, given the pause/stop
@@ -237,7 +259,7 @@ fn transact(
 /// queue next drains empty, so a long pause with a script
 /// hammering input logs one warning, not hundreds.
 struct HeldQueue {
-    queue: VecDeque<GuiInput>,
+    queue: VecDeque<(GuiInput, Instant)>,
     cap: usize,
     overflow_logged: bool,
 }
@@ -260,7 +282,7 @@ impl HeldQueue {
         }
     }
 
-    fn push(&mut self, ev: GuiInput) -> HeldPush {
+    fn push(&mut self, ev: (GuiInput, Instant)) -> HeldPush {
         if self.queue.len() >= self.cap {
             let log_once = !self.overflow_logged;
             self.overflow_logged = true;
@@ -270,7 +292,7 @@ impl HeldQueue {
         HeldPush::Held
     }
 
-    fn pop_front(&mut self) -> Option<GuiInput> {
+    fn pop_front(&mut self) -> Option<(GuiInput, Instant)> {
         let ev = self.queue.pop_front();
         if self.queue.is_empty() {
             // Episode over: the next overflow logs again.
@@ -374,8 +396,8 @@ fn apply_query(
 
 /// Send one input event, dropping it (and counting it) if the bounded
 /// channel is full. Called from the GUI thread only.
-pub fn send_input(tx: &SyncSender<GuiInput>, stats: &ControlStats, ev: GuiInput) {
-    match tx.try_send(ev) {
+pub fn send_input(tx: &SyncSender<(GuiInput, Instant)>, stats: &ControlStats, ev: GuiInput) {
+    match tx.try_send((ev, Instant::now())) {
         Ok(()) => {}
         Err(std::sync::mpsc::TrySendError::Full(_)) => {
             stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -407,7 +429,7 @@ pub fn send_input(tx: &SyncSender<GuiInput>, stats: &ControlStats, ev: GuiInput)
 pub fn run_control(
     addr: &str,
     touch_part: &str,
-    rx: Receiver<GuiInput>,
+    rx: Receiver<(GuiInput, Instant)>,
     query_rx: Receiver<ControlQuery>,
     part_info: Arc<PartInfo>,
     stop: Arc<AtomicBool>,
@@ -533,7 +555,7 @@ pub fn run_control(
                                 HeldPush::Held => {
                                     stats.held.fetch_add(1, Ordering::Relaxed);
                                     sync_held_now!();
-                                    log_debug!("control: holding {ev:?} while paused");
+                                    log_debug!("control: holding {:?} while paused", ev.0);
                                 }
                                 HeldPush::DroppedOverflow { log_once } => {
                                     stats.dropped.fetch_add(1, Ordering::Relaxed);
@@ -570,9 +592,10 @@ pub fn run_control(
                     drain_announced = true;
                 }
                 {
-                    let ev = held.pop_front().expect("held checked non-empty");
+                    let (ev, _queued_at) = held.pop_front().expect("held checked non-empty");
                     sync_held_now!();
-                    ev
+                    // Latency excludes the pause itself.
+                    (ev, Instant::now())
                 }
             } else {
                 drain_announced = false;
@@ -622,12 +645,14 @@ pub fn run_control(
                     }
                 }
             };
+            let (ev, queued_at) = ev;
             let line = ev.command(touch_part);
             match transact(&mut writer, &mut reader, &line, &paused, &stop) {
                 Ok(rep) => {
                     stats.sent.fetch_add(1, Ordering::Relaxed);
                     if rep.starts_with("ok") {
                         stats.acked.fetch_add(1, Ordering::Relaxed);
+                        stats.record_latency(queued_at.elapsed().as_micros() as u64);
                         // Per-event ack: debug chatter (audit
                         // L5). It used to print unconditionally
                         // — twice on a non-ok reply.
@@ -666,32 +691,60 @@ mod tests {
     use std::sync::mpsc::sync_channel;
 
     #[test]
+    fn latency_stats_ema_and_max() {
+        let st = ControlStats::default();
+        st.record_latency(800);
+        assert_eq!(st.latency_avg_us.load(Ordering::Relaxed), 800);
+        st.record_latency(1600);
+        assert_eq!(st.latency_last_us.load(Ordering::Relaxed), 1600);
+        assert_eq!(st.latency_max_us.load(Ordering::Relaxed), 1600);
+        assert_eq!(st.latency_samples.load(Ordering::Relaxed), 2);
+        let avg = st.latency_avg_us.load(Ordering::Relaxed);
+        assert!(avg > 800 && avg < 1600, "{avg}");
+    }
+
+    #[test]
     fn held_queue_order_overflow_and_clear() {
         let mut q = HeldQueue::new(3);
-        assert!(matches!(q.push(GuiInput::TouchDown(1, 2)), HeldPush::Held));
-        assert!(matches!(q.push(GuiInput::TouchMove(3, 4)), HeldPush::Held));
-        assert!(matches!(q.push(GuiInput::TouchUp), HeldPush::Held));
+        assert!(matches!(
+            q.push((GuiInput::TouchDown(1, 2), Instant::now())),
+            HeldPush::Held
+        ));
+        assert!(matches!(
+            q.push((GuiInput::TouchMove(3, 4), Instant::now())),
+            HeldPush::Held
+        ));
+        assert!(matches!(
+            q.push((GuiInput::TouchUp, Instant::now())),
+            HeldPush::Held
+        ));
         // Full: newest dropped, first overflow logs, second
         // does not (one warning per hold episode).
-        match q.push(GuiInput::TouchTap(9, 9)) {
+        match q.push((GuiInput::TouchTap(9, 9), Instant::now())) {
             HeldPush::DroppedOverflow { log_once } => assert!(log_once),
             HeldPush::Held => panic!("expected overflow"),
         }
-        match q.push(GuiInput::Reset) {
+        match q.push((GuiInput::Reset, Instant::now())) {
             HeldPush::DroppedOverflow { log_once } => assert!(!log_once),
             HeldPush::Held => panic!("expected overflow"),
         }
         // FIFO order preserved; the held prefix is the whole
         // gesture, the dropped events were the newest.
-        assert!(matches!(q.pop_front(), Some(GuiInput::TouchDown(1, 2))));
-        assert!(matches!(q.pop_front(), Some(GuiInput::TouchMove(3, 4))));
-        assert!(matches!(q.pop_front(), Some(GuiInput::TouchUp)));
+        assert!(matches!(
+            q.pop_front(),
+            Some((GuiInput::TouchDown(1, 2), _))
+        ));
+        assert!(matches!(
+            q.pop_front(),
+            Some((GuiInput::TouchMove(3, 4), _))
+        ));
+        assert!(matches!(q.pop_front(), Some((GuiInput::TouchUp, _))));
         assert!(q.pop_front().is_none());
         // After draining empty, a new overflow logs again.
         for _ in 0..3 {
-            q.push(GuiInput::TouchUp);
+            q.push((GuiInput::TouchUp, Instant::now()));
         }
-        match q.push(GuiInput::TouchUp) {
+        match q.push((GuiInput::TouchUp, Instant::now())) {
             HeldPush::DroppedOverflow { log_once } => assert!(log_once),
             HeldPush::Held => panic!("expected overflow"),
         }
@@ -739,7 +792,7 @@ mod tests {
     }
 
     struct ControlFixture {
-        input_tx: SyncSender<GuiInput>,
+        input_tx: SyncSender<(GuiInput, Instant)>,
         stop: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
         session_gen: Arc<AtomicU64>,
@@ -750,7 +803,7 @@ mod tests {
 
     fn control_fixture(paused: bool) -> ControlFixture {
         let (addr, commands) = fake_server();
-        let (input_tx, input_rx) = sync_channel::<GuiInput>(64);
+        let (input_tx, input_rx) = sync_channel::<(GuiInput, Instant)>(64);
         let (_query_tx, query_rx) = sync_channel::<ControlQuery>(16);
         let stop = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(paused));
@@ -799,8 +852,12 @@ mod tests {
         // Audit L9: no transact against the stopped child, no
         // error, delivery in order after resume.
         let fx = control_fixture(true);
-        fx.input_tx.send(GuiInput::TouchDown(10, 20)).unwrap();
-        fx.input_tx.send(GuiInput::TouchUp).unwrap();
+        fx.input_tx
+            .send((GuiInput::TouchDown(10, 20), Instant::now()))
+            .unwrap();
+        fx.input_tx
+            .send((GuiInput::TouchUp, Instant::now()))
+            .unwrap();
         // Nothing reaches the server while paused.
         assert!(
             fx.commands
@@ -838,7 +895,9 @@ mod tests {
         // discarded + counted, never delivered to the new
         // session even after resume.
         let fx = control_fixture(true);
-        fx.input_tx.send(GuiInput::TouchTap(5, 5)).unwrap();
+        fx.input_tx
+            .send((GuiInput::TouchTap(5, 5), Instant::now()))
+            .unwrap();
         for _ in 0..50 {
             if fx.stats.held.load(Ordering::Relaxed) == 1 {
                 break;

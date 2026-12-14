@@ -41,6 +41,33 @@ pub fn window_to_guest(
     if win_w <= 0.0 || win_h <= 0.0 || guest_w == 0 || guest_h == 0 {
         return (0, 0);
     }
+    let (ox, oy, _sw, _sh, scale) = guest_rect(win_w, win_h, guest_w, guest_h, scaling);
+    if scale <= 0.0 {
+        return (0, 0);
+    }
+    let x = ((px - ox) / scale).round() as i64;
+    let y = ((py - oy) / scale).round() as i64;
+    (
+        x.clamp(0, guest_w as i64 - 1) as u16,
+        y.clamp(0, guest_h as i64 - 1) as u16,
+    )
+}
+
+/// The guest texture's rect inside the window (physical px):
+/// (origin_x, origin_y, width, height, display scale). Single
+/// source for the letterbox math — `window_to_guest`, the
+/// touch-visualization overlay, and the pixel grid all use it,
+/// so overlays can never drift from the input mapping.
+pub fn guest_rect(
+    win_w: f64,
+    win_h: f64,
+    guest_w: u32,
+    guest_h: u32,
+    scaling: Scaling,
+) -> (f64, f64, f64, f64, f64) {
+    if win_w <= 0.0 || win_h <= 0.0 || guest_w == 0 || guest_h == 0 {
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
+    }
     let (gw, gh) = (guest_w as f64, guest_h as f64);
     let scale = match scaling {
         Scaling::Nearest => {
@@ -51,20 +78,28 @@ pub fn window_to_guest(
         Scaling::Linear => (win_w / gw).min(win_h / gh),
     };
     if scale <= 0.0 {
-        return (0, 0);
+        return (0.0, 0.0, 0.0, 0.0, 0.0);
     }
     // The scaled texture, clamped to the window (the clip rect
     // pixels computes), centred; the offset is the letterbox.
     let sw = (gw * scale).min(win_w);
     let sh = (gh * scale).min(win_h);
-    let ox = (win_w - sw) / 2.0;
-    let oy = (win_h - sh) / 2.0;
-    let x = ((px - ox) / scale).round() as i64;
-    let y = ((py - oy) / scale).round() as i64;
-    (
-        x.clamp(0, guest_w as i64 - 1) as u16,
-        y.clamp(0, guest_h as i64 - 1) as u16,
-    )
+    ((win_w - sw) / 2.0, (win_h - sh) / 2.0, sw, sh, scale)
+}
+
+/// Guest pixel -> window position (physical px), the
+/// inverse of `window_to_guest` for overlays.
+pub fn guest_to_window(
+    gx: f64,
+    gy: f64,
+    win_w: f64,
+    win_h: f64,
+    guest_w: u32,
+    guest_h: u32,
+    scaling: Scaling,
+) -> (f64, f64) {
+    let (ox, oy, _sw, _sh, scale) = guest_rect(win_w, win_h, guest_w, guest_h, scaling);
+    (ox + gx * scale, oy + gy * scale)
 }
 
 /// A scripted tap: `X,Y@SECONDS` — `tap:X,Y` at SECONDS after start.
@@ -231,6 +266,21 @@ mod tests {
                 (0, 0)
             );
         }
+    }
+
+    #[test]
+    fn guest_rect_and_inverse_round_trip() {
+        // 1920x800 window, 1280x800 guest, Nearest: 1:1 centred.
+        let (ox, oy, sw, sh, scale) = guest_rect(1920.0, 800.0, 1280, 800, Scaling::Nearest);
+        assert_eq!((ox, oy, sw, sh, scale), (320.0, 0.0, 1280.0, 800.0, 1.0));
+        let (wx, wy) = guest_to_window(640.0, 400.0, 1920.0, 800.0, 1280, 800, Scaling::Nearest);
+        assert_eq!(
+            window_to_guest(wx, wy, 1920.0, 800.0, 1280, 800, Scaling::Nearest),
+            (640, 400)
+        );
+        // Linear downscale.
+        let (_, _, _, _, scale) = guest_rect(640.0, 400.0, 1280, 800, Scaling::Linear);
+        assert_eq!(scale, 0.5);
     }
 
     #[test]
