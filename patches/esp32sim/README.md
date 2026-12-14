@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -73,13 +73,23 @@ deliberately, re-apply, and re-run the firmware checks below.
   (20 guest-s), exit ≥100% met; inline load/store fast path not
   triggered (helper share under the plan's 30% gate).
 
+- `0006-smp-stats.patch` (6 files, +46/−2): Phase 5 parallel-core
+  measurement (`docs/core-speed-phase5-report.md`). Opt-in
+  `--smp-stats` / `ESP32SIM_SMP_STATS=1`: per-core retired
+  instructions (`Core::retired_count`, excluding idle-skip accounting),
+  scheduling rounds by busy-core count (`Machine::smp_rounds`), and P4
+  bus plain-vs-peripheral access counters per core. Muse core 1
+  retires 0.7% of instructions with both cores busy in 0.7% of rounds
+  — parallel ceiling ≈1.007×, so Phase 5 is formally dropped with
+  numbers per the plan's exit; the split-bus + quantum-barrier design
+  is recorded in the report with its reopen trigger.
+
 - `0007-neon-audit-fixes.patch` (4 files, +323/−74): Neon audit
-  H3/H6/M2/M3 (`docs/core-speed-audit-report.md`). Numbered 0007
-  because 0006 is reserved by PR #21 (Phase 5 SMP stats, open);
-  diffed against pristine + 0001–0005 and verified applying there
-  byte-for-byte — stacking after 0006 may need a small rebase in
-  `esp32p4/src/bus.rs`. Single-source VSYNC (tick cadence), accum
-  clear on DPI disable/geometry change, bounded payload FIFO,
+  H3/H6/M2/M3 (`docs/core-speed-audit-report.md`). Diffed against
+  pristine + 0001–0006 and verified applying there byte-for-byte
+  (restacked after 0006 landed; the only overlap was the `SocBus`
+  constructor line in `esp32p4/src/bus.rs`). Single-source
+  VSYNC (tick cadence), accum clear on DPI disable/geometry change, bounded payload FIFO,
   GT911 touch snapshot per status read, DW-GDMA LLI chaining with
   cycle/size guards, no-zero-fill scanout append + 2-buffer pool
   (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and

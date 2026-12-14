@@ -102,7 +102,7 @@ index 9629273..0b85fcf 100644
      fn config_writes_read_back_and_checksum_tracks() {
          let mut d = Gt911::new(Arc::default(), 800, 480);
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index fcd7022..47f9521 100644
+index 88a45cb..6004a21 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -115,6 +115,28 @@ impl DmaView<'_> {
@@ -145,16 +145,16 @@ index fcd7022..47f9521 100644
      pub gpio_events: Option<Vec<(u64, u8, bool)>>,
      pub debug: esp_soc::DebugFlags,
      /// the core the machine is running, for the core-local CLIC window (`Soc::select_core`)
-@@ -213,7 +239,7 @@ impl SocBus {
+@@ -218,7 +244,7 @@ impl SocBus {
              mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
              code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
              periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
--            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
-+            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
          }
      }
  
-@@ -606,15 +632,20 @@ impl SocBus {
+@@ -611,15 +637,20 @@ impl SocBus {
      }
  
      /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
@@ -183,7 +183,7 @@ index fcd7022..47f9521 100644
          for ch in 0..4 {
              let c = self.periph.dw_gdma.ch[ch];
              if !c.enabled || !c.started { continue; }
-@@ -632,65 +663,98 @@ impl SocBus {
+@@ -637,65 +668,98 @@ impl SocBus {
              let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
              let word = |mem: &mut DmaView, a: u32| -> Option<u32> {
                  let mut b = [0u8; 4];
@@ -329,7 +329,7 @@ index fcd7022..47f9521 100644
          }
      }
  
-@@ -711,8 +775,25 @@ impl SocBus {
+@@ -716,8 +780,25 @@ impl SocBus {
      /// deadline (timers, DSI vsync, DW-GDMA completion — `cycles_until_timer`
      /// covers every device with a deadline), queued UART input, a timed SD
      /// event, or the board's deadline, capped by the cadence above.
@@ -356,7 +356,7 @@ index fcd7022..47f9521 100644
          let mut budget = (self.periph.cycles_until_timer() as u64).clamp(1, cap);
          if self.uart_busy {
              if let Some(d) = self.uart_deadline() { budget = budget.min(d.clamp(1, cap)); }
-@@ -721,8 +802,7 @@ impl SocBus {
+@@ -726,8 +807,7 @@ impl SocBus {
              if let Some(d) = self.timed_sd_deadline(u32::MAX) { budget = budget.min(d.clamp(1, cap)); }
          }
          if let Some(d) = self.board.next_deadline() {
@@ -366,7 +366,7 @@ index fcd7022..47f9521 100644
          }
          self.tick_budget = budget as u32;
      }
-@@ -1347,6 +1427,19 @@ mod tests {
+@@ -1358,6 +1438,19 @@ mod tests {
          let _ = b.read32(0x500e_2000).unwrap();   // SYSTIMER: exact time
          assert_eq!(b.tick_pending, 0);
          assert!(b.periph.now_ns() > 0, "the read flushed device time");
@@ -386,7 +386,7 @@ index fcd7022..47f9521 100644
          // The deadline bounds the batch: ticking past it flushes in `tick`.
          b.refresh_tick_budget();
          let budget = b.tick_budget;
-@@ -1354,6 +1447,54 @@ mod tests {
+@@ -1365,6 +1458,54 @@ mod tests {
          assert_eq!(b.tick_pending, 0);
      }
  

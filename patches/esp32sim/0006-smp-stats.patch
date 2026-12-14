@@ -1,0 +1,182 @@
+diff --git a/cli/src/lib.rs b/cli/src/lib.rs
+index e8aa4d9..fbda53c 100644
+--- a/cli/src/lib.rs
++++ b/cli/src/lib.rs
+@@ -239,6 +239,8 @@ pub struct Opts {
+     pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>, pub buslog: Option<String>,
+     pub regstat: Option<String>, pub regtrace: Option<String>, pub regtrace_max: u64, pub regtrace_from_pc: Option<u32>,
+     pub stubs: Vec<String>, pub trace_fns: Vec<String>, pub stop_exc: u64, pub log_periph: bool, pub no_jit: bool, pub debug: Vec<String>,
++    /// `--smp-stats`: Phase 5 parallel-core measurement (per-core retired, both-busy rounds, access mix)
++    pub smp_stats: bool,
+     /// `--cooja`: run as a Cooja-NG external mote over NDJSON on stdin/stdout (ESP32-C6 only)
+     pub cooja: bool, pub cooja_slice_us: u64, pub cooja_verbose: bool, pub cooja_rx_at_end: bool,
+     /// `--coproc c6:KEY=VALUE,...`: an ESP32-C6 co-processor on the P4's SDIO bus (`cosim`)
+@@ -360,6 +362,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
+             "--stop-after-exceptions" => o.stop_exc = next().parse().expect("count"),
+             "--log-periph" => o.log_periph = true,
+             "--no-jit" => o.no_jit = true,
++            "--smp-stats" => { o.smp_stats = true; std::env::set_var("ESP32SIM_SMP_STATS", "1"); }
+             "--debug" => o.debug.push(next()),
+             "--cooja" => o.cooja = true,
+             "--coproc" => o.coproc = Some(next()),
+@@ -1328,6 +1331,14 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Option<Stop>, dt: f64) {
+     let reason = match &stop { Some(stop) => format!("{:?}", stop), None => "interrupted by a signal".to_string() };
+     eprintln!("\n[emu] stop: {} — {} insns in {:.1}s wall = {:.1} Minsn/s; emulated {:.3}s ({} cycles); {} exceptions, {} interrupts",
+               reason, per, dt, total as f64 / dt / 1e6, m.seconds(), m.bus.cycles(), m.exceptions, m.interrupts);
++    if o.smp_stats {
++        let retired: Vec<u64> = m.cores.iter().map(|c| c.retired_count()).collect();
++        let tot: u64 = retired.iter().sum();
++        let share: Vec<String> = retired.iter().enumerate().map(|(i, r)| format!("core{} {} ({:.1}%)", i, r, if tot > 0 { *r as f64 * 100.0 / tot as f64 } else { 0.0 })).collect();
++        let [rounds, both, one, idle_cycles] = m.smp_rounds;
++        eprintln!("[smp] retired: {}; rounds {} (both-busy {} = {:.1}%, one-busy {}, all-idle cycles skipped {})",
++                  share.join(" + "), rounds, both, if rounds > 0 { both as f64 * 100.0 / rounds as f64 } else { 0.0 }, one, idle_cycles);
++    }
+     if let Some(Stop::Unimplemented(pc, raw)) = stop {
+         if let Ok(b) = m.bus.fetch(pc) { eprintln!("[emu] unimplemented at {:08x} {}: {} (raw {:#x})", pc, m.sym(pc), m.cores[0].disasm(pc, b), raw); }
+     }
+diff --git a/emu-core/src/core.rs b/emu-core/src/core.rs
+index 8e63178..2e336c0 100644
+--- a/emu-core/src/core.rs
++++ b/emu-core/src/core.rs
+@@ -102,6 +102,9 @@ pub trait Core {
+     /// Halted by `waiti`/`wfi` until an interrupt arrives.
+     fn waiting(&self) -> bool;
+     fn insn_count(&self) -> u64;
++    /// Architecturally retired instructions, excluding idle-skip accounting in `insn_count`
++    /// (Phase 5 SMP measurement: a core's busy work). Defaults to `insn_count`.
++    fn retired_count(&self) -> u64 { self.insn_count() }
+     /// Present the SoC's interrupt state. Called after the machine re-derives it; must be cheap.
+     fn set_irq(&mut self, irq: Self::Irq);
+     /// An interrupt could be taken now (the idle skip is only allowed when this is false).
+diff --git a/esp-soc/src/machine.rs b/esp-soc/src/machine.rs
+index 7d5d55c..b930064 100644
+--- a/esp-soc/src/machine.rs
++++ b/esp-soc/src/machine.rs
+@@ -173,6 +173,10 @@ pub struct Machine<S: Soc> {
+     /// EX177 counters: batches, whole rounds they covered, batches stopped at a device register,
+     /// at waiti, batches that ran the whole grant, granted rounds, batches the bound refused, reserved.
+     pub bb_stats: [u64; 8],
++    /// Phase 5 SMP measurement: scheduling rounds by how many enabled cores were busy at round
++    /// entry [rounds, both-or-more busy, exactly one busy, all-idle cycles skipped]. Plain rounds
++    /// only (virtual-quanta/batched rounds are not counted); always counted, printed on request.
++    pub smp_rounds: [u64; 4],
+     run_steps: u64,
+ }
+ 
+@@ -197,7 +201,7 @@ impl<S: Soc> Machine<S> {
+         Machine {
+             web_restart: false, web_ble_att: false, button_reset: false, mac, reboots: 0, stubs: HashMap::new(), stub_bloom: 0, probe_bloom: 0, stub_hits: 0, fn_probes: HashMap::new(),
+             cores: (0..S::CORES).map(|i| S::new_core_with_bus(i, &bus)).collect(), core_held: (0..S::CORES).map(|i| i > 0).collect(), quantum: QUANTUM, run_steps: 0, vq_stats: [0; 4], vq_skip: 0, vq_penalty: 0, vq_max: std::env::var("ESP32SIM_VQ").ok().and_then(|v| v.parse().ok()).unwrap_or(VQ_DEFAULT),
+-            bb_max: std::env::var("ESP32SIM_BB").ok().and_then(|v| v.parse().ok()).unwrap_or(BB_DEFAULT).min(4096), bb_stats: [0; 8],
++            bb_max: std::env::var("ESP32SIM_BB").ok().and_then(|v| v.parse().ok()).unwrap_or(BB_DEFAULT).min(4096), bb_stats: [0; 8], smp_rounds: [0; 4],
+             bus, symbols: BTreeMap::new(),
+             dbg: Debug { stop_on_unimplemented: true, stop_after_exceptions: u64::MAX },
+             observers: Vec::new(), probes: Wants::NONE, prev_irq: vec![0; S::CORES],
+@@ -733,12 +737,18 @@ impl<S: Soc> Machine<S> {
+             }
+             if let Some(stop) = self.observe_idle_pcs(&on[..S::CORES]) { self.drain_console(); return stop; }
+             for (i, state) in idle.iter_mut().enumerate().take(S::CORES) { *state = !on[i] || (self.cores[i].waiting() && !self.cores[i].irq_pending()); }
++            {   // Phase 5: how often more than one core has work in the same round (parallel ceiling)
++                let busy = (0..S::CORES).filter(|&i| on[i] && !idle[i]).count();
++                self.smp_rounds[0] += 1;
++                if busy > 1 { self.smp_rounds[1] += 1; } else if busy == 1 { self.smp_rounds[2] += 1; }
++            }
+             if idle[..S::CORES].iter().all(|&x| x) && !slow_path {
+                 // Stop at every known source of new work, including core-local timers. Device
+                 // deadlines alone do not include CCOMPARE or host-script actions.
+                 let limit = self.idle_chunk().min(max_insns - n).min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles()));
+                 let chunk = self.idle_budget(limit, &on);
+                 for (i, &enabled) in on.iter().enumerate().take(S::CORES) { if enabled { self.cores[i].idle_advance(chunk as u32); } }
++                self.smp_rounds[3] += chunk;
+                 n += chunk;
+                 self.run_steps += chunk;
+                 self.after_round(chunk);
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index fcd7022..88a45cb 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -202,6 +202,11 @@ pub struct SocBus {
+     pub reset_request: Option<(usize, u32)>,
+     /// where each core was when the reset took effect (`SocBus::note_core_pcs`)
+     pub core_pcs: [u32; 2],
++    /// Phase 5 SMP measurement (`ESP32SIM_SMP_STATS=1`): guest accesses per core
++    /// [plain reads, plain writes, peripheral reads, peripheral writes]. Off by default;
++    /// one predictable branch per access when off.
++    pub smp_stats: bool,
++    pub smp_access: [[u64; 4]; 2],
+ }
+ 
+ impl SocBus {
+@@ -213,7 +218,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, tick_pending: 0, tick_budget: 1, gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -824,26 +829,32 @@ impl Bus for SocBus {
+     fn reserve(&mut self, addr: u32) { self.reservation[self.cur_core] = Some(addr & !3); }
+     fn reservation_held(&mut self, addr: u32) -> bool { self.reservation[self.cur_core].take() == Some(addr & !3) }
+     fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 2 } else { 0 }] += 1; }
+         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 1) as u8); }
+         rd!(self, addr, 1, |b: &[u8]| b[0])
+     }
+     fn read16(&mut self, addr: u32) -> Result<u16, Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 2 } else { 0 }] += 1; }
+         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 2) as u16); }
+         rd!(self, addr, 2, |b: &[u8]| u16::from_le_bytes(b.try_into().unwrap()))
+     }
+     fn read32(&mut self, addr: u32) -> Result<u32, Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 2 } else { 0 }] += 1; }
+         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 4)); }
+         rd!(self, addr, 4, |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()))
+     }
+     fn write8(&mut self, addr: u32, v: u8) -> Result<(), Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 3 } else { 1 }] += 1; }
+         if Self::is_periph(addr) { self.periph_write(addr, v as u32, 1); return Ok(()); }
+         self.store(addr, [v])
+     }
+     fn write16(&mut self, addr: u32, v: u16) -> Result<(), Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 3 } else { 1 }] += 1; }
+         if Self::is_periph(addr) { self.periph_write(addr, v as u32, 2); return Ok(()); }
+         self.store(addr, v.to_le_bytes())
+     }
+     fn write32(&mut self, addr: u32, v: u32) -> Result<(), Fault> {
++        if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 3 } else { 1 }] += 1; }
+         if Self::is_periph(addr) { self.periph_write(addr, v, 4); return Ok(()); }
+         self.store(addr, v.to_le_bytes())
+     }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index fa79fb5..8369276 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -326,6 +326,14 @@ impl esp_soc::SocBus for SocBus {
+                              d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors));
+         }
+         if self.periph.spi2.transfers > 0 { out.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }
++        if self.smp_stats {
++            for (i, a) in self.smp_access.iter().enumerate() {
++                let tot: u64 = a.iter().sum();
++                out.push(format!("[smp] core{i} accesses {tot}: plain r/w {}/{} ({:.1}%), peripheral r/w {}/{} ({:.1}%)",
++                    a[0], a[1], if tot > 0 { (a[0] + a[1]) as f64 * 100.0 / tot as f64 } else { 0.0 },
++                    a[2], a[3], if tot > 0 { (a[2] + a[3]) as f64 * 100.0 / tot as f64 } else { 0.0 }));
++            }
++        }
+         out.extend(self.periph.usb.report());
+         let b = self.board.report(); if !b.is_empty() { out.push(b); }
+         out.join("\n")
+diff --git a/riscv-rv32/src/core.rs b/riscv-rv32/src/core.rs
+index bb97139..546a7b7 100644
+--- a/riscv-rv32/src/core.rs
++++ b/riscv-rv32/src/core.rs
+@@ -18,6 +18,7 @@ impl emu_core::Core for Cpu {
+     fn set_pc(&mut self, pc: u32) { self.pc = pc; }
+     fn waiting(&self) -> bool { self.waiting }
+     fn insn_count(&self) -> u64 { self.insn_count }
++    fn retired_count(&self) -> u64 { self.retired_count }
+     fn set_irq(&mut self, line: Option<u32>) { self.irq = line; }
+     /// A CLIC core in CLINT mode takes nothing the SoC presents (`exec::step_outcome`).
+     fn irq_pending(&self) -> bool { self.irq.is_some() }   // CLINT mode on a CLIC core delivers too (exec.rs)
