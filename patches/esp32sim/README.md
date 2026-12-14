@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -60,6 +60,18 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`split_off` chunking, surplus kept for the next frame),
   `BoardModel::dsi_frame_owned` moves it to the board with no
   copy; default forwards to `dsi_frame`. One new unit test.
+
+- `0005-rv32-x86_64-jit.patch` (1 file, +535/−6): Phase 4 x86_64
+  JIT (`docs/core-speed-phase4-report.md`). An x86-64 Linux backend
+  for the `riscv-rv32` region JIT, mirroring the AArch64 module's
+  structure and semantics (same front end, helpers and counters;
+  direct byte emitter, no new dependencies), plus native `mulhsu`/
+  `cpop`/`orc.b` and a native no-write CSR read path for the
+  field/counter CSRs `Cpu::read_csr` answers unconditionally —
+  `ets_delay_us` polls PCCR_U, which was 296M of 315M `h_exec`
+  calls in 20 muse guest-seconds. Dell muse 0.597× → 1.525×
+  (20 guest-s), exit ≥100% met; inline load/store fast path not
+  triggered (helper share under the plan's 30% gate).
 
 ## What is modelled, what is not
 
