@@ -449,9 +449,9 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
         psram_mb,
         !cfg.unpaced,
     );
-    if cfg.net.is_some() {
+    if cfg.net.is_some() && matches!(cfg.chip, Chip::Esp32s3) {
         eprintln!(
-            "[bridge] --net {} accepted for contract compatibility; networking is not bridged in this slice (EMAC is Phase 1c)",
+            "[bridge] --net {} accepted for contract compatibility; S3 Wi-Fi networking is not bridged (P4 EMAC is, Phase 1c)",
             cfg.net.as_deref().unwrap_or("")
         );
     }
@@ -548,6 +548,29 @@ fn run_s3(
     run_machine(m, cfg, state)
 }
 
+/// Phase 1c: `--net user` (or `nat`) attaches esp32sim's virtual
+/// network (DHCP/ARP/ICMP/DNS on 10.0.2.0/24, station 10.0.2.15,
+/// gateway 10.0.2.2) plus user-mode NAT to the host network behind
+/// the P4 EMAC model; `--net none` (or no flag) leaves the MAC
+/// answering MDIO with TX dropped. The stub PHY always reports
+/// link up 100 Mb/s full-duplex — no RMII signalling is modelled.
+fn attach_emac_net(bus: &mut esp32p4::bus::SocBus, cfg: &ShimArgs) {
+    let Some(mode) = cfg.net.as_deref() else { return };
+    let mode = mode.split(',').next().unwrap_or("");
+    match mode {
+        "user" | "nat" => {
+            let mut net = esp_soc::net::VirtualNet::new(true);
+            net.nat = Some(esp_soc::nat::Nat::new(false));
+            eprintln!(
+                "[bridge] --net {mode}: EMAC virtual network attached (station 10.0.2.15, gateway 10.0.2.2, DHCP/ARP/ICMP/DNS + NAT to host)"
+            );
+            bus.attach_ethernet(net);
+        }
+        "none" => eprintln!("[bridge] --net none: EMAC present, no network attached"),
+        other => eprintln!("[bridge] --net {other}: unknown mode, EMAC left without a network (user|nat|none)"),
+    }
+}
+
 fn run_p4(
     cfg: &ShimArgs,
     image: &[u8],
@@ -571,6 +594,7 @@ fn run_p4(
             dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
+        attach_emac_net(&mut m.bus, cfg);
         prepare(&mut m, image, flash_mb, psram_mb)?;
         run_machine(m, cfg, state)
     } else {
@@ -587,6 +611,7 @@ fn run_p4(
             dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
+        attach_emac_net(&mut m.bus, cfg);
         prepare(&mut m, image, flash_mb, psram_mb)?;
         run_machine(m, cfg, state)
     }

@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -181,6 +181,23 @@ deliberately, re-apply, and re-run the firmware checks below.
   19.5/18.4 s (1.03-1.09x), identical counts (561,844,595 +
   7,932,456 insns, 94,279 exceptions, 613 RGB frames). Dell ratio
   unmeasured.
+
+- `0012-esp32p4-emac.patch` (5 files, +588/-2): Phase 1c Ethernet
+  (`docs/core-speed-phase1c-report.md`). ESP32-P4 EMAC model
+  (`esp32p4/src/emac.rs`, new; 0x50098000 + DMA alias at +0x1000,
+  interrupt source 92): GMAC register readback, MDIO to a stub
+  LAN87xx-shaped PHY (addr 1, link up 100M full-duplex, autoneg
+  complete; other addresses float 0xFFFF), DMA status W1C with
+  NIS/AIS summaries, TX/RX descriptor rings (chained/ring,
+  multi-descriptor frames, RDES0 length incl. FCS) pumped by the
+  bus into esp32sim's existing virtual network (DHCP/ARP/ICMP/DNS
+  10.0.2.0/24 + optional NAT). `SocBus::attach_ethernet`; the
+  network survives a guest reset. Stubbed: RMII signalling/MDC
+  clock/autoneg timing (no cable), PTP timestamps (readback only),
+  flow control, VLAN, checksum-offload status, hash filtering.
+  Diffed against pristine + 0001-0011 (fetched from main; the local
+  0007 copy was stale) and verified applying there byte-for-byte
+  (2026-12-14); esp32p4 56/56 lib tests on that stack.
 
 ## What is modelled, what is not
 
