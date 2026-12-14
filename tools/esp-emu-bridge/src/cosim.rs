@@ -22,7 +22,7 @@
 //! is not populated: the GUI's decoder does not read it and its
 //! field number is not in the freeze doc's extracted contract.
 
-use crate::state::{BridgeState, DsiQueued};
+use crate::state::{BridgeState, DsiQueued, DsiWait};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +64,7 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
         };
         let registered = registered.clone();
         let alive = alive.clone();
+        let reader_state = state.clone();
         std::thread::spawn(move || {
             while let Some(head) = read_exact(&mut reader, 4) {
                 let n = u32::from_le_bytes(head.try_into().unwrap()) as usize;
@@ -80,15 +81,30 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
                 }
             }
             alive.store(false, Ordering::SeqCst);
+            // Wake the writer so it notices EOF without polling.
+            reader_state.dsi.wake();
         });
     }
     // Writer: ack first once registered, then drain the DSI queue.
     let mut writer = stream;
     let mut acked = false;
     let mut enc = DsiEncoder::new();
+    let mut consumer = 0;
+    let mut seen_reset_gen = state.dsi.reset_gen();
+    let mut seen_wake_gen = state.dsi.wake_gen();
+    // One buffer reused across drains (audit M1), one write per
+    // drain (Phase 3): encode appends framed messages directly,
+    // no per-message allocation or copy.
+    let mut buf = Vec::with_capacity(256 * 1024);
     while alive.load(Ordering::SeqCst) {
         if !acked {
             if registered.load(Ordering::SeqCst) {
+                // Single active consumer (audit M1): claiming here
+                // supersedes any previous connection's writer,
+                // which wakes and exits instead of stealing events.
+                consumer = state.dsi.claim_consumer();
+                seen_reset_gen = state.dsi.reset_gen();
+                seen_wake_gen = state.dsi.wake_gen();
                 if writer
                     .write_all(&register_ack_frame())
                     .and_then(|_| writer.flush())
@@ -98,27 +114,52 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
                 }
                 acked = true;
             } else {
+                // Handshake only; the steady-state drain below
+                // blocks on the condvar instead of polling.
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
         }
-        match state.dsi.pop() {
-            Some(ev) => {
-                // One buffer, one write per drain (Phase 3): encode
-                // appends framed messages directly, no per-message
-                // allocation or copy.
-                let mut buf = Vec::with_capacity(256 * 1024);
-                enc.encode_into(ev, &mut buf);
-                while let Some(ev) = state.dsi.pop() {
-                    enc.encode_into(ev, &mut buf);
-                }
-                if !buf.is_empty() && (writer.write_all(&buf).is_err() || writer.flush().is_err()) {
-                    return;
-                }
-            }
-            None => std::thread::sleep(Duration::from_millis(5)),
+        // Block until an event, a reset/wake, or supersession
+        // (audit M1) — no 5 ms polling, no idle wakeups.
+        let (wait, gen) = state.dsi.wait_event(consumer, seen_wake_gen);
+        seen_wake_gen = gen;
+        let ev = match wait {
+            DsiWait::Event(ev) => ev,
+            DsiWait::Superseded => return,
+            DsiWait::Woken => continue,
+        };
+        if !alive.load(Ordering::SeqCst) {
+            return;
+        }
+        buf.clear();
+        sync_encoder(&state, &mut enc, &mut seen_reset_gen);
+        enc.encode_into(ev, &mut buf);
+        while let Some(ev) = state.dsi.pop_for(consumer) {
+            // A reset mid-drain clears the queue, so anything
+            // popped after it is post-reset and must not diff
+            // against pre-reset pixels (audit H5).
+            sync_encoder(&state, &mut enc, &mut seen_reset_gen);
+            enc.encode_into(ev, &mut buf);
+        }
+        if !buf.is_empty() && (writer.write_all(&buf).is_err() || writer.flush().is_err()) {
+            return;
         }
     }
+}
+
+/// Drop stale encoder state when the guest has reset since the
+/// writer last looked (audit H5): the next frame re-announces its
+/// format and is sent whole instead of diffing against pre-reset
+/// pixels (or vanishing if identical). Returns true on a reset.
+fn sync_encoder(state: &BridgeState, enc: &mut DsiEncoder, seen_reset_gen: &mut u64) -> bool {
+    let gen = state.dsi.reset_gen();
+    if gen == *seen_reset_gen {
+        return false;
+    }
+    *seen_reset_gen = gen;
+    *enc = DsiEncoder::new();
+    true
 }
 
 /// Stateful DsiEvent encoder: format tracking + changed-rows diff.
@@ -244,7 +285,18 @@ impl DsiEncoder {
             return; // unchanged frame: no rows events
         }
         self.frame_no += 1;
-        let max_rows = (256 * 1024 / row_bytes).max(1); // Phase 3: was 64 KiB
+        // 64 KiB of pixels per DpiRows (audit H1): the
+        // proto/esp_cosim.proto + proto/PART_ABI.md cap, so a
+        // .wasm part with the minimum 131,072-byte buffer can
+        // receive it and the wire frame stays far under the
+        // 256 KiB cosim-tcp limit for every width. (Phase 3's
+        // 256 KiB bands breached both.) Cost vs 256 KiB: 4x the
+        // rows messages per full frame (32 vs 8 at 1280x800
+        // RGB565), same pixel bytes; the writer still coalesces
+        // a drain into one socket write, so this is per-message
+        // framing/parse overhead only. A single row wider than
+        // 64 KiB still goes whole — rows are never split.
+        let max_rows = (64 * 1024 / row_bytes).max(1);
         for (y, rows) in bands {
             let mut done = 0;
             while done < rows {
@@ -368,14 +420,20 @@ fn read_varint(buf: &[u8], mut i: usize) -> Option<(u64, usize)> {
 }
 
 fn skip_field(buf: &[u8], i: usize, wire: u64) -> Option<usize> {
+    // Checked throughout (audit H2): a crafted length must not
+    // overflow usize — panic in debug, or wrap to a small offset
+    // and loop forever in is_register in release.
     match wire {
         0 => read_varint(buf, i).map(|(_, n)| n),
-        1 => Some(i + 8).filter(|n| *n <= buf.len()),
+        1 => i.checked_add(8).filter(|n| *n <= buf.len()),
         2 => {
             let (len, n) = read_varint(buf, i)?;
-            Some(n + len as usize).filter(|n| *n <= buf.len())
+            usize::try_from(len)
+                .ok()
+                .and_then(|len| n.checked_add(len))
+                .filter(|n| *n <= buf.len())
         }
-        5 => Some(i + 4).filter(|n| *n <= buf.len()),
+        5 => i.checked_add(4).filter(|n| *n <= buf.len()),
         _ => None,
     }
 }
@@ -476,14 +534,61 @@ mod tests {
     }
 
     #[test]
-    fn rows_chunked_to_256kib() {
+    fn rows_chunked_to_64kib() {
+        // Audit H1: 64 KiB of pixels per DpiRows (proto cap).
         let mut enc = DsiEncoder::new();
-        // 1280x800 RGB565: row 2560 B, max 102 rows/message, 800 rows.
+        // 1280x800 RGB565: row 2560 B, max 25 rows/message
+        // (25*2560 = 64,000 <= 65,536), 800 rows -> 32 messages.
         let msgs = enc.encode(frame_ev(1280, 800, 0x11));
-        assert_eq!(msgs.len(), 1 + 8);
+        assert_eq!(msgs.len(), 1 + 32);
         for m in &msgs[1..] {
-            assert!(m.len() <= 256 * 1024 + 64, "rows message {} bytes", m.len());
+            assert!(m.len() <= 64 * 1024 + 64, "rows message {} bytes", m.len());
         }
+        // Width whose row divides 256 KiB exactly (the old breach:
+        // 128 rows x 2048 B = 262,144 B + header > 256 KiB wire).
+        let mut enc = DsiEncoder::new();
+        let msgs = enc.encode(frame_ev(1024, 128, 0x11));
+        assert_eq!(msgs.len(), 1 + 4); // 32 rows/message
+        for m in &msgs[1..] {
+            assert!(m.len() <= 64 * 1024 + 64, "rows message {} bytes", m.len());
+        }
+    }
+
+    #[test]
+    fn skip_field_rejects_overflowing_lengths() {
+        // Audit H2: crafted varint lengths near u64::MAX.
+        let huge = varint(u64::MAX);
+        // Wire type 2 (length-delimited) with len = u64::MAX.
+        let mut msg = vec![(3 << 3) | 2];
+        msg.extend(&huge);
+        assert!(!is_register(&msg));
+        assert_eq!(skip_field(&msg, 1, 2), None);
+        // Fixed-width skips at the edge of usize.
+        assert_eq!(skip_field(&[], usize::MAX, 1), None);
+        assert_eq!(skip_field(&[], usize::MAX, 5), None);
+        assert_eq!(skip_field(&[0; 8], 0, 1), Some(8));
+        assert_eq!(skip_field(&[0; 4], 0, 5), Some(4));
+        // A register field after a well-formed skipped field is
+        // still found.
+        let mut msg = vec![(3 << 3) | 2, 2, 0xAA, 0xBB];
+        msg.extend(ld(4, &[0x08, 0x01]));
+        assert!(is_register(&msg));
+    }
+
+    #[test]
+    fn encoder_resets_on_guest_reset() {
+        // Audit H5: same geometry + identical pixels after a
+        // reset must re-announce format and resend the frame.
+        let state = BridgeState::new("esp32p4");
+        let mut enc = DsiEncoder::new();
+        let mut seen = state.dsi.reset_gen();
+        assert!(!sync_encoder(&state, &mut enc, &mut seen));
+        assert_eq!(enc.encode(frame_ev(4, 2, 0xAA)).len(), 2);
+        assert!(enc.encode(frame_ev(4, 2, 0xAA)).is_empty());
+        state.dsi.reset();
+        assert!(sync_encoder(&state, &mut enc, &mut seen));
+        assert!(!sync_encoder(&state, &mut enc, &mut seen));
+        assert_eq!(enc.encode(frame_ev(4, 2, 0xAA)).len(), 2);
     }
 
     #[test]
@@ -594,7 +699,7 @@ mod tests {
         client.write_all(&(reg.len() as u32).to_le_bytes()).unwrap();
         client.write_all(&reg).unwrap();
         let frames = 300usize;
-        let msgs_expected = 1 + 1 + frames * 8; // ack + format + rows (256 KiB bands)
+        let msgs_expected = 1 + 1 + frames * 32; // ack + format + rows (64 KiB bands, audit H1)
         let reader = std::thread::spawn(move || {
             let mut msgs = 0usize;
             let mut bytes = 0usize;

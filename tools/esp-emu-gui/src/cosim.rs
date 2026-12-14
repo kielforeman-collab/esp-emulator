@@ -341,6 +341,10 @@ unsafe fn rgb565_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
     rgb565_to_rgba_scalar(src, dst);
 }
 
+// inline(always) (audit H4): called from the AVX2 target-feature
+// wrapper above; without it LLVM may not inline across the
+// target-feature boundary and silently fall back to baseline.
+#[inline(always)]
 fn rgb565_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
     for (px, out) in src
         .as_chunks::<2>()

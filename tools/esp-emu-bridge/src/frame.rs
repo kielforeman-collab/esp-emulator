@@ -177,8 +177,17 @@ pub fn dirty_band(
     Some((first as u16, rows as u16, out))
 }
 
+/// RGBA8 byte length for a `width`x`height` frame, or `None` on
+/// overflow (audit L3: widen before multiplying, checked).
+fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 pub fn rgb565_to_rgba(width: u32, height: u32, rgb565: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; (width * height * 4) as usize];
+    let len = rgba_len(width, height).expect("frame geometry overflows usize");
+    let mut out = vec![0u8; len];
     rgb565_to_rgba_into(rgb565, &mut out);
     out
 }
@@ -203,6 +212,10 @@ unsafe fn rgb565_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
     rgb565_to_rgba_scalar(src, dst);
 }
 
+// inline(always) (audit H4): called from the AVX2 target-feature
+// wrapper above; without it LLVM may not inline across the
+// target-feature boundary and silently fall back to baseline.
+#[inline(always)]
 fn rgb565_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
     for (px, out) in src
         .as_chunks::<2>()
@@ -307,6 +320,14 @@ mod tests {
         tap.push_rgb565(2, 2, &[0x00, 0xF8, 0, 0, 0, 0, 0, 0]);
         assert_eq!(tap.render_reply(), "ok");
         assert_eq!(tap.frames.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rgba_len_checked() {
+        // Audit L3.
+        assert_eq!(rgba_len(1280, 800), Some(1280 * 800 * 4));
+        assert_eq!(rgba_len(0, 800), Some(0));
+        assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
     }
 
     #[test]

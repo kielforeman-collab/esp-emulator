@@ -73,6 +73,18 @@ deliberately, re-apply, and re-run the firmware checks below.
   (20 guest-s), exit ≥100% met; inline load/store fast path not
   triggered (helper share under the plan's 30% gate).
 
+- `0007-neon-audit-fixes.patch` (4 files, +323/−74): Neon audit
+  H3/H6/M2/M3 (`docs/core-speed-audit-report.md`). Numbered 0007
+  because 0006 is reserved by PR #21 (Phase 5 SMP stats, open);
+  diffed against pristine + 0001–0005 and verified applying there
+  byte-for-byte — stacking after 0006 may need a small rebase in
+  `esp32p4/src/bus.rs`. Single-source VSYNC (tick cadence), accum
+  clear on DPI disable/geometry change, bounded payload FIFO,
+  GT911 touch snapshot per status read, DW-GDMA LLI chaining with
+  cycle/size guards, no-zero-fill scanout append + 2-buffer pool
+  (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
+  tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):
