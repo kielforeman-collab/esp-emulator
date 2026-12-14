@@ -1,16 +1,19 @@
 //! Phase 1b panel-part throughput benchmark (plan: benchmark at
 //! 1b start, wasmtime/native fast path is the fallback).
 //!
-//! Feeds full-change 1280x800 RGB565 frames to dsi_panel.wasm
-//! through the host exactly as the bridge would (DpiFormat once,
-//! DpiRows in <=64 KiB pieces, part_render drained per frame)
-//! and times it. Also times the bridge's native RGB565->RGBA
-//! conversion of the same frame for scale.
+//! Feeds 1280x800 RGB565 frames to dsi_panel.wasm through the
+//! host exactly as the bridge does since slice 2 (DpiFormat on
+//! change, PanelFeed dirty-row diffing, DpiRows in <=64 KiB
+//! pieces, part_render drained per frame) and times it. The
+//! dirty fraction is a contiguous band that moves each frame,
+//! so the diffing — not the bench — decides what crosses.
+//! Also times the bridge's native RGB565->RGBA conversion of
+//! the same frame for scale.
 //!
-//! usage: panel_bench <dsi_panel.wasm> [frames]
+//! usage: panel_bench <dsi_panel.wasm> [frames] [dirty-fraction]
 
 use esp_parts_host::proto::*;
-use esp_parts_host::Part;
+use esp_parts_host::{PanelFeed, Part};
 use std::time::Instant;
 
 fn main() {
@@ -45,33 +48,49 @@ fn main() {
     };
     part.on_message(&fmt);
 
-    // Full-change frame: every row differs every frame.
+    // Frame with a moving dirty band of `dirty_rows` rows: the
+    // rest of the screen is still, as a mostly-static UI is.
     let row_bytes = (w * 2) as usize;
-    let rows_per_piece = (65536 / row_bytes) as u32;
     let mut frame = vec![0u8; row_bytes * h as usize];
+    for (i, b) in frame.iter_mut().enumerate() {
+        *b = (i >> 8) as u8;
+    }
+    let mut feed = PanelFeed::default();
+    // Prime: first frame whole (not timed), render drained.
+    for rows in feed.feed(0, w, h, DpiPixelFormat::Rgb565Le as i32, 2, &frame) {
+        part.on_message(&EmulatorMessage {
+            sim_time_ns: 0,
+            payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
+                what: Some(dsi_event::What::Rows(rows)),
+            })),
+        });
+    }
+    while !part.render().is_empty() {}
+    let rows_before = feed.rows_sent;
     let t0 = Instant::now();
     let mut rendered = 0usize;
     for f in 0..frames {
-        for (i, b) in frame.iter_mut().enumerate() {
-            *b = ((i >> 8) as u8).wrapping_add(f as u8);
+        let band_y = ((f as usize * 37) % (h as usize)) as u32;
+        for row in 0..dirty_rows {
+            let y = (band_y + row) % h;
+            for b in &mut frame[y as usize * row_bytes..(y as usize + 1) * row_bytes] {
+                *b = b.wrapping_add(1);
+            }
         }
-        let mut y = 0;
-        while y < dirty_rows {
-            let rows = rows_per_piece.min(dirty_rows - y);
-            let msg = EmulatorMessage {
+        for rows in feed.feed(
+            f as u64 + 1,
+            w,
+            h,
+            DpiPixelFormat::Rgb565Le as i32,
+            2,
+            &frame,
+        ) {
+            part.on_message(&EmulatorMessage {
                 sim_time_ns: f as u64 * 16_666_667,
                 payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
-                    what: Some(dsi_event::What::Rows(DpiRows {
-                        frame: f as u64 + 1,
-                        y,
-                        rows,
-                        pixels: frame[y as usize * row_bytes..(y + rows) as usize * row_bytes]
-                            .to_vec(),
-                    })),
+                    what: Some(dsi_event::What::Rows(rows)),
                 })),
-            };
-            part.on_message(&msg);
-            y += rows;
+            });
         }
         loop {
             let band = part.render();
@@ -83,7 +102,8 @@ fn main() {
     }
     let dt = t0.elapsed();
     println!(
-        "wasmi dsi_panel dirty={dirty}: {frames} frames {w}x{h} frames in {:.3}s = {:.2} ms/frame, {:.1} fps, rendered {rendered} bytes",
+        "wasmi dsi_panel dirty={dirty} (PanelFeed diffing, {} rows/frame sent): {frames} frames {w}x{h} in {:.3}s = {:.2} ms/frame, {:.1} fps, rendered {rendered} bytes",
+        (feed.rows_sent - rows_before) / frames as u64,
         dt.as_secs_f64(),
         dt.as_secs_f64() * 1000.0 / frames as f64,
         frames as f64 / dt.as_secs_f64()

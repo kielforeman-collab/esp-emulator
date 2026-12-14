@@ -1,5 +1,7 @@
 //! board.json loading: `{"parts": {"touch": {"module":
 //! "gt911.wasm", "pins": {"SCL": 8, "SDA": 7}, "addr": 93}}}`.
+//! A pin wired to the chip's EN is `"RESET": "EN"` (EN has no
+//! GPIO number); it lands in PartConfig.en_pins, not pins.
 //! Module paths resolve relative to the board file's directory,
 //! then `ESP_PARTS_DIR`, then the current directory.
 
@@ -18,11 +20,20 @@ struct BoardFile {
 struct PartEntry {
     module: String,
     #[serde(default)]
-    pins: BTreeMap<String, u32>,
+    pins: BTreeMap<String, PinValue>,
     #[serde(default)]
     addr: u32,
     #[serde(default)]
     en_pins: Vec<String>,
+}
+
+/// A board pin: a GPIO number, or `"EN"` for the chip's reset
+/// input (examples/boards/watchdog).
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PinValue {
+    Gpio(u32),
+    Named(String),
 }
 
 fn resolve_module(board_dir: &Path, module: &str) -> Option<PathBuf> {
@@ -63,10 +74,25 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
         })?;
         let wasm = std::fs::read(&module_path)
             .map_err(|e| format!("part {name}: cannot read {}: {e}", module_path.display()))?;
+        let mut pins = BTreeMap::new();
+        let mut en_pins = entry.en_pins.clone();
+        for (pin_name, value) in &entry.pins {
+            match value {
+                PinValue::Gpio(n) => {
+                    pins.insert(pin_name.clone(), *n);
+                }
+                PinValue::Named(name) if name == "EN" => en_pins.push(pin_name.clone()),
+                PinValue::Named(name) => {
+                    return Err(format!(
+                        "part {name}: pin {pin_name} wired to {name:?}; only a GPIO number or \"EN\" is a board pin"
+                    ));
+                }
+            }
+        }
         let config = PartConfig {
-            pins: entry.pins.clone(),
+            pins,
             addr: entry.addr,
-            en_pins: entry.en_pins.clone(),
+            en_pins,
         };
         let part = Part::load(name, &wasm, &config)?;
         eprintln!(

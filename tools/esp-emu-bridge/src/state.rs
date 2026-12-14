@@ -191,6 +191,16 @@ pub struct BridgeState {
     pub chip_name: &'static str,
     /// Phase 1b board parts, when --cosim-board loaded any.
     pub parts: Option<crate::parts::SharedRouter>,
+    /// Slice 2 channel routing (UART/SPI queues), same board.
+    pub channels: Option<crate::parts::channels::PartBoard>,
+    /// Panel-part render bands waiting for `part display
+    /// render` polls (one band per poll, GUI contract).
+    pub panel_render_queue: Mutex<VecDeque<Vec<u8>>>,
+    /// Chip GPIO output/enable masks from the board callback,
+    /// so part_on_pins sees driven levels (a watchdog's WDI),
+    /// not only input levels.
+    pub pin_output: AtomicU64,
+    pub pin_enable: AtomicU64,
 }
 
 impl BridgeState {
@@ -204,6 +214,10 @@ impl BridgeState {
             reset_requested: AtomicBool::new(false),
             chip_name,
             parts: None,
+            channels: None,
+            panel_render_queue: Mutex::new(VecDeque::new()),
+            pin_output: AtomicU64::new(0),
+            pin_enable: AtomicU64::new(0),
         }
     }
 
@@ -221,6 +235,15 @@ impl BridgeState {
 
     pub fn take_touch(&self) -> Vec<TouchEvent> {
         std::mem::take(&mut *self.touch_queue.lock().unwrap())
+    }
+
+    /// Whole pin-level word for part_on_pins: input levels,
+    /// overridden by enabled chip outputs (released = high in
+    /// the input word already).
+    pub fn pin_levels(&self, input: u64) -> u64 {
+        let enable = self.pin_enable.load(Ordering::SeqCst);
+        let output = self.pin_output.load(Ordering::SeqCst);
+        (input & !enable) | (output & enable)
     }
 
     pub fn clock_ms(&self) -> u64 {

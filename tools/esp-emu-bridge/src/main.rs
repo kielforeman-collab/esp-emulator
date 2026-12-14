@@ -26,9 +26,13 @@
 //!   status-bits only, panel replies are zeros, DPI timing paces
 //!   at an assumed 80 MHz pixel clock (see patches/esp32sim/).
 //! - No EMAC/networking (`--net user` accepted, logged
-//!   as not bridged). Phase 1b slice 1: `--cosim-board` loads
-//!   wasm parts through esp-parts-host (I2C/GPIO/DSI/LCD claim
-//!   routing; other claim kinds recorded unrouted).
+//!   as not bridged). Phase 1b: `--cosim-board` loads wasm
+//!   parts through esp-parts-host. Slice 1 routed
+//!   I2C/GPIO/DSI/LCD; slice 2 adds UART, analog, EN and SPI
+//!   transfer routing plus panel dirty-row diffing and the
+//!   panel-part render path (parts.rs channels module states
+//!   which chips expose which esp32sim callback; P4
+//!   UART/SPI/analog are gated there, with the reason logged).
 
 mod control;
 mod cosim;
@@ -50,18 +54,59 @@ struct CrowPanelBoard {
     state: Arc<BridgeState>,
     touch: Arc<Mutex<esp32s3::i2c::TouchState>>,
     router: Option<parts::SharedRouter>,
+    channels: Option<parts::channels::PartBoard>,
+    lcd_feed: esp_parts_host::PanelFeed,
+    lcd_frame_no: u64,
 }
 
 impl esp_soc::BoardModel for CrowPanelBoard {
     fn name(&self) -> &'static str {
         "crowpanel-bridge"
     }
+    fn gpio_output_at(&mut self, _cycle: u64, _changes: &[(u8, bool)], enabled: u64, output: u64) {
+        self.state.pin_enable.store(enabled, Ordering::SeqCst);
+        self.state.pin_output.store(output, Ordering::SeqCst);
+    }
 
     fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) {
         self.state.tap.push_rgb565(w, h, rgb565);
         if let Some(router) = &self.router {
-            feed_lcd_part(router, w, h, rgb565);
+            self.lcd_frame_no += 1;
+            feed_lcd_part(router, &mut self.lcd_feed, self.lcd_frame_no, w, h, rgb565);
         }
+    }
+    fn uses_spi_pins(&self) -> bool {
+        self.channels.as_ref().is_some_and(|c| c.uses_spi_pins())
+    }
+    fn spi_transfer_pins(
+        &mut self,
+        host: u8,
+        pins: esp_soc::board::SpiPins,
+        tx: &[u8],
+        rx_len: usize,
+    ) -> Vec<u8> {
+        match &self.channels {
+            Some(c) => c.spi_transfer_pins(host, pins, tx, rx_len),
+            None => vec![0xFF; rx_len],
+        }
+    }
+    fn uses_uart_pins(&self) -> bool {
+        self.channels.as_ref().is_some_and(|c| c.uses_uart_pins())
+    }
+    fn uart_tx(&mut self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
+        if let Some(c) = &self.channels {
+            c.uart_tx(cycle, route, byte);
+        }
+    }
+    fn uart_rx(&mut self, _cycle: u64) -> Vec<esp_soc::uart::UartInput> {
+        match &self.channels {
+            Some(c) => c.uart_rx(),
+            None => Vec::new(),
+        }
+    }
+    fn guest_reset(&mut self, _cycle: u64, _cause: u32) {
+        // Panel part sees the next frame whole (PART_ABI reset).
+        self.lcd_feed.reset();
     }
 
     fn display_frames(&self) -> u64 {
@@ -106,13 +151,18 @@ struct DsiPanelBoard {
     state: Arc<BridgeState>,
     touch: Arc<Mutex<esp_soc::devices::TouchState>>,
     router: Option<parts::SharedRouter>,
-    dsi_format_sent: Option<(u32, u32, u32)>,
+    channels: Option<parts::channels::PartBoard>,
+    dsi_feed: esp_parts_host::PanelFeed,
     dsi_frame_no: u64,
 }
 
 impl esp_soc::BoardModel for DsiPanelBoard {
     fn name(&self) -> &'static str {
         "dsi-panel-bridge"
+    }
+    fn gpio_output_at(&mut self, _cycle: u64, _changes: &[(u8, bool)], enabled: u64, output: u64) {
+        self.state.pin_enable.store(enabled, Ordering::SeqCst);
+        self.state.pin_output.store(output, Ordering::SeqCst);
     }
     fn uses_gpio_edges(&self) -> bool {
         // No GPIO edge consumers: lets tick deferral lift the quiet
@@ -139,7 +189,7 @@ impl esp_soc::BoardModel for DsiPanelBoard {
             self.dsi_frame_no += 1;
             feed_dsi_part(
                 router,
-                &mut self.dsi_format_sent,
+                &mut self.dsi_feed,
                 self.dsi_frame_no,
                 w,
                 h,
@@ -156,6 +206,16 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         // Pixels live on in the Arc queue/tap; no buffer to recycle
         // into the DMA pool (audit M2).
         None
+    }
+    fn spi_transfer(&mut self, _host: u8, _tx: &[u8], rx_len: usize) -> Vec<u8> {
+        // P4 has no SPI pin decode in esp32sim: gated (parts.rs).
+        match &self.channels {
+            Some(c) if c.uses_spi_pins() => c.spi_transfer_unrouted(rx_len),
+            _ => vec![0xFF; rx_len],
+        }
+    }
+    fn guest_reset(&mut self, _cycle: u64, _cause: u32) {
+        self.dsi_feed.reset();
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)
@@ -193,12 +253,16 @@ impl esp_soc::BoardModel for DsiPanelBoard {
 }
 
 /// Feed a DSI frame to a board dsi_panel part, if one claimed
-/// the virtual channel. Whole frame in <=64 KiB row pieces
-/// (dirty-row diffing for parts is a later slice; the cosim
-/// GUI path already diffs). Format sent on change.
+/// the virtual channel. Slice 2: dirty-row diffing (PanelFeed)
+/// — only changed rows cross, still screen is no call, first
+/// frame whole; format sent on change. The cosim GUI path
+/// keeps its own native diffing (slice 1 verdict: native
+/// display is the panel fast path); the part's render bands
+/// reach the GUI over control-tcp `part display render`,
+/// whose band layout is the panel parts' own (control.rs).
 fn feed_dsi_part(
     router: &parts::SharedRouter,
-    format_sent: &mut Option<(u32, u32, u32)>,
+    feed: &mut esp_parts_host::PanelFeed,
     frame_no: u64,
     w: u32,
     h: u32,
@@ -213,8 +277,7 @@ fn feed_dsi_part(
         0 => DpiPixelFormat::Bgr888,
         _ => return,
     };
-    if *format_sent != Some((w, h, raw_type)) {
-        *format_sent = Some((w, h, raw_type));
+    if feed.format_changed(w, h, format as i32) {
         r.parts[idx].on_message(&EmulatorMessage {
             sim_time_ns: 0,
             payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
@@ -228,67 +291,50 @@ fn feed_dsi_part(
         });
     }
     let bpp = if raw_type == 2 { 2 } else { 3 } as usize;
-    let row_bytes = w as usize * bpp;
-    if row_bytes == 0 || pixels.len() < row_bytes * h as usize {
-        return;
-    }
-    let rows_per = (65536 / row_bytes).max(1) as u32;
-    let mut y = 0;
-    while y < h {
-        let rows = rows_per.min(h - y);
+    for rows in feed.feed(frame_no, w, h, format as i32, bpp, pixels) {
         r.parts[idx].on_message(&EmulatorMessage {
             sim_time_ns: 0,
             payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
-                what: Some(dsi_event::What::Rows(DpiRows {
-                    frame: frame_no,
-                    y,
-                    rows,
-                    pixels: pixels[y as usize * row_bytes..(y + rows) as usize * row_bytes]
-                        .to_vec(),
-                })),
+                what: Some(dsi_event::What::Rows(rows)),
             })),
         });
-        y += rows;
     }
 }
 
-/// Feed an RGB frame to a board rgb_panel part, if one claimed LCD.
-fn feed_lcd_part(router: &parts::SharedRouter, w: u32, h: u32, rgb565: &[u8]) {
+/// Feed an RGB frame to a board rgb_panel part, if one claimed
+/// LCD. Same dirty-row diffing as the DSI path.
+fn feed_lcd_part(
+    router: &parts::SharedRouter,
+    feed: &mut esp_parts_host::PanelFeed,
+    frame_no: u64,
+    w: u32,
+    h: u32,
+    rgb565: &[u8],
+) {
     use esp_parts_host::proto::*;
     let mut r = router.lock().unwrap();
     let Some(idx) = r.lcd_part() else { return };
-    r.parts[idx].on_message(&EmulatorMessage {
-        sim_time_ns: 0,
-        payload: Some(emulator_message::Payload::LcdEvent(LcdEvent {
-            what: Some(lcd_event::What::Format(DpiFormat {
-                streaming: true,
-                width: w,
-                height: h,
-                format: DpiPixelFormat::Rgb565Le as i32,
-            })),
-        })),
-    });
-    let row_bytes = w as usize * 2;
-    if row_bytes == 0 {
-        return;
-    }
-    let rows_per = (65536 / row_bytes).max(1) as u32;
-    let mut y = 0;
-    while y < h {
-        let rows = rows_per.min(h - y);
-        let end = ((y + rows) as usize * row_bytes).min(rgb565.len());
+    let format = DpiPixelFormat::Rgb565Le as i32;
+    if feed.format_changed(w, h, format) {
         r.parts[idx].on_message(&EmulatorMessage {
             sim_time_ns: 0,
             payload: Some(emulator_message::Payload::LcdEvent(LcdEvent {
-                what: Some(lcd_event::What::Rows(DpiRows {
-                    frame: 0,
-                    y,
-                    rows,
-                    pixels: rgb565[y as usize * row_bytes..end].to_vec(),
+                what: Some(lcd_event::What::Format(DpiFormat {
+                    streaming: true,
+                    width: w,
+                    height: h,
+                    format,
                 })),
             })),
         });
-        y += rows;
+    }
+    for rows in feed.feed(frame_no, w, h, format, 2, rgb565) {
+        r.parts[idx].on_message(&EmulatorMessage {
+            sim_time_ns: 0,
+            payload: Some(emulator_message::Payload::LcdEvent(LcdEvent {
+                what: Some(lcd_event::What::Rows(rows)),
+            })),
+        });
     }
 }
 
@@ -373,6 +419,28 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
     };
 
     let mut state = BridgeState::new(cfg.chip.name());
+    if let Some(router) = &router {
+        let cpu_hz = match cfg.chip {
+            Chip::Esp32s3 => 240_000_000,
+            Chip::Esp32p4 => 360_000_000,
+        };
+        state.channels = Some(parts::channels::PartBoard::new(router.clone(), cpu_hz));
+        // Gated channels, stated at load with the evidence
+        // (parts.rs channels module): P4 esp32sim has no UART
+        // board callback, no SPI pin decode, no ADC model.
+        if matches!(cfg.chip, Chip::Esp32p4) {
+            let r = router.lock().unwrap();
+            if r.has_uart_claims() {
+                eprintln!("[bridge] UART claim(s) gated on ESP32-P4: esp32sim P4 has no UART board callback/pin route decode");
+            }
+            if r.has_spi_claims() {
+                eprintln!("[bridge] SPI claim(s) gated on ESP32-P4: esp32sim P4 spi_transfer carries no CS pads to route by");
+            }
+            if r.has_analog_claims() {
+                eprintln!("[bridge] analog claim(s) gated on ESP32-P4: esp32sim P4 has no ADC model (analog_set is a no-op)");
+            }
+        }
+    }
     state.parts = router;
     let state = Arc::new(state);
     {
@@ -414,6 +482,9 @@ fn run_s3(
         state: state.clone(),
         touch: Arc::new(Mutex::new(esp32s3::i2c::TouchState::default())),
         router: state.parts.clone(),
+        channels: state.channels.clone(),
+        lcd_feed: esp_parts_host::PanelFeed::default(),
+        lcd_frame_no: 0,
     });
     m.bus.attach_board_devices();
     prepare(&mut m, image, flash_mb, psram_mb)?;
@@ -438,7 +509,8 @@ fn run_p4(
             state: state.clone(),
             touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
             router: state.parts.clone(),
-            dsi_format_sent: None,
+            channels: state.channels.clone(),
+            dsi_feed: esp_parts_host::PanelFeed::default(),
             dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
@@ -453,7 +525,8 @@ fn run_p4(
             state: state.clone(),
             touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
             router: state.parts.clone(),
-            dsi_format_sent: None,
+            channels: state.channels.clone(),
+            dsi_feed: esp_parts_host::PanelFeed::default(),
             dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
@@ -491,6 +564,242 @@ fn prepare<S: esp_soc::Soc>(
 /// The run loop: chunked execution so control-tcp touch/reset and
 /// the part clock stay live between chunks. Real-time pacing is
 /// esp32sim's own (`rt.enabled`) unless `--unpaced`.
+/// Slice 2 part runtime state for the run loop: scheduled
+/// GPIO/analog/EN drives in part time (guest ns since the last
+/// chip reset, plus wall time while EN holds the guest — the
+/// board's clock goes on while the chip is held, PART_ABI.md).
+#[derive(Default)]
+struct PartRuntime {
+    edges: Vec<(u64, u8, bool)>,
+    analog: Vec<(u64, u8, esp_periph::AnalogSource)>,
+    en_queue: Vec<(u64, usize, bool)>,
+    en: parts::channels::EnLine,
+    last_gpio: std::collections::HashMap<u8, bool>,
+    last_analog: std::collections::HashMap<u8, f32>,
+    logged: std::collections::HashSet<&'static str>,
+    last_pin_levels: u64,
+    /// Guest ns at the last chip reset; part time counts from it.
+    epoch_base_ns: u64,
+    /// Wall ns accumulated while EN held the guest.
+    en_offset_ns: u64,
+}
+
+impl PartRuntime {
+    fn log_once(&mut self, key: &'static str, msg: String) {
+        if self.logged.insert(key) {
+            eprintln!("[bridge] {msg}");
+        }
+    }
+
+    fn part_now_ns<S: esp_soc::Soc>(&self, m: &esp_soc::Machine<S>) -> u64 {
+        let guest_ns = (m.seconds() * 1e9) as u64;
+        guest_ns
+            .saturating_sub(self.epoch_base_ns)
+            .saturating_add(self.en_offset_ns)
+    }
+
+    /// Poll every part and schedule what they said. Analog/EN
+    /// drives from a part that did not claim the pad/line are
+    /// dropped and said once (PART_ABI.md).
+    fn poll(&mut self, cfg: &ShimArgs, state: &BridgeState, now_ns: u64, levels: u64) {
+        let Some(router) = &state.parts else { return };
+        let msgs = {
+            let mut r = router.lock().unwrap();
+            if levels != self.last_pin_levels {
+                self.last_pin_levels = levels;
+                r.on_pins_all(levels, now_ns);
+            }
+            r.poll_all(now_ns)
+        };
+        let cpu_hz: u64 = match cfg.chip {
+            Chip::Esp32s3 => 240_000_000,
+            Chip::Esp32p4 => 360_000_000,
+        };
+        for (name, msg) in msgs {
+            use esp_parts_host::proto::emulator_message::Payload;
+            let idx = {
+                let r = router.lock().unwrap();
+                r.parts.iter().position(|p| p.board_name == name)
+            };
+            let Some(idx) = idx else { continue };
+            let due = msg.sim_time_ns.max(now_ns);
+            match msg.payload {
+                Some(Payload::GpioDrive(d)) => {
+                    self.edges.push((due, d.pin as u8, d.level));
+                }
+                Some(Payload::PulseDrive(p)) => {
+                    let mut at = due;
+                    let mut level = p.first_level;
+                    self.edges.push((at, p.pin as u8, level));
+                    for width in p.widths_ns.iter().take(512) {
+                        at += *width as u64;
+                        level = !level;
+                        self.edges.push((at, p.pin as u8, level));
+                    }
+                }
+                Some(Payload::UartRx(_)) => {
+                    if let Some(ch) = &state.channels {
+                        ch.queue_poll_message(idx, msg);
+                    }
+                }
+                Some(Payload::AnalogDrive(a)) => {
+                    if router.lock().unwrap().analog_claimed(idx, a.pin) {
+                        let volts = parts::channels::analog_volts(a.millivolts);
+                        self.last_analog.insert(a.pin as u8, volts);
+                        self.analog.push((
+                            due,
+                            a.pin as u8,
+                            esp_periph::AnalogSource::Const(volts),
+                        ));
+                    } else {
+                        self.log_once(
+                            "analog-unclaimed",
+                            format!("AnalogDrive on GPIO{} from part {name} without an AnalogClaim dropped", a.pin),
+                        );
+                    }
+                }
+                Some(Payload::AnalogWave(w)) => {
+                    let claimed = router.lock().unwrap().analog_claimed(idx, w.pin);
+                    if !claimed {
+                        self.log_once(
+                            "analog-unclaimed",
+                            format!("AnalogWave on GPIO{} from part {name} without an AnalogClaim dropped", w.pin),
+                        );
+                    } else if w.millivolts.len() > 4096
+                        || (w.millivolts.len() > 1 && w.period_ns == 0)
+                    {
+                        self.log_once(
+                            "analog-wave-refused",
+                            format!("AnalogWave from part {name} refused whole ({} voltages, period {} ns)", w.millivolts.len(), w.period_ns),
+                        );
+                    } else if !w.millivolts.is_empty() {
+                        let samples: Vec<f32> = w
+                            .millivolts
+                            .iter()
+                            .map(|mv| parts::channels::analog_volts(*mv))
+                            .collect();
+                        if let Some(last) = samples.last() {
+                            self.last_analog.insert(w.pin as u8, *last);
+                        }
+                        self.analog.push((
+                            due,
+                            w.pin as u8,
+                            esp_periph::AnalogSource::Wave {
+                                samples: Arc::new(samples),
+                                rate_hz: if w.period_ns == 0 {
+                                    0.0
+                                } else {
+                                    1e9 / w.period_ns as f64
+                                },
+                                start_cycles: ((due as u128 * cpu_hz as u128) / 1_000_000_000)
+                                    as u64,
+                            },
+                        ));
+                    }
+                }
+                Some(Payload::EnDrive(e)) => {
+                    if router.lock().unwrap().en_claimed(idx) {
+                        self.en_queue.push((due, idx, e.level));
+                    } else {
+                        self.log_once(
+                            "en-unclaimed",
+                            format!("EnDrive from part {name} without an EnClaim ignored"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Apply due GPIO/analog drives; process due EN drives and
+    /// broadcast transitions. Returns Some(true) when EN was
+    /// just released (caller reboots as from power-on),
+    /// Some(false) when just pulled low.
+    fn apply_due<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) -> Option<bool> {
+        use esp_soc::SocBus;
+        if !self.en.held() {
+            self.edges.sort_by_key(|e| e.0);
+            let mut i = 0;
+            while i < self.edges.len() && self.edges[i].0 <= now_ns {
+                let (_, pin, level) = self.edges[i];
+                self.last_gpio.insert(pin, level);
+                m.bus.gpio_set_input(pin, level);
+                i += 1;
+            }
+            self.edges.drain(..i);
+            self.analog.sort_by_key(|a| a.0);
+            let mut i = 0;
+            while i < self.analog.len() && self.analog[i].0 <= now_ns {
+                let (_, pin, src) = self.analog[i].clone();
+                self.log_once(
+                    "analog-applied",
+                    format!("analog drive applied on GPIO{pin}: {src:?}"),
+                );
+                m.bus.analog_set(pin, src);
+                i += 1;
+            }
+            self.analog.drain(..i);
+        }
+        self.en_queue.sort_by_key(|e| e.0);
+        let mut transition = None;
+        let mut i = 0;
+        while i < self.en_queue.len() && self.en_queue[i].0 <= now_ns {
+            let (at, idx, level) = self.en_queue[i];
+            if let Some(line) = self.en.apply(idx, level) {
+                eprintln!(
+                    "[bridge] EN {} at part t={:.3}s{}",
+                    if line { "released" } else { "low" },
+                    at as f64 / 1e9,
+                    if line {
+                        "; chip restarts as from power-on"
+                    } else {
+                        "; chip held in reset"
+                    }
+                );
+                if let Some(router) = &state.parts {
+                    router.lock().unwrap().broadcast_en(line, at);
+                }
+                transition = Some(line);
+            }
+            i += 1;
+        }
+        self.en_queue.drain(..i);
+        transition
+    }
+
+    /// After any chip reset: future-stamped drives are dropped
+    /// (PART_ABI.md), held GPIO/analog levels are re-applied,
+    /// parts are told the pin levels the reset left, and part
+    /// time starts again. EN holders/queue survive: the line
+    /// is the board's.
+    fn after_reboot<S: esp_soc::Soc>(&mut self, m: &mut esp_soc::Machine<S>, state: &BridgeState) {
+        use esp_soc::SocBus;
+        self.edges.clear();
+        self.analog.clear();
+        self.epoch_base_ns = (m.seconds() * 1e9) as u64;
+        self.en_offset_ns = 0;
+        for (pin, level) in self.last_gpio.clone() {
+            m.bus.gpio_set_input(pin, level);
+        }
+        for (pin, volts) in self.last_analog.clone() {
+            m.bus
+                .analog_set(pin, esp_periph::AnalogSource::Const(volts));
+        }
+        state.panel_render_queue.lock().unwrap().clear();
+        if let Some(router) = &state.parts {
+            let levels = m.bus.gpio_input();
+            self.last_pin_levels = levels;
+            router.lock().unwrap().on_pins_all(levels, 0);
+        }
+    }
+}
+
 fn run_machine<S: esp_soc::Soc>(
     mut m: esp_soc::Machine<S>,
     cfg: &ShimArgs,
@@ -505,9 +814,10 @@ fn run_machine<S: esp_soc::Soc>(
     let guest_t0 = m.seconds();
     let mut last_log = Instant::now();
     let mut pending_up: Option<Instant> = None;
-    // Phase 1b: scheduled part GPIO edges (due guest ns, pin, level).
-    let mut part_edges: Vec<(u64, u8, bool)> = Vec::new();
-    let mut last_pin_levels: u64 = u64::MAX;
+    let mut runtime = PartRuntime {
+        last_pin_levels: u64::MAX,
+        ..Default::default()
+    };
     if let Some(router) = &state.parts {
         router.lock().unwrap().on_pins_all(m.bus.gpio_input(), 0);
     }
@@ -515,7 +825,14 @@ fn run_machine<S: esp_soc::Soc>(
         "[bridge] running {} (guest console follows)",
         cfg.chip.name()
     );
+    let mut last_wall = Instant::now();
     loop {
+        // Board time goes on while EN holds the chip.
+        let wall_dt = last_wall.elapsed();
+        last_wall = Instant::now();
+        if runtime.en.held() {
+            runtime.en_offset_ns += wall_dt.as_nanos() as u64;
+        }
         // Touch input queued by the control thread.
         for ev in state.take_touch() {
             // Audit H7: Down/Move/Up cancel a tap's pending
@@ -563,10 +880,33 @@ fn run_machine<S: esp_soc::Soc>(
             }
         }
         if state.reset_requested.swap(false, Ordering::SeqCst) {
-            eprintln!("[bridge] guest reset requested over control-tcp");
-            m.reboot();
-            state.tap.reset();
-            state.dsi.reset();
+            if runtime.en.held() {
+                eprintln!("[bridge] guest reset requested while EN low; chip stays held");
+            } else {
+                eprintln!("[bridge] guest reset requested over control-tcp");
+                m.reboot();
+                state.tap.reset();
+                state.dsi.reset();
+                runtime.after_reboot(&mut m, &state);
+            }
+        }
+
+        // EN held: the guest runs nothing; parts still poll so
+        // the release they queued can land.
+        if runtime.en.held() {
+            let now_ns = runtime.part_now_ns(&m);
+            runtime.poll(cfg, &state, now_ns, state.pin_levels(m.bus.gpio_input()));
+            if runtime.apply_due(&mut m, &state, now_ns) == Some(true) {
+                m.reboot();
+                state.tap.reset();
+                state.dsi.reset();
+                runtime.after_reboot(&mut m, &state);
+            }
+            state
+                .clock_ms
+                .store(runtime.part_now_ns(&m) / 1_000_000, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
         }
 
         let stop = m.run(2_000_000);
@@ -578,45 +918,18 @@ fn run_machine<S: esp_soc::Soc>(
                 std::thread::sleep(Duration::from_secs_f64((target_wall - wall).min(0.05)));
             }
         }
-        // Phase 1b: poll board parts, apply their GPIO drives.
-        if let Some(router) = &state.parts {
-            let now_ns = (m.seconds() * 1e9) as u64;
-            let levels = m.bus.gpio_input();
-            let msgs = {
-                let mut r = router.lock().unwrap();
-                if levels != last_pin_levels {
-                    last_pin_levels = levels;
-                    r.on_pins_all(levels, now_ns);
-                }
-                r.poll_all(now_ns)
-            };
-            for (_name, msg) in msgs {
-                use esp_parts_host::proto::emulator_message::Payload;
-                match msg.payload {
-                    Some(Payload::GpioDrive(d)) => {
-                        part_edges.push((msg.sim_time_ns.max(now_ns), d.pin as u8, d.level));
-                    }
-                    Some(Payload::PulseDrive(p)) => {
-                        let mut at = msg.sim_time_ns.max(now_ns);
-                        let mut level = p.first_level;
-                        part_edges.push((at, p.pin as u8, level));
-                        for width in p.widths_ns.iter().take(512) {
-                            at += *width as u64;
-                            level = !level;
-                            part_edges.push((at, p.pin as u8, level));
-                        }
-                    }
-                    _ => {}
-                }
+        // Poll board parts, apply their drives (GPIO/analog/EN/UART).
+        if state.parts.is_some() {
+            let now_ns = runtime.part_now_ns(&m);
+            runtime.poll(cfg, &state, now_ns, state.pin_levels(m.bus.gpio_input()));
+            if runtime.apply_due(&mut m, &state, now_ns) == Some(true) {
+                // Released in the same chunk it was pulled low
+                // (a queued pulse): reboot as from power-on.
+                m.reboot();
+                state.tap.reset();
+                state.dsi.reset();
+                runtime.after_reboot(&mut m, &state);
             }
-            part_edges.sort_by_key(|e| e.0);
-            let mut i = 0;
-            while i < part_edges.len() && part_edges[i].0 <= now_ns {
-                let (_, pin, level) = part_edges[i];
-                m.bus.gpio_set_input(pin, level);
-                i += 1;
-            }
-            part_edges.drain(..i);
         }
         for (dt, data) in m.bus.dsi_commands() {
             state.dsi.push(DsiQueued::Command { dt, data });
@@ -634,6 +947,7 @@ fn run_machine<S: esp_soc::Soc>(
                 m.reboot();
                 state.tap.reset();
                 state.dsi.reset();
+                runtime.after_reboot(&mut m, &state);
             }
             other => {
                 eprintln!(
@@ -649,6 +963,7 @@ fn run_machine<S: esp_soc::Soc>(
                         m.reboot();
                         state.tap.reset();
                         state.dsi.reset();
+                        runtime.after_reboot(&mut m, &state);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(50));

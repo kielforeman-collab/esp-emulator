@@ -4,6 +4,8 @@
 //! touch input goes to the board's `touch` part via
 //! `part_on_input`; parts are polled each run chunk and their
 //! GpioDrive/PulseDrive messages drive chip GPIO inputs.
+//! Slice 2 channels (UART/SPI/analog/EN) live in `channels`
+//! below and the run loop in main.rs.
 //!
 //! Byte-level I2C caveat, honestly: esp32sim's `I2cDevice` is
 //! byte-at-a-time and does not reveal `read_len` up front, so
@@ -147,4 +149,334 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
         }
     }
     out
+}
+
+/// Slice 2 channel routing between esp32sim board callbacks
+/// and the claim router.
+///
+/// What esp32sim exposes, per chip (checked in esp32sim-neon,
+/// pristine 09d6678 + patches 0001..0009):
+/// - ESP32-S3: `uses_uart_pins`/`uart_tx`/`uart_rx` with pin
+///   routes, `spi_transfer_pins` with the selected-CS mask,
+///   `SocBus::analog_set` into the SAR ADC model. All routed.
+/// - ESP32-P4: only `spi_transfer` (no pin decode), no UART
+///   board callback, `analog_set` is the trait default no-op
+///   (no ADC model). UART/SPI/analog claims on P4 are logged
+///   as gated at board load, never silently dropped or faked.
+/// - EN is bridge-level on both chips (no esp32sim callback):
+///   EnDrive holds the guest, EnLevel broadcasts, release
+///   reboots as from power-on (see main.rs run loop).
+/// - Analog is part -> chip only in PART_ABI (AnalogDrive /
+///   AnalogWave onto an ADC pad); there is no DAC channel in
+///   the proto, so nothing routes chip -> part here.
+pub mod channels {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// EN line state: open-drain, low while any claimant holds
+    /// it. `apply` returns the new line level on a transition.
+    #[derive(Default)]
+    pub struct EnLine {
+        holders: HashSet<usize>,
+    }
+
+    impl EnLine {
+        pub fn held(&self) -> bool {
+            !self.holders.is_empty()
+        }
+        pub fn apply(&mut self, part: usize, level: bool) -> Option<bool> {
+            let was = self.held();
+            if level {
+                self.holders.remove(&part);
+            } else {
+                self.holders.insert(part);
+            }
+            let now = self.held();
+            (was != now).then_some(!now)
+        }
+    }
+
+    /// Which claimed SPI device a selected-CS mask names.
+    /// `None` = nobody claimed a selected pad (undriven MISO);
+    /// `Err` = several claimed pads selected at once, which
+    /// PART_ABI.md also answers as an undriven bus.
+    pub fn spi_route(cs_mask: u64, claims: &[(usize, u32)]) -> Result<Option<usize>, Vec<usize>> {
+        let hit: Vec<usize> = claims
+            .iter()
+            .filter(|(_, cs)| *cs < 64 && cs_mask & (1u64 << cs) != 0)
+            .map(|(idx, _)| *idx)
+            .collect();
+        match hit.len() {
+            0 => Ok(None),
+            1 => Ok(Some(hit[0])),
+            _ => Err(hit),
+        }
+    }
+
+    /// AnalogDrive millivolts as volts, clamped to the 3.3 V
+    /// rail (PART_ABI.md: above 3300 mV is taken as 3300).
+    pub fn analog_volts(millivolts: u32) -> f32 {
+        millivolts.min(3300) as f32 / 1000.0
+    }
+
+    #[derive(Default)]
+    struct Inner {
+        /// UartRx bytes waiting for the board uart_rx callback:
+        /// (chip RX pad, baud, data <=128).
+        uart_rx: VecDeque<(u8, u32, Vec<u8>)>,
+        /// Last baud the firmware programmed on each part's
+        /// line, from its UartTx route; a UartRx needs it for
+        /// esp32sim's framing check.
+        uart_baud: HashMap<usize, u32>,
+        logged: HashSet<&'static str>,
+    }
+
+    /// Shared channel state the board models call into. One per
+    /// board; clones share the router and queues.
+    #[derive(Clone)]
+    pub struct PartBoard {
+        pub router: SharedRouter,
+        cpu_hz: u64,
+        inner: Arc<Mutex<Inner>>,
+    }
+
+    impl PartBoard {
+        pub fn new(router: SharedRouter, cpu_hz: u64) -> Self {
+            PartBoard {
+                router,
+                cpu_hz,
+                inner: Arc::new(Mutex::new(Inner::default())),
+            }
+        }
+
+        fn log_once(&self, key: &'static str, msg: String) {
+            if self.inner.lock().unwrap().logged.insert(key) {
+                eprintln!("[bridge] {msg}");
+            }
+        }
+
+        pub fn uses_uart_pins(&self) -> bool {
+            self.router.lock().unwrap().has_uart_claims()
+        }
+
+        pub fn uses_spi_pins(&self) -> bool {
+            self.router.lock().unwrap().has_spi_claims()
+        }
+
+        fn cycle_ns(&self, cycle: u64) -> u64 {
+            ((cycle as u128 * 1_000_000_000) / self.cpu_hz.max(1) as u128) as u64
+        }
+
+        /// Chip transmitted a byte: hand it to the part claiming
+        /// that TX pad as UartTx (<=128-byte pieces; byte-at-a-
+        /// time here, which the ABI allows — a frame may arrive
+        /// in pieces), then poll that part so its answer queues
+        /// for uart_rx at once.
+        pub fn uart_tx(&self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
+            let now_ns = self.cycle_ns(cycle);
+            let r = self.router.lock().unwrap();
+            let Some(idx) = (0..64u32).find_map(|pin| {
+                (route.tx_pins & (1u64 << pin) != 0)
+                    .then(|| r.uart_part(pin))
+                    .flatten()
+            }) else {
+                return; // nobody claimed this pad: reaches no device
+            };
+            if let Some(baud) = route.baud {
+                self.inner.lock().unwrap().uart_baud.insert(idx, baud);
+            }
+            let part_name = r.parts[idx].board_name.clone();
+            drop(r);
+            self.log_once(
+                "uart-tx-routed",
+                format!(
+                    "UART{} TX routed to part {part_name} (baud {:?})",
+                    route.port, route.baud
+                ),
+            );
+            let mut r = self.router.lock().unwrap();
+            r.parts[idx].on_message(&EmulatorMessage {
+                sim_time_ns: now_ns,
+                payload: Some(emulator_message::Payload::UartTx(UartTx {
+                    port: route.port as u32,
+                    data: vec![byte],
+                })),
+            });
+            let msgs = r.parts[idx].poll(now_ns);
+            drop(r);
+            for msg in msgs {
+                self.queue_poll_message(idx, msg);
+            }
+        }
+
+        /// Device-to-chip bytes for esp32sim's uart_rx callback.
+        pub fn uart_rx(&self) -> Vec<esp_soc::uart::UartInput> {
+            self.inner
+                .lock()
+                .unwrap()
+                .uart_rx
+                .drain(..)
+                .map(|(pin, baud, data)| esp_soc::uart::UartInput::new(pin, baud, data))
+                .collect()
+        }
+
+        /// A poll message from a part that the run loop does not
+        /// schedule itself (UartRx). Returns true when consumed.
+        pub fn queue_poll_message(&self, part: usize, msg: EmulatorMessage) -> bool {
+            match msg.payload {
+                Some(emulator_message::Payload::UartRx(rx)) => {
+                    self.queue_uart_rx(part, &rx.data);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        pub fn queue_uart_rx(&self, part: usize, data: &[u8]) {
+            let claim = self.router.lock().unwrap().uart_claim(part);
+            let Some((_, rx_pin)) = claim else {
+                self.log_once(
+                    "uart-rx-unclaimed",
+                    "UartRx from a part with no UartClaim dropped".into(),
+                );
+                return;
+            };
+            let baud = self.inner.lock().unwrap().uart_baud.get(&part).copied();
+            let Some(baud) = baud else {
+                // No TX seen on this line yet, so the firmware's
+                // baud is unknown; bytes sent before the driver
+                // puts a UART on the pads go nowhere (PART_ABI).
+                self.log_once(
+                    "uart-rx-no-baud",
+                    "UartRx before any UartTx on the line dropped (baud unknown)".into(),
+                );
+                return;
+            };
+            let mut inner = self.inner.lock().unwrap();
+            for chunk in data.chunks(128) {
+                inner
+                    .uart_rx
+                    .push_back((rx_pin as u8, baud, chunk.to_vec()));
+            }
+        }
+
+        /// One GP-SPI transfer with pin routes (S3). CS semantics
+        /// from the selected-CS mask; replies pad/truncate to
+        /// rx_len with 0xFF, ack=false is an undriven MISO.
+        pub fn spi_transfer_pins(
+            &self,
+            host: u8,
+            pins: esp_soc::board::SpiPins,
+            tx: &[u8],
+            rx_len: usize,
+        ) -> Vec<u8> {
+            let undriven = vec![0xFF; rx_len];
+            let r = self.router.lock().unwrap();
+            let claims: Vec<(usize, u32)> = r
+                .parts
+                .iter()
+                .enumerate()
+                .flat_map(|(i, p)| {
+                    p.claims.iter().filter_map(move |c| match &c.what {
+                        Some(claim::What::Spi(s)) => s.cs_pin.map(|cs| (i, cs)),
+                        _ => None,
+                    })
+                })
+                .collect();
+            let idx = match spi_route(pins.cs, &claims) {
+                Ok(Some(idx)) => idx,
+                Ok(None) => return undriven,
+                Err(hit) => {
+                    drop(r);
+                    self.log_once(
+                        "spi-multi-cs",
+                        format!(
+                            "SPI transfer selects {} claimed chip selects at once; answered undriven",
+                            hit.len()
+                        ),
+                    );
+                    return undriven;
+                }
+            };
+            let req = BusRequest {
+                correlation_id: CORRELATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+                op: Some(bus_request::Op::Spi(SpiTransfer {
+                    bus: host as u32,
+                    // esp32sim's SpiPins carries pads, not the CS
+                    // slot or pin levels; the claim already routed
+                    // the transfer, and parts that need D/C read
+                    // it from on_pins. Recorded honestly as 0.
+                    cs_slot: 0,
+                    tx: tx.to_vec(),
+                    rx_len: rx_len as u32,
+                    pin_levels: 0,
+                    ..Default::default()
+                })),
+            };
+            let part_name = r.parts[idx].board_name.clone();
+            drop(r);
+            self.log_once(
+                "spi-routed",
+                format!("SPI{host} transfer routed to part {part_name} by chip select"),
+            );
+            let mut r = self.router.lock().unwrap();
+            match r.parts[idx].on_bus_expect(&req, rx_len > 0) {
+                Ok(Some(reply)) if reply.ack => {
+                    let mut data = reply.data;
+                    data.resize(rx_len, 0xFF);
+                    data.truncate(rx_len);
+                    data
+                }
+                Ok(_) => undriven,
+                Err(e) => {
+                    drop(r);
+                    eprintln!("[bridge] SPI part failed answering transfer: {e}");
+                    undriven
+                }
+            }
+        }
+
+        /// P4 GP-SPI: no pin decode in esp32sim, so no CS to
+        /// route by. Gated, logged once, undriven MISO.
+        pub fn spi_transfer_unrouted(&self, rx_len: usize) -> Vec<u8> {
+            self.log_once(
+                "spi-p4-gated",
+                "SPI transfer on ESP32-P4 not routed to parts: esp32sim P4 has no SPI pin decode (spi_transfer only, no CS pads)".into(),
+            );
+            vec![0xFF; rx_len]
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn en_line_is_open_drain() {
+            let mut en = EnLine::default();
+            assert_eq!(en.apply(0, false), Some(false), "first holder pulls low");
+            assert_eq!(en.apply(1, false), None, "second holder: still low");
+            assert_eq!(en.apply(0, true), None, "one lets go, other holds");
+            assert!(en.held());
+            assert_eq!(en.apply(1, true), Some(true), "last holder releases");
+            assert_eq!(en.apply(1, true), None, "letting go again is nothing");
+        }
+
+        #[test]
+        fn spi_route_by_selected_cs() {
+            let claims = [(0usize, 7u32), (1, 15)];
+            assert_eq!(spi_route(1 << 7, &claims), Ok(Some(0)));
+            assert_eq!(spi_route(1 << 15, &claims), Ok(Some(1)));
+            assert_eq!(spi_route(1 << 9, &claims), Ok(None), "unclaimed CS");
+            assert_eq!(spi_route(0, &claims), Ok(None), "no CS selected");
+            assert!(spi_route((1 << 7) | (1 << 15), &claims).is_err());
+        }
+
+        #[test]
+        fn analog_volts_clamp_to_rail() {
+            assert_eq!(analog_volts(1650), 1.65);
+            assert_eq!(analog_volts(0), 0.0);
+            assert_eq!(analog_volts(5000), 3.3);
+        }
+    }
 }

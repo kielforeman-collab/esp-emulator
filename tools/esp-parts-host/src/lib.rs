@@ -2,17 +2,23 @@
 //! host for `PART_ABI` parts (`proto/PART_ABI.md`), so
 //! `examples/parts/*.wasm` run unchanged behind the bridge.
 //!
-//! Slice 1 scope, honestly:
+//! Slice 2 scope, honestly:
 //! - Full export surface checked at load; ABI version refused if
 //!   not 1; shared-buffer protocol exactly as PART_ABI.md states
 //!   (host asks `part_buffer`/`part_buffer_len` before every use,
 //!   never writes more than the buffer holds, a return longer
 //!   than the buffer reads as 0, memory capped at 64 MiB).
 //! - Claim router: I2C (address + pads), GPIO drive/watch, DSI
-//!   virtual channel, LCD, SPI chip-select are routed; every
-//!   other claim kind is parsed, recorded, and reported as
-//!   unrouted (UART/analog/I2S/camera/USB/TWAI/SDIO/EN/time are
-//!   later slices — the part still loads, its routed claims work).
+//!   virtual channel, LCD, SPI chip-select, UART pads, analog
+//!   pads and EN are routed (the bridge wires them to esp32sim
+//!   board callbacks; see tools/esp-emu-bridge/src/parts.rs for
+//!   which chips expose which callback); every other claim kind
+//!   is parsed, recorded, and reported as unrouted
+//!   (I2S/camera/USB/TWAI/SDIO/time are later slices — the part
+//!   still loads, its routed claims work).
+//! - Panel frames are diffed row by row (`PanelFeed`) before
+//!   DpiRows pieces are handed to a panel part: only changed
+//!   rows cross, in <=64 KiB pieces, first frame whole.
 //! - A trap or undecodable reply fails that part by name and it
 //!   is not called again (PART_ABI.md "When a call fails"); the
 //!   rest of the board keeps running. A bus transaction the
@@ -175,6 +181,7 @@ impl Part {
         part.claims = register.claims;
         // A part claiming a bus must export part_on_bus; a part
         // claiming a one-way channel must export part_on_message.
+        let buffer_len = part.buffer_len()?;
         for claim in &part.claims {
             match &claim.what {
                 Some(claim::What::I2c(_)) | Some(claim::What::Spi(_))
@@ -200,6 +207,7 @@ impl Part {
                 }
                 _ => {}
             }
+            validate_claim(board_name, claim, buffer_len)?;
             if let Some(kind) = unrouted_kind(claim) {
                 part.unrouted.push(kind);
             }
@@ -299,6 +307,19 @@ impl Part {
     /// A bus transaction this part claimed. Error = the part
     /// failed answering; the caller must not fake a reply.
     pub fn on_bus(&mut self, request: &BusRequest) -> Result<BusReply, String> {
+        self.on_bus_expect(request, true)
+            .map(|r| r.expect("expected reply"))
+    }
+
+    /// `on_bus` for a transfer nothing waits on (SPI rx_len 0):
+    /// the part may return 0 and that is not a failure
+    /// (PART_ABI.md "On SPI"). With `expect` set, returning
+    /// nothing fails the part, as `on_bus` always did.
+    pub fn on_bus_expect(
+        &mut self,
+        request: &BusRequest,
+        expect: bool,
+    ) -> Result<Option<BusReply>, String> {
         if let Some(f) = &self.failed {
             return Err(f.clone());
         }
@@ -312,9 +333,13 @@ impl Part {
             .map_err(|e| self.fail("part_on_bus", e))?;
         let reply_bytes = self.read_buffer(n)?;
         if reply_bytes.is_empty() {
-            return Err(self.fail("part_on_bus", "returned nothing"));
+            if expect {
+                return Err(self.fail("part_on_bus", "returned nothing"));
+            }
+            return Ok(None);
         }
         BusReply::decode(&reply_bytes[..])
+            .map(Some)
             .map_err(|e| self.fail("part_on_bus", format!("BusReply does not decode: {e}")))
     }
 
@@ -402,15 +427,12 @@ impl Part {
     }
 }
 
-/// Claim kinds slice 1 records but does not route to the chip yet.
+/// Claim kinds recorded but not routed to the chip yet.
 fn unrouted_kind(claim: &Claim) -> Option<&'static str> {
     match &claim.what {
-        Some(claim::What::Uart(_)) => Some("uart"),
-        Some(claim::What::Analog(_)) => Some("analog"),
         Some(claim::What::I2s(_)) => Some("i2s"),
         Some(claim::What::Dvp(_)) => Some("dvp"),
         Some(claim::What::Csi(_)) => Some("csi"),
-        Some(claim::What::En(_)) => Some("en"),
         Some(claim::What::SpiMaster(_)) => Some("spi-master"),
         Some(claim::What::Time(_)) => Some("time"),
         Some(claim::What::UsbHost(_)) => Some("usb-host"),
@@ -418,6 +440,119 @@ fn unrouted_kind(claim: &Claim) -> Option<&'static str> {
         Some(claim::What::Sdio(_)) => Some("sdio"),
         Some(claim::What::SdioHost(_)) => Some("sdio-host"),
         _ => None,
+    }
+}
+
+/// Claims the host refuses at load, per PART_ABI.md: a UART
+/// claim needs both pads and they must differ, an SPI claim
+/// needs its chip select, a panel part's buffer must hold a
+/// 64 KiB row piece beside its envelope (131072), and a part
+/// reading edges needs room for a 512-width run (2581).
+fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<(), String> {
+    let refuse = |why: &str| Err(format!("part {board_name}: {why}; refused at load"));
+    match &claim.what {
+        Some(claim::What::Uart(u)) => match (u.tx_pin, u.rx_pin) {
+            (Some(tx), Some(rx)) if tx != rx => Ok(()),
+            _ => refuse("UartClaim needs tx_pin and rx_pin, different pads"),
+        },
+        Some(claim::What::Spi(spi)) if spi.cs_pin.is_none() => {
+            refuse("SpiClaim without a chip-select pad")
+        }
+        Some(claim::What::Analog(a)) if a.pin >= 64 => {
+            refuse("AnalogClaim pad is not a GPIO number")
+        }
+        Some(claim::What::Dsi(_)) | Some(claim::What::Lcd(_)) if buffer_len < 131072 => {
+            refuse("panel claim with a buffer under 131072 bytes")
+        }
+        Some(claim::What::Gpio(g)) if g.edge_pins != 0 && buffer_len < 2581 => {
+            refuse("edge_pins claim with a buffer under 2581 bytes")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Dirty-row diffing for panel parts (PART_ABI.md DsiEvent /
+/// LcdEvent): a `DpiRows` is rows that differ from the last
+/// frame this part was sent, a still screen is no call at all,
+/// and the first frame comes whole. One feed per panel part;
+/// geometry or format change resets it (next frame whole).
+#[derive(Default)]
+pub struct PanelFeed {
+    format: Option<(u32, u32, i32)>,
+    prev: Vec<u8>,
+    /// Rows handed over / frames seen, for logs and tests.
+    pub rows_sent: u64,
+    pub frames: u64,
+}
+
+impl PanelFeed {
+    /// True when `format` differs from the last one fed (the
+    /// caller sends DpiFormat first, then the rows).
+    pub fn format_changed(&self, w: u32, h: u32, format: i32) -> bool {
+        self.format != Some((w, h, format))
+    }
+
+    /// Diff `pixels` (w*h*bpp, framebuffer bytes) against the
+    /// last frame fed; returns the changed-row pieces to send,
+    /// coalesced into runs and split at 64 KiB of pixels.
+    pub fn feed(
+        &mut self,
+        frame_no: u64,
+        w: u32,
+        h: u32,
+        format: i32,
+        bpp: usize,
+        pixels: &[u8],
+    ) -> Vec<DpiRows> {
+        let row_bytes = w as usize * bpp;
+        if row_bytes == 0 || pixels.len() < row_bytes * h as usize {
+            return Vec::new();
+        }
+        let whole = self.format_changed(w, h, format) || self.prev.len() != row_bytes * h as usize;
+        self.format = Some((w, h, format));
+        self.frames += 1;
+        let rows_per = (65536 / row_bytes).max(1) as u32;
+        let mut out = Vec::new();
+        let mut y = 0u32;
+        while y < h {
+            let changed = |row: u32| {
+                whole
+                    || self.prev[row as usize * row_bytes..(row as usize + 1) * row_bytes]
+                        != pixels[row as usize * row_bytes..(row as usize + 1) * row_bytes]
+            };
+            if !changed(y) {
+                y += 1;
+                continue;
+            }
+            // One run of changed rows, split into <=64 KiB pieces.
+            let run_start = y;
+            while y < h && changed(y) {
+                y += 1;
+            }
+            let mut piece = run_start;
+            while piece < y {
+                let rows = rows_per.min(y - piece);
+                out.push(DpiRows {
+                    frame: frame_no,
+                    y: piece,
+                    rows,
+                    pixels: pixels[piece as usize * row_bytes..(piece + rows) as usize * row_bytes]
+                        .to_vec(),
+                });
+                self.rows_sent += rows as u64;
+                piece += rows;
+            }
+        }
+        self.prev.clear();
+        self.prev
+            .extend_from_slice(&pixels[..row_bytes * h as usize]);
+        out
+    }
+
+    /// Forget the last frame (guest reset): next frame whole.
+    pub fn reset(&mut self) {
+        self.format = None;
+        self.prev.clear();
     }
 }
 
@@ -488,6 +623,105 @@ impl Router {
         })
     }
 
+    /// Index of the part on the serial line whose chip-TX pad
+    /// is `tx_pin` (UartClaim names pads from the chip's end).
+    pub fn uart_part(&self, tx_pin: u32) -> Option<usize> {
+        self.parts.iter().position(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Uart(u)) if u.tx_pin == Some(tx_pin)))
+        })
+    }
+
+    /// The (tx_pin, rx_pin) a part claimed, chip's end.
+    pub fn uart_claim(&self, part: usize) -> Option<(u32, u32)> {
+        self.parts
+            .get(part)?
+            .claims
+            .iter()
+            .find_map(|c| match &c.what {
+                Some(claim::What::Uart(u)) => Some((u.tx_pin?, u.rx_pin?)),
+                _ => None,
+            })
+    }
+
+    pub fn has_uart_claims(&self) -> bool {
+        self.parts.iter().any(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Uart(_))))
+        })
+    }
+
+    pub fn has_spi_claims(&self) -> bool {
+        self.parts.iter().any(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Spi(_))))
+        })
+    }
+
+    /// True when this part claimed the analog pad it drives.
+    pub fn analog_claimed(&self, part: usize, pin: u32) -> bool {
+        self.parts.get(part).is_some_and(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Analog(a)) if a.pin == pin))
+        })
+    }
+
+    pub fn has_analog_claims(&self) -> bool {
+        self.parts.iter().any(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::Analog(_))))
+        })
+    }
+
+    /// True when this part may pull EN low (EnClaim).
+    pub fn en_claimed(&self, part: usize) -> bool {
+        self.parts.get(part).is_some_and(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::En(_))))
+        })
+    }
+
+    /// The board's panel part: DSI virtual channel 0 or LCD.
+    pub fn panel_part(&self) -> Option<usize> {
+        self.dsi_part(0).or_else(|| self.lcd_part())
+    }
+
+    /// EnLevel is a broadcast: every part that exports
+    /// part_on_message is told, claimant or not (PART_ABI.md).
+    pub fn broadcast_en(&mut self, level: bool, at_ns: u64) {
+        let msg = EmulatorMessage {
+            sim_time_ns: at_ns,
+            payload: Some(emulator_message::Payload::EnLevel(EnLevel { level })),
+        };
+        for p in &mut self.parts {
+            p.on_message(&msg);
+        }
+    }
+
+    /// Drain a part's render bands until it has nothing new.
+    /// Bounded: a part that always answers is cut off, as poll
+    /// is at 256.
+    pub fn render_bands(&mut self, part: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let Some(p) = self.parts.get_mut(part) else {
+            return out;
+        };
+        for _ in 0..256 {
+            let band = p.render();
+            if band.is_empty() {
+                break;
+            }
+            out.push(band);
+        }
+        out
+    }
+
     pub fn part_named(&mut self, board_name: &str) -> Option<&mut Part> {
         self.parts.iter_mut().find(|p| p.board_name == board_name)
     }
@@ -537,6 +771,26 @@ fn claim_conflict(a: &Claim, b: &Claim) -> Option<String> {
             Some(format!("DSI virtual channel {}", x.virtual_channel))
         }
         (Some(claim::What::Lcd(_)), Some(claim::What::Lcd(_))) => Some("LCD panel".into()),
+        (Some(claim::What::Uart(x)), Some(claim::What::Uart(y)))
+            if [x.tx_pin, x.rx_pin]
+                .iter()
+                .flatten()
+                .any(|pad| Some(*pad) == y.tx_pin || Some(*pad) == y.rx_pin) =>
+        {
+            Some("UART pad".into())
+        }
+        (Some(claim::What::Analog(x)), Some(claim::What::Analog(y))) if x.pin == y.pin => {
+            Some(format!("analog pad GPIO{}", x.pin))
+        }
+        // One source per analog pad: another part's GPIO drive
+        // on it conflicts too (the same part may claim both).
+        (Some(claim::What::Analog(x)), Some(claim::What::Gpio(y)))
+        | (Some(claim::What::Gpio(y)), Some(claim::What::Analog(x)))
+            if x.pin < 64 && y.drive_pins & (1u64 << x.pin) != 0 =>
+        {
+            Some(format!("analog pad GPIO{} (GPIO drive)", x.pin))
+        }
+
         _ => None,
     }
 }
@@ -554,16 +808,20 @@ mod tests {
     /// length-prefixed bytes the test patches in? No: keep the
     /// WAT self-contained with the exact bytes.
     fn wat_part() -> Vec<u8> {
+        wat_part_claims(vec![Claim {
+            what: Some(claim::What::I2c(I2cClaim {
+                addr: 0x5d,
+                scl_pin: Some(8),
+                sda_pin: Some(7),
+            })),
+        }])
+    }
+
+    fn wat_part_claims(claims: Vec<Claim>) -> Vec<u8> {
         let register = Register {
             proto_version: 1,
             name: "t".into(),
-            claims: vec![Claim {
-                what: Some(claim::What::I2c(I2cClaim {
-                    addr: 0x5d,
-                    scl_pin: Some(8),
-                    sda_pin: Some(7),
-                })),
-            }],
+            claims,
         }
         .encode_to_vec();
         let reply = BusReply {
@@ -591,6 +849,7 @@ mod tests {
                 (memory.copy (i32.const 1024) (i32.const 3072) (i32.const {}))
                 i32.const {})
               (func (export "part_poll") (param i64) (result i32) i32.const 0)
+              (func (export "part_on_message") (param i32))
               (func (export "part_on_input") (param i32))
             )"#,
             esc(&register),
@@ -653,5 +912,129 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(err.contains("part_buffer"), "{err}");
+    }
+
+    #[test]
+    fn router_refuses_uart_and_analog_conflicts() {
+        let uart = |tx, rx| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::Uart(UartClaim {
+                    tx_pin: Some(tx),
+                    rx_pin: Some(rx),
+                })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("a", &uart(4, 5), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.uart_part(4), Some(0));
+        assert_eq!(router.uart_claim(0), Some((4, 5)));
+        // Same pad in the other direction still conflicts.
+        let err = router
+            .add(Part::load("b", &uart(6, 4), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("UART pad"), "{err}");
+
+        let analog = |pin| {
+            wat_part_claims(vec![Claim {
+                what: Some(claim::What::Analog(AnalogClaim { pin })),
+            }])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("knob", &analog(3), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert!(router.analog_claimed(0, 3));
+        let err = router
+            .add(Part::load("ntc", &analog(3), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("analog pad GPIO3"), "{err}");
+        // Another part driving that pad as GPIO conflicts too.
+        let gpio = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Gpio(GpioClaim {
+                drive_pins: 1 << 3,
+                ..Default::default()
+            })),
+        }]);
+        let err = router
+            .add(Part::load("led", &gpio, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("analog pad GPIO3"), "{err}");
+    }
+
+    #[test]
+    fn malformed_claims_refused_at_load() {
+        let unwired_uart = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Uart(UartClaim::default())),
+        }]);
+        let err = Part::load("co2", &unwired_uart, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("UartClaim"), "{err}");
+        let no_cs = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Spi(SpiClaim::default())),
+        }]);
+        let err = Part::load("thermo", &no_cs, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("chip-select"), "{err}");
+        // The WAT buffer is 512 bytes: a panel claim needs 131072.
+        let panel = wat_part_claims(vec![Claim {
+            what: Some(claim::What::Dsi(DsiClaim { virtual_channel: 0 })),
+        }]);
+        let err = Part::load("display", &panel, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("131072"), "{err}");
+    }
+
+    #[test]
+    fn panel_feed_sends_only_changed_rows() {
+        // 4x6 RGB565: row_bytes 8.
+        let frame = |rows: &[u8]| -> Vec<u8> { rows.iter().flat_map(|r| [*r; 8]).collect() };
+        let mut feed = PanelFeed::default();
+        let f1 = frame(&[1, 2, 3, 4, 5, 6]);
+        let pieces = feed.feed(1, 4, 6, 1, 2, &f1);
+        assert_eq!(pieces.len(), 1, "first frame whole, one piece");
+        assert_eq!((pieces[0].y, pieces[0].rows), (0, 6));
+        // Still screen: no call at all.
+        assert!(feed.feed(2, 4, 6, 1, 2, &f1).is_empty());
+        // Rows 1 and 4-5 change: two runs.
+        let f2 = frame(&[1, 9, 3, 4, 8, 8]);
+        let pieces = feed.feed(3, 4, 6, 1, 2, &f2);
+        assert_eq!(
+            pieces.iter().map(|p| (p.y, p.rows)).collect::<Vec<_>>(),
+            [(1, 1), (4, 2)]
+        );
+        assert_eq!(pieces[0].pixels, [9; 8]);
+        assert_eq!(feed.rows_sent, 6 + 3);
+        // Format change: whole again.
+        let pieces = feed.feed(4, 4, 6, 2, 2, &f2);
+        assert_eq!(pieces.iter().map(|p| p.rows).sum::<u32>(), 6);
+        // Reset (guest reboot): whole again.
+        feed.reset();
+        assert!(feed.format_changed(4, 6, 2));
+        assert_eq!(feed.feed(5, 4, 6, 2, 2, &f2)[0].rows, 6);
+    }
+
+    #[test]
+    fn panel_feed_splits_pieces_at_64kib() {
+        // 1280x800 RGB565: 2560-byte rows, 25 rows per piece.
+        let (w, h) = (1280u32, 800u32);
+        let pixels = vec![7u8; (w * h * 2) as usize];
+        let mut feed = PanelFeed::default();
+        let pieces = feed.feed(1, w, h, 1, 2, &pixels);
+        assert!(pieces.iter().all(|p| p.pixels.len() <= 65536));
+        assert_eq!(pieces.iter().map(|p| p.rows).sum::<u32>(), h);
+        assert_eq!(pieces[0].rows, 25);
+        // 10% dirty at the bottom: only those rows cross.
+        let mut f2 = pixels.clone();
+        for b in &mut f2[(720 * 2560)..] {
+            *b = 9;
+        }
+        let pieces = feed.feed(2, w, h, 1, 2, &f2);
+        assert_eq!(pieces.iter().map(|p| p.rows).sum::<u32>(), 80);
+        assert_eq!(pieces[0].y, 720);
     }
 }
