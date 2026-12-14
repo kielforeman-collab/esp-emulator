@@ -597,7 +597,7 @@ pub struct Settings {
     pub console_open: bool,
     #[serde(default)]
     pub stats_open: bool,
-    /// Core controls: RV32 JIT on/off (RV32_JIT env on spawn).
+    /// Core controls: JIT on/off (RV32_JIT + XTENSA_JIT env on bridge spawn).
     #[serde(default = "default_true")]
     pub jit: bool,
     /// Real-time pacing on/off (bridge --unpaced when off).

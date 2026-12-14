@@ -1,0 +1,781 @@
+diff --git a/xtensa-lx7/src/jit/x64.rs b/xtensa-lx7/src/jit/x64.rs
+index 8432b5e..6ea6b3e 100644
+--- a/xtensa-lx7/src/jit/x64.rs
++++ b/xtensa-lx7/src/jit/x64.rs
+@@ -305,8 +305,404 @@ fn rsr_offset(n: u32) -> Option<u32> {
+     })
+ }
+ 
++
++const OFF_FR: u32 = offset_of!(Cpu, fr) as u32;
++const OFF_QR: u32 = offset_of!(Cpu, qr) as u32;
++const OFF_CPENABLE: u32 = offset_of!(Cpu, cpenable) as u32;
++const OFF_ACCLO: u32 = offset_of!(Cpu, acclo) as u32;
++const OFF_ACCHI: u32 = offset_of!(Cpu, acchi) as u32;
++const OFF_M: u32 = offset_of!(Cpu, m) as u32;
++const OFF_SAR_BYTE: u32 = offset_of!(Cpu, sar_byte) as u32;
++const CC_BE: u8 = 6; const CC_P: u8 = 10;
++
++/// movss xmm, [rbx+fr+4n] / movss [rbx+fr+4n], xmm
++fn ld_fr(e: &mut E, xmm: u8, n: u8) { e.b(&[0xf3, 0x0f, 0x10, 0x83 | (xmm << 3)]); e.i32(OFF_FR + 4 * n as u32); }
++fn st_fr(e: &mut E, n: u8, xmm: u8) { e.b(&[0xf3, 0x0f, 0x11, 0x83 | (xmm << 3)]); e.i32(OFF_FR + 4 * n as u32); }
++fn movd_xmm_eax(e: &mut E, xmm: u8) { e.b(&[0x66, 0x0f, 0x6e, 0xc0 | (xmm << 3)]); }
++fn const_xmm(e: &mut E, xmm: u8, bits: u32) { mov_eax(e, bits); movd_xmm_eax(e, xmm); }
++fn const_xmm128(e: &mut E, xmm: u8, bytes: [u8; 16]) {
++    e.b(&[0x48, 0xb8]); e.c.extend_from_slice(&u64::from_le_bytes(bytes[..8].try_into().unwrap()).to_le_bytes());
++    e.b(&[0x66, 0x48, 0x0f, 0x6e, 0xc0 | (xmm << 3)]);       // movq xmm, rax
++    e.b(&[0x48, 0xb8]); e.c.extend_from_slice(&u64::from_le_bytes(bytes[8..].try_into().unwrap()).to_le_bytes());
++    e.b(&[0x66, 0x48, 0x0f, 0x3a, 0x22, 0xc0 | (xmm << 3), 1]); // pinsrq xmm, rax, 1
++}
++/// test cpenable bit; jump `slow` (the interpreter, which raises) when clear.
++fn cp_test(e: &mut E, bit: u8, slow: Label) {
++    e.b(&[0xf6, 0x83]); e.i32(OFF_CPENABLE); e.b(&[bit]);    // test byte [rbx+cpenable], bit
++    e.jcc(CC_E, slow);
++}
++/// eax (0/1) -> br bit r, other bits kept.
++fn br_set(e: &mut E, r: u8) {
++    e.b(&[0xc1, 0xe0, r]);                                   // shl eax, r
++    e.b(&[0xba]); e.i32(!(1u32 << r));
++    e.b(&[0x21, 0x93]); e.i32(OFF_BR);
++    e.b(&[0x09, 0x83]); e.i32(OFF_BR);
++}
++fn qr_off(q: i32) -> u32 { OFF_QR + 16 * (q & 7) as u32 }
++fn ld_qr(e: &mut E, xmm: u8, q: i32) { e.b(&[0x0f, 0x10, 0x83 | (xmm << 3)]); e.i32(qr_off(q)); }
++fn st_qr(e: &mut E, q: i32, xmm: u8) { e.b(&[0x0f, 0x11, 0x83 | (xmm << 3)]); e.i32(qr_off(q)); }
++
++/// A slow-path stub that runs the interpreter for this instruction and then leaves
++/// the block at `next` (the fallback itself leaves on trap/pc-move/bus-break).
++#[allow(clippy::too_many_arguments)]
++fn slow_stub(e: &mut E, stubs: &mut Vec<Stub>, insn: *const BlockInsn, pc: u32, next: u32, pie: bool,
++             exit_trap: Label, exit_left: Label, left_eax: Label) -> Label {
++    let slow = e.label();
++    stubs.push(Box::new(move |e: &mut E| {
++        e.bind(slow);
++        emit_fallback(e, insn, pc, next, pie, exit_trap, exit_left);
++        mov_eax(e, next); e.jmp(left_eax);
++    }));
++    slow
++}
++
++/// Saturating 32-bit lane add/sub: xmm0 = x, xmm1 = y -> xmm2 (interpreter `sat`).
++fn sat32(e: &mut E, sub: bool) {
++    e.b(&[0x0f, 0x28, 0xd0]);                                // movaps xmm2, xmm0
++    e.b(&[0x66, 0x0f, if sub { 0xfa } else { 0xfe }, 0xd1]); // psubd/paddd xmm2, xmm1
++    e.b(&[0x0f, 0x28, 0xd8, 0x66, 0x0f, 0xef, 0xd9]);        // movaps xmm3,xmm0; pxor xmm3,xmm1
++    if sub { e.b(&[0x0f, 0x28, 0xe0, 0x66, 0x0f, 0xef, 0xe2]); } // movaps xmm4,xmm0; pxor xmm4,xmm2
++    else { e.b(&[0x0f, 0x28, 0xe2, 0x66, 0x0f, 0xef, 0xe0]); }   // movaps xmm4,xmm2; pxor xmm4,xmm0
++    e.b(&[0x66, 0x0f, if sub { 0xdb } else { 0xdf }, 0xdc]);  // pand/pandn xmm3, xmm4 (overflow signs)
++    e.b(&[0x66, 0x0f, 0x72, 0xe3, 31]);                      // psrad xmm3, 31
++    e.b(&[0x0f, 0x28, 0xe0, 0x66, 0x0f, 0x72, 0xe4, 31]);    // movaps xmm4,xmm0; psrad xmm4,31
++    const_xmm(e, 5, 0x7fff_ffff);
++    e.b(&[0x66, 0x0f, 0x70, 0xed, 0]);                       // pshufd xmm5, xmm5, 0
++    e.b(&[0x66, 0x0f, 0xef, 0xe5]);                          // pxor xmm4, xmm5 (clamp value)
++    e.b(&[0x0f, 0x28, 0xc3]);                                // movaps xmm0, xmm3 (blend mask)
++    e.b(&[0x66, 0x0f, 0x38, 0x10, 0xd4]);                    // pblendvb xmm2, xmm4
++}
++
+ type Stub = Box<dyn FnOnce(&mut E)>;
+ 
++/// Native PIE subset (SSE2/SSSE3/SSE4.1): logic, zero/move, 128/64-bit and
++/// broadcast loads/stores, saturating arithmetic, compares, zip/unzip, shifts.
++/// Everything else returns None and keeps the interpreter helper. Returns the
++/// bus-break flag state (r10d valid) for memory forms. CP3-disabled and TLB
++/// misses go to the interpreter, which raises exactly as before.
++#[allow(clippy::too_many_arguments)]
++fn emit_pie(e: &mut E, stubs: &mut Vec<Stub>, i: crate::decode::Insn, insn: *const BlockInsn,
++            pc: u32, next: u32, fast: bool, exit_trap: Label, exit_left: Label, left_eax: Label) -> Option<bool> {
++    use crate::pie::{extract, ArithOp, Cmp, Kind, Mode, Role, OPS};
++    if !std::is_x86_feature_detected!("sse4.1") || !std::is_x86_feature_detected!("ssse3") { return None; }
++    let p = &OPS[i.imm as usize];
++    let o = extract(i.raw, p);
++    let q = |role: Role| o.get(role);
++    let native = match p.kind {
++        Kind::Andq | Kind::Orq | Kind::Xorq | Kind::Notq | Kind::ZeroQ | Kind::ZeroAccx | Kind::ZeroQacc
++        | Kind::MvQr | Kind::MoviA | Kind::MoviQ | Kind::Vsl32 | Kind::Vsr32 | Kind::Slci | Kind::Srci
++        | Kind::Vcmp { .. } | Kind::Vzip { .. } | Kind::Vunzip { .. } => true,
++        Kind::Arith { ld, st, .. } => fast || (!ld && !st),
++        Kind::Vld128(_) | Kind::Vst128(_) | Kind::Vld64 { .. } | Kind::Vst64 { .. }
++        | Kind::LdQr | Kind::StQr | Kind::LdUsar(_) | Kind::Ldbc { .. }
++        | Kind::Ldf { .. } | Kind::Stf { .. } => fast,
++        _ => false,
++    };
++    if !native { return None; }
++    let slow = slow_stub(e, stubs, insn, pc, next, true, exit_trap, exit_left, left_eax);
++    cp_test(e, 8, slow);
++    let mut flag = false;
++    // post-increment of AR[As] for the memory forms
++    macro_rules! post { ($mode:expr) => { match $mode {
++        Mode::Ip => { ld_ar(e, 0, q(Role::As) as u8); e.b(&[0x05]); e.i32(o.get(Role::Imm) as u32); st_ar(e, q(Role::As) as u8, 0); }
++        Mode::Xp => { ld_ar(e, 0, q(Role::As) as u8); ld_ar(e, 2, q(Role::Ad) as u8); e.b(&[0x01, 0xd0]); st_ar(e, q(Role::As) as u8, 0); }
++        Mode::Incp => { ld_ar(e, 0, q(Role::As) as u8); e.b(&[0x83, 0xc0, 16]); st_ar(e, q(Role::As) as u8, 0); }
++        Mode::None => {}
++    } }; }
++    // esi = aligned address in AR[As] (+imm), TLB-probed for `size` bytes
++    macro_rules! probe { ($imm:expr, $size:expr) => {{
++        ld_ar(e, 0, q(Role::As) as u8);
++        e.b(&[0x8d, 0xb0]); e.i32($imm);
++        e.b(&[0x83, 0xe6, (!($size - 1)) as u8]);            // and esi, ~(size-1)
++        tlb_probe(e, $size, slow);
++        flag = true;
++    }}; }
++    macro_rules! store_checks { ($size:expr) => {{
++        e.b(&[0x66, 0x41, 0x83, 0x79, TLB_WRITABLE as u8, 0]); e.jcc(CC_E, slow);
++        e.b(&[0x89, 0xd0, 0x25]); e.i32((1 << VPAGE_SHIFT) - 1);
++        e.b(&[0x83, 0xe8, emu_core::bus::PREV_PAGE_BYTES as u8]);
++        e.b(&[0x3d]); e.i32((1 << VPAGE_SHIFT) - emu_core::bus::PREV_PAGE_BYTES - $size);
++        e.jcc(CC_A, slow);
++    }}; }
++    macro_rules! bump { () => {{
++        e.b(&[0x41, 0x8b, 0x41, TLB_VBASE as u8]);
++        e.b(&[0x89, 0xd1, 0xc1, 0xe9, VPAGE_SHIFT as u8, 0x01, 0xc8]);
++        e.b(&[0x48, 0x8b, 0x4c, 0x24, 8]);
++        e.b(&[0xff, 0x04, 0x81]);
++        e.b(&[0x45, 0x31, 0xd2]);
++    }}; }
++
++    match p.kind {
++        Kind::Andq | Kind::Orq | Kind::Xorq => {
++            ld_qr(e, 0, q(Role::Qx)); ld_qr(e, 1, q(Role::Qy));
++            e.b(&[0x66, 0x0f, match p.kind { Kind::Andq => 0xdb, Kind::Orq => 0xeb, _ => 0xef }, 0xc1]);
++            st_qr(e, q(Role::Qa), 0);
++        }
++        Kind::Notq => {
++            ld_qr(e, 0, q(Role::Qx));
++            e.b(&[0x66, 0x0f, 0x76, 0xc9, 0x66, 0x0f, 0xef, 0xc1]); // pcmpeqd xmm1,xmm1; pxor xmm0,xmm1
++            st_qr(e, q(Role::Qa), 0);
++        }
++        Kind::ZeroQ => { e.b(&[0x66, 0x0f, 0xef, 0xc0]); st_qr(e, q(Role::Qa), 0); }
++        Kind::ZeroAccx => {
++            e.b(&[0xc7, 0x83]); e.i32(offset_of!(Cpu, accx) as u32); e.i32(0);
++            e.b(&[0xc7, 0x83]); e.i32(offset_of!(Cpu, accx) as u32 + 4); e.i32(0);
++        }
++        Kind::ZeroQacc => {
++            for k in 0..10 {
++                e.b(&[0xc7, 0x83]); e.i32(offset_of!(Cpu, qacc_h) as u32 + 4 * k); e.i32(0);
++            }
++        }
++        Kind::MvQr => {
++            let src = if o.has(Role::Qs) { Role::Qs } else { Role::Qx };
++            let dst = if o.has(Role::Qu) { Role::Qu } else { Role::Qa };
++            ld_qr(e, 0, q(src)); st_qr(e, q(dst), 0);
++        }
++        Kind::MoviA => {
++            e.b(&[0x8b, 0x83]); e.i32(qr_off(q(Role::Qs)) + 4 * (q(Role::Sel) & 3) as u32);
++            st_ar(e, q(Role::Au) as u8, 0);
++        }
++        Kind::MoviQ => {
++            ld_ar(e, 0, q(Role::As) as u8);
++            e.b(&[0x89, 0x83]); e.i32(qr_off(q(Role::Qu)) + 4 * (q(Role::Sel) & 3) as u32);
++        }
++        Kind::Vsl32 | Kind::Vsr32 => {
++            ld_qr(e, 0, q(Role::Qs));
++            ld_field(e, offset_of!(Cpu, sar) as u32);
++            e.b(&[0x83, 0xe0, 63]);                          // sar & 63, as the interpreter
++            movd_xmm_eax(e, 1);
++            e.b(&[0x66, 0x0f, if p.kind == Kind::Vsl32 { 0xf2 } else { 0xd2 }, 0xc1]);
++            st_qr(e, q(Role::Qa), 0);
++        }
++        Kind::Slci | Kind::Srci => {
++            let b = (q(Role::Sar) as u32 + 1) as u8;         // byte shift 1..=16
++            ld_qr(e, 0, q(Role::Qs0)); ld_qr(e, 1, q(Role::Qs1));
++            if p.kind == Kind::Slci {
++                if b >= 16 {
++                    e.b(&[0x0f, 0x28, 0xc8]);                // movaps xmm1, xmm0
++                    e.b(&[0x66, 0x0f, 0xef, 0xc0]);          // pxor xmm0, xmm0
++                } else {
++                    e.b(&[0x0f, 0x28, 0xd0]);                // movaps xmm2, xmm0
++                    e.b(&[0x66, 0x0f, 0x73, 0xda, 16 - b]);  // psrldq xmm2, 16-b
++                    e.b(&[0x66, 0x0f, 0x73, 0xf9, b]);       // pslldq xmm1, b
++                    e.b(&[0x66, 0x0f, 0xeb, 0xca]);          // por xmm1, xmm2
++                    e.b(&[0x66, 0x0f, 0x73, 0xf8, b]);       // pslldq xmm0, b
++                }
++            } else if b >= 16 {
++                e.b(&[0x0f, 0x28, 0xc1]);                    // movaps xmm0, xmm1
++                e.b(&[0x66, 0x0f, 0xef, 0xc9]);              // pxor xmm1, xmm1
++            } else {
++                e.b(&[0x0f, 0x28, 0xd1]);                    // movaps xmm2, xmm1
++                e.b(&[0x66, 0x0f, 0x73, 0xfa, 16 - b]);      // pslldq xmm2, 16-b
++                e.b(&[0x66, 0x0f, 0x73, 0xd8, b]);           // psrldq xmm0, b
++                e.b(&[0x66, 0x0f, 0xeb, 0xc2]);              // por xmm0, xmm2
++                e.b(&[0x66, 0x0f, 0x73, 0xd9, b]);           // psrldq xmm1, b
++            }
++            st_qr(e, q(Role::Qs0), 0); st_qr(e, q(Role::Qs1), 1);
++        }
++        Kind::Arith { op, w, ld, st } => {
++            // Probe first: a miss restarts in the interpreter with no side effects,
++            // even though the interpreter commits the result before its load/store.
++            if ld || st { probe!(0, 16); if st { store_checks!(16); } }
++            ld_qr(e, 0, q(Role::Qx)); ld_qr(e, 1, q(Role::Qy));
++            match (op, w) {
++                (ArithOp::Adds, 8) => e.b(&[0x66, 0x0f, 0xec, 0xc1]),
++                (ArithOp::Adds, 16) => e.b(&[0x66, 0x0f, 0xed, 0xc1]),
++                (ArithOp::Adds, _) => { sat32(e, false); e.b(&[0x0f, 0x28, 0xc2]); }
++                (ArithOp::Subs, 8) => e.b(&[0x66, 0x0f, 0xe8, 0xc1]),
++                (ArithOp::Subs, 16) => e.b(&[0x66, 0x0f, 0xe9, 0xc1]),
++                (ArithOp::Subs, _) => { sat32(e, true); e.b(&[0x0f, 0x28, 0xc2]); }
++                (ArithOp::Max, 8) => e.b(&[0x66, 0x0f, 0x38, 0x3c, 0xc1]),
++                (ArithOp::Max, 16) => e.b(&[0x66, 0x0f, 0xee, 0xc1]),
++                (ArithOp::Max, _) => e.b(&[0x66, 0x0f, 0x38, 0x3d, 0xc1]),
++                (ArithOp::Min, 8) => e.b(&[0x66, 0x0f, 0x38, 0x38, 0xc1]),
++                (ArithOp::Min, 16) => e.b(&[0x66, 0x0f, 0xea, 0xc1]),
++                (ArithOp::Min, _) => e.b(&[0x66, 0x0f, 0x38, 0x39, 0xc1]),
++                (ArithOp::Mul { .. }, 16) => {
++                    // (a*b) >> sar, truncated: native only at sar == 0
++                    ld_field(e, offset_of!(Cpu, sar) as u32);
++                    e.b(&[0x83, 0xe0, 63, 0x85, 0xc0]); e.jcc(CC_NE, slow);
++                    e.b(&[0x66, 0x0f, 0xd5, 0xc1]);          // pmullw
++                }
++                (ArithOp::Mul { .. }, _) => {
++                    ld_field(e, offset_of!(Cpu, sar) as u32);
++                    e.b(&[0x83, 0xe0, 63, 0x85, 0xc0]); e.jcc(CC_NE, slow);
++                    e.b(&[0x0f, 0x28, 0xd0, 0x66, 0x0f, 0x71, 0xd2, 8]); // movaps xmm2,xmm0; psrlw xmm2,8
++                    e.b(&[0x0f, 0x28, 0xd9, 0x66, 0x0f, 0x71, 0xd3, 8]); // movaps xmm3,xmm1; psrlw xmm3,8
++                    e.b(&[0x66, 0x0f, 0xd5, 0xd3]);          // pmullw xmm2, xmm3 (odd bytes)
++                    e.b(&[0x66, 0x0f, 0xd5, 0xc1]);          // pmullw xmm0, xmm1 (even bytes)
++                    const_xmm128(e, 4, [0, 0x80, 2, 0x80, 4, 0x80, 6, 0x80, 8, 0x80, 10, 0x80, 12, 0x80, 14, 0x80]);
++                    e.b(&[0x66, 0x0f, 0x38, 0x00, 0xc4]);    // pshufb xmm0, xmm4
++                    const_xmm128(e, 4, [0x80, 0, 0x80, 2, 0x80, 4, 0x80, 6, 0x80, 8, 0x80, 10, 0x80, 12, 0x80, 14]);
++                    e.b(&[0x66, 0x0f, 0x38, 0x00, 0xd4]);    // pshufb xmm2, xmm4
++                    e.b(&[0x66, 0x0f, 0xeb, 0xc2]);          // por xmm0, xmm2
++                }
++            }
++            let dst = if o.has(Role::Qz) { Role::Qz } else { Role::Qa };
++            st_qr(e, q(dst), 0);
++            if ld {
++                e.b(&[0x42, 0x0f, 0x10, 0x04, 0x12]);
++                st_qr(e, q(Role::Qu), 0);
++                e.b(&[0x45, 0x31, 0xd2]);
++                post!(Mode::Incp);
++            }
++            if st {
++                ld_qr(e, 0, q(Role::Qv));
++                e.b(&[0x42, 0x0f, 0x11, 0x04, 0x12]);
++                bump!();
++                post!(Mode::Incp);
++            }
++        }
++        Kind::Vcmp { cmp, w } => {
++            let (a, b) = if cmp == Cmp::Lt { (Role::Qy, Role::Qx) } else { (Role::Qx, Role::Qy) };
++            ld_qr(e, 0, q(a)); ld_qr(e, 1, q(b));
++            let opc = match (cmp, w) {
++                (Cmp::Eq, 8) => 0x74, (Cmp::Eq, 16) => 0x75, (Cmp::Eq, _) => 0x76,
++                (_, 8) => 0x64, (_, 16) => 0x65, (_, _) => 0x66,
++            };
++            e.b(&[0x66, 0x0f, opc, 0xc1]);
++            st_qr(e, q(Role::Qa), 0);
++        }
++        Kind::Vzip { w } | Kind::Vunzip { w } => {
++            ld_qr(e, 0, q(Role::Qs0)); ld_qr(e, 1, q(Role::Qs1));
++            e.b(&[0x0f, 0x28, 0xd0]);                        // movaps xmm2, xmm0
++            let (lo, hi) = match (matches!(p.kind, Kind::Vzip { .. }), w) {
++                (true, 8) => (0x60, 0x68), (true, 16) => (0x61, 0x69), (true, _) => (0x62, 0x6a),
++                (false, 8) => (0x60, 0x68), (false, 16) => (0x61, 0x69), (false, _) => (0x62, 0x6a),
++            };
++            // zip interleaves Qs0/Qs1; unzip deinterleaves even/odd lanes of the pair:
++            // both are punpck low/high for zip, and for unzip the same ops on the
++            // swapped interpretation are NOT equivalent, so unzip uses shuffles below.
++            if matches!(p.kind, Kind::Vzip { .. }) {
++                e.b(&[0x66, 0x0f, lo, 0xc1]);                // punpckl xmm0, xmm1
++                e.b(&[0x66, 0x0f, hi, 0xd1]);                // punpckh xmm2, xmm1
++            } else {
++                // even lanes of Qs0 then Qs1 -> Qs0'; odd lanes -> Qs1'
++                let (even, odd): ([u8; 16], [u8; 16]) = match w {
++                    8 => ([0, 2, 4, 6, 8, 10, 12, 14, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
++                          [1, 3, 5, 7, 9, 11, 13, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]),
++                    16 => ([0, 1, 4, 5, 8, 9, 12, 13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
++                           [2, 3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]),
++                    _ => ([0, 1, 2, 3, 8, 9, 10, 11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80],
++                          [4, 5, 6, 7, 12, 13, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80]),
++                };
++                e.b(&[0x0f, 0x28, 0xd8]);                    // movaps xmm3, xmm0
++                const_xmm128(e, 4, even);
++                e.b(&[0x66, 0x0f, 0x38, 0x00, 0xc4]);        // pshufb xmm0, xmm4 (even of Qs0, low half)
++                e.b(&[0x0f, 0x28, 0xe1]);                    // movaps xmm4, xmm1
++                const_xmm128(e, 5, even);
++                e.b(&[0x66, 0x0f, 0x38, 0x00, 0xe5]);        // pshufb xmm4, xmm5 (even of Qs1)
++                e.b(&[0x66, 0x0f, 0x73, 0xfc, 8]);           // pslldq xmm4, 8
++                e.b(&[0x66, 0x0f, 0xeb, 0xc4]);              // por xmm0, xmm4
++                const_xmm128(e, 4, odd);
++                e.b(&[0x66, 0x0f, 0x38, 0x00, 0xdc]);        // pshufb xmm3, xmm4 (odd of Qs0)
++                e.b(&[0x0f, 0x28, 0xe1]);                    // movaps xmm4, xmm1
++                const_xmm128(e, 5, odd);
++                e.b(&[0x66, 0x0f, 0x38, 0x00, 0xe5]);
++                e.b(&[0x66, 0x0f, 0x73, 0xfc, 8]);
++                e.b(&[0x66, 0x0f, 0xeb, 0xdc]);              // por xmm3, xmm4
++                e.b(&[0x0f, 0x28, 0xd3]);                    // movaps xmm2, xmm3
++            }
++            st_qr(e, q(Role::Qs0), 0); st_qr(e, q(Role::Qs1), 2);
++        }
++        Kind::Vld128(mode) | Kind::LdUsar(mode) => {
++            probe!(0, 16);
++            e.b(&[0x42, 0x0f, 0x10, 0x04, 0x12]);            // movups xmm0, [r10+rdx]
++            st_qr(e, q(Role::Qu), 0);
++            e.b(&[0x45, 0x31, 0xd2]);
++            if matches!(p.kind, Kind::LdUsar(_)) {
++                e.b(&[0x89, 0xf0, 0x83, 0xe0, 15, 0x89, 0x83]); e.i32(OFF_SAR_BYTE);
++            }
++            post!(mode);
++        }
++        Kind::LdQr => {
++            probe!(o.get(Role::Imm) as u32, 16);
++            e.b(&[0x42, 0x0f, 0x10, 0x04, 0x12]);
++            st_qr(e, q(Role::Qu), 0);
++            e.b(&[0x45, 0x31, 0xd2]);
++        }
++        Kind::Vst128(mode) => {
++            probe!(0, 16);
++            store_checks!(16);
++            ld_qr(e, 0, q(Role::Qv));
++            e.b(&[0x42, 0x0f, 0x11, 0x04, 0x12]);            // movups [r10+rdx], xmm0
++            bump!();
++            post!(mode);
++        }
++        Kind::StQr => {
++            probe!(o.get(Role::Imm) as u32, 16);
++            store_checks!(16);
++            ld_qr(e, 0, q(Role::Qs));
++            e.b(&[0x42, 0x0f, 0x11, 0x04, 0x12]);
++            bump!();
++        }
++        Kind::Vld64 { high, mode } => {
++            probe!(0, 8);
++            e.b(&[0x66, 0x49, 0x0f, 0x6e, 0x0c, 0x12]);      // movq xmm1, [r10+rdx]
++            ld_qr(e, 0, q(Role::Qu));
++            if high {
++                e.b(&[0x66, 0x0f, 0x73, 0xf9, 8]);           // pslldq xmm1, 8
++                e.b(&[0x66, 0x0f, 0x3a, 0x0e, 0xc1, 0xf0]);  // pblendw xmm0, xmm1, 0xf0
++            } else {
++                e.b(&[0x66, 0x0f, 0x3a, 0x0e, 0xc1, 0x0f]);
++            }
++            st_qr(e, q(Role::Qu), 0);
++            e.b(&[0x45, 0x31, 0xd2]);
++            post!(mode);
++        }
++        Kind::Vst64 { high, mode } => {
++            probe!(0, 8);
++            store_checks!(8);
++            ld_qr(e, 0, q(Role::Qv));
++            if high { e.b(&[0x66, 0x0f, 0x73, 0xd8, 8]); }   // psrldq xmm0, 8
++            e.b(&[0x66, 0x49, 0x0f, 0x7e, 0x04, 0x12]);      // movq [r10+rdx], xmm0
++            bump!();
++            post!(mode);
++        }
++        Kind::Ldbc { w, mode } => {
++            let size = (w / 8) as u32;
++            probe!(0, size);
++            e.b(&[0x42, 0x8b, 0x04, 0x12]);                  // mov eax, [r10+rdx]
++            movd_xmm_eax(e, 0);
++            match w {
++                8 => { const_xmm128(e, 4, [0; 16]); e.b(&[0x66, 0x0f, 0x38, 0x00, 0xc4]); }
++                16 => { const_xmm128(e, 4, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
++                        e.b(&[0x66, 0x0f, 0x38, 0x00, 0xc4]); }
++                _ => e.b(&[0x66, 0x0f, 0x70, 0xc0, 0]),      // pshufd xmm0, xmm0, 0
++            }
++            st_qr(e, q(Role::Qu), 0);
++            e.b(&[0x45, 0x31, 0xd2]);
++            post!(mode);
++        }
++        Kind::Ldf { n, mode } => {
++            probe!(0, 4 * n as u32);
++            e.b(&[0x42, 0x0f, 0x10, 0x04, 0x12]);
++            let roles = [Role::Fu0, Role::Fu1, Role::Fu2, Role::Fu3];
++            for (k, role) in roles.iter().enumerate().take(n as usize) {
++                e.b(&[0x66, 0x0f, 0x3a, 0x16, 0xc0, k as u8]); // pextrd eax, xmm0, k
++                e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * (q(*role) & 15) as u32);
++            }
++            e.b(&[0x45, 0x31, 0xd2]);
++            post!(mode);
++        }
++        Kind::Stf { n, mode } => {
++            probe!(0, 4 * n as u32);
++            store_checks!(4 * n as u32);
++            e.b(&[0x66, 0x0f, 0xef, 0xc0]);
++            let roles = [Role::Fv0, Role::Fv1, Role::Fv2, Role::Fv3];
++            for (k, role) in roles.iter().enumerate().take(n as usize) {
++                e.b(&[0x8b, 0x83]); e.i32(OFF_FR + 4 * (q(*role) & 15) as u32);
++                e.b(&[0x66, 0x0f, 0x3a, 0x22, 0xc0, k as u8]); // pinsrd xmm0, eax, k
++            }
++            e.b(&[0x42, 0x0f, 0x11, 0x04, 0x12]);
++            bump!();
++            post!(mode);
++        }
++        _ => unreachable!("native set checked above"),
++    }
++    Some(flag)
++}
++
+ /// Compile one block. Fills `insns[i].off` with each instruction's byte offset from the
+ /// body start (the entry-point argument of `run`) and returns the code's cache offset.
+ pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool) -> Option<u32> {
+@@ -799,7 +1195,214 @@ pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool
+                 fell_through = false;
+                 checked_w = 0;
+             }
+-            // ---- everything else: the interpreter (FPU, PIE via its helper, MAC16,
++            // ---- FPU (coprocessor 0): native SSE, interpreter-identical semantics
++            // (Rust f32 ops, FCR/FSR untouched). CP0-disabled goes to the interpreter.
++            AddS | SubS | MulS | MaddS | MsubS | MaddnS | DivnS
++            | RoundS | TruncS | FloorS | CeilS | FloatS | UfloatS | UtruncS
++            | MovS | AbsS | NegS | Rfr | Wfr
++            | Div0S | Nexp01S | ConstS | Recip0S | Rsqrt0S | Sqrt0S | MksadjS | MkdadjS | AddexpS | AddexpmS
++            | UnS | OeqS | UeqS | OltS | UltS | OleS | UleS
++            | MoveqzS | MovnezS | MovltzS | MovgezS | MovfS | MovtS
++            | Lsi | Ssi | Lsip | Ssip | Lsx | Ssx | Lsxp | Ssxp => {
++                let slow = slow_stub(&mut e, &mut stubs, &raw const *block_insn, pc, next, false, exit_trap, exit_left, left_eax);
++                cp_test(&mut e, 1, slow);
++                match i.op {
++                    AddS | SubS | MulS => {
++                        ld_fr(&mut e, 0, s); ld_fr(&mut e, 1, t);
++                        e.b(&[0xf3, 0x0f, match i.op { AddS => 0x58, SubS => 0x5c, _ => 0x59 }, 0xc1]);
++                        st_fr(&mut e, r, 0);
++                    }
++                    MaddS | MsubS => {
++                        if !std::is_x86_feature_detected!("fma") {
++                            e.jmp(slow);
++                        } else {
++                            ld_fr(&mut e, 0, s); ld_fr(&mut e, 1, t); ld_fr(&mut e, 2, r);
++                            if i.op == MsubS {
++                                const_xmm(&mut e, 3, 0x8000_0000);
++                                e.b(&[0x0f, 0x57, 0xc3]);    // xorps xmm0, xmm3 (exact -s)
++                            }
++                            e.b(&[0xc4, 0xe2, 0x71, 0xa8, 0xc2]); // vfmadd213ss xmm0, xmm1, xmm2
++                            st_fr(&mut e, r, 0);
++                        }
++                    }
++                    MaddnS | DivnS | Div0S | Nexp01S | Recip0S | Rsqrt0S | Sqrt0S | AddexpS => {}
++                    MkdadjS => { ld_fr(&mut e, 0, s); ld_fr(&mut e, 1, r); e.b(&[0xf3, 0x0f, 0x5e, 0xc1]); st_fr(&mut e, r, 0); }
++                    MksadjS => { ld_fr(&mut e, 0, s); e.b(&[0xf3, 0x0f, 0x51, 0xc0]); st_fr(&mut e, r, 0); }
++                    RoundS | TruncS | FloorS | CeilS | UtruncS => {
++                        ld_fr(&mut e, 0, s);
++                        const_xmm(&mut e, 1, ((127 + imm) as u32) << 23);
++                        e.b(&[0xf3, 0x0f, 0x59, 0xc1]);      // mulss xmm0, 2^imm
++                        let mode = match i.op { RoundS => 0, FloorS => 1, CeilS => 2, _ => 3 };
++                        e.b(&[0x66, 0x0f, 0x3a, 0x0a, 0xc0, mode]); // roundss xmm0, xmm0, mode
++                        if i.op == UtruncS {
++                            let (max, zero, done) = (e.label(), e.label(), e.label());
++                            e.b(&[0x0f, 0x2e, 0xc0]); e.jcc(CC_P, max); // ucomiss xmm0,xmm0; jp max (NaN)
++                            const_xmm(&mut e, 1, 0x4f80_0000); // 2^32
++                            e.b(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_AE, max);
++                            const_xmm(&mut e, 1, 0);
++                            e.b(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_BE, zero);
++                            e.b(&[0xf3, 0x48, 0x0f, 0x2c, 0xc0]); // cvttss2si rax, xmm0
++                            e.jmp(done);
++                            e.bind(max); mov_eax(&mut e, 0xffff_ffff); e.jmp(done);
++                            e.bind(zero); e.b(&[0x31, 0xc0]);
++                            e.bind(done);
++                        } else {
++                            let (max, min, done) = (e.label(), e.label(), e.label());
++                            const_xmm(&mut e, 1, 0x4f00_0000); // 2^31
++                            e.b(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_AE, max);
++                            const_xmm(&mut e, 1, 0xcf00_0000); // -2^31 (NaN lands here too: same result)
++                            e.b(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_BE, min);
++                            e.b(&[0xf3, 0x0f, 0x2c, 0xc0]);  // cvttss2si eax, xmm0
++                            e.jmp(done);
++                            e.bind(max); mov_eax(&mut e, 0x7fff_ffff); e.jmp(done);
++                            e.bind(min); mov_eax(&mut e, 0x8000_0000);
++                            e.bind(done);
++                        }
++                        st_ar(&mut e, r, 0);
++                    }
++                    FloatS | UfloatS => {
++                        ld_ar(&mut e, 0, s);
++                        if i.op == FloatS { e.b(&[0xf3, 0x0f, 0x2a, 0xc0]); }
++                        else { e.b(&[0x89, 0xc0, 0xf3, 0x48, 0x0f, 0x2a, 0xc0]); }
++                        const_xmm(&mut e, 1, ((127 - imm) as u32) << 23);
++                        e.b(&[0xf3, 0x0f, 0x59, 0xc1]);
++                        st_fr(&mut e, r, 0);
++                    }
++                    MovS | AddexpmS => {
++                        e.b(&[0x8b, 0x83]); e.i32(OFF_FR + 4 * s as u32);
++                        e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * r as u32);
++                    }
++                    AbsS | NegS => {
++                        e.b(&[0x8b, 0x83]); e.i32(OFF_FR + 4 * s as u32);
++                        if i.op == AbsS { e.b(&[0x25]); e.i32(0x7fff_ffff); }
++                        else { e.b(&[0x35]); e.i32(0x8000_0000); }
++                        e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * r as u32);
++                    }
++                    Rfr => { e.b(&[0x8b, 0x83]); e.i32(OFF_FR + 4 * s as u32); st_ar(&mut e, r, 0); }
++                    Wfr => { ld_ar(&mut e, 0, s); e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * r as u32); }
++                    ConstS => {
++                        mov_eax(&mut e, match imm { 0 => 0, 1 => 0x3f80_0000, 2 => 0x4000_0000, 3 => 0x3f00_0000, _ => 0 });
++                        e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * r as u32);
++                    }
++                    UnS | OeqS | UeqS | OltS | UltS | OleS | UleS => {
++                        ld_fr(&mut e, 0, s); ld_fr(&mut e, 1, t);
++                        e.b(&[0x0f, 0x2e, 0xc1]);      // ucomiss xmm0, xmm1
++                        let (tru, done) = (e.label(), e.label());
++                        match i.op {
++                            UnS => { e.jcc(CC_P, tru); }
++                            OeqS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_E, tru); e.bind(f); }
++                            UeqS => { e.jcc(CC_P, tru); e.jcc(CC_E, tru); }
++                            OltS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_B, tru); e.bind(f); }
++                            UltS => { e.jcc(CC_P, tru); e.jcc(CC_B, tru); }
++                            OleS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_BE, tru); e.bind(f); }
++                            _ => { e.jcc(CC_P, tru); e.jcc(CC_BE, tru); }
++                        }
++                        e.b(&[0x31, 0xc0]); e.jmp(done);
++                        e.bind(tru); mov_eax(&mut e, 1);
++                        e.bind(done);
++                        br_set(&mut e, r);
++                    }
++                    MoveqzS | MovnezS | MovltzS | MovgezS | MovfS | MovtS => {
++                        let skip = e.label();
++                        if matches!(i.op, MovfS | MovtS) {
++                            ld_field(&mut e, OFF_BR);
++                            e.b(&[0x0f, 0xba, 0xe0, t]);
++                            e.jcc(if i.op == MovfS { CC_B } else { CC_AE }, skip);
++                        } else {
++                            ld_ar(&mut e, 2, t); e.b(&[0x85, 0xd2]);
++                            e.jcc(match i.op { MoveqzS => CC_NE, MovnezS => CC_E, MovltzS => CC_NS, _ => CC_S }, skip);
++                        }
++                        e.b(&[0x8b, 0x83]); e.i32(OFF_FR + 4 * s as u32);
++                        e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * r as u32);
++                        e.bind(skip);
++                    }
++                    Lsi | Lsip | Lsx | Lsxp => {
++                        if matches!(i.op, Lsi | Lsip) {
++                            ld_ar(&mut e, 0, s); e.b(&[0x8d, 0xb0]); e.i32(immu);
++                        } else {
++                            ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x8d, 0x34, 0x10]); // lea esi, [rax+rdx]
++                        }
++                        let done = e.label();
++                        if fast {
++                            tlb_probe(&mut e, 4, slow);
++                            e.b(&[0x42, 0x8b, 0x04, 0x12]);  // mov eax, [r10+rdx]
++                            let dst = if matches!(i.op, Lsi | Lsip) { t } else { r };
++                            e.b(&[0x89, 0x83]); e.i32(OFF_FR + 4 * dst as u32);
++                            if matches!(i.op, Lsip | Lsxp) { e.b(&[0x89, 0xf0]); st_ar(&mut e, s, 0); }
++                            e.b(&[0x45, 0x31, 0xd2]);
++                        } else { e.jmp(slow); }
++                        e.bind(done);
++                        flag = true;
++                    }
++                    Ssi | Ssip | Ssx | Ssxp => {
++                        if matches!(i.op, Ssi | Ssip) {
++                            ld_ar(&mut e, 0, s); e.b(&[0x8d, 0xb0]); e.i32(immu);
++                        } else {
++                            ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x8d, 0x34, 0x10]);
++                        }
++                        let src = if matches!(i.op, Ssi | Ssip) { t } else { r };
++                        e.b(&[0x44, 0x8b, 0x83]); e.i32(OFF_FR + 4 * src as u32); // mov r8d, fr[src]
++                        let done = e.label();
++                        if fast {
++                            tlb_probe(&mut e, 4, slow);
++                            e.b(&[0x66, 0x41, 0x83, 0x79, TLB_WRITABLE as u8, 0]); e.jcc(CC_E, slow);
++                            e.b(&[0x89, 0xd0, 0x25]); e.i32((1 << VPAGE_SHIFT) - 1);
++                            e.b(&[0x83, 0xe8, emu_core::bus::PREV_PAGE_BYTES as u8]);
++                            e.b(&[0x3d]); e.i32((1 << VPAGE_SHIFT) - emu_core::bus::PREV_PAGE_BYTES - 4);
++                            e.jcc(CC_A, slow);
++                            e.b(&[0x45, 0x89, 0x04, 0x12]);  // mov [r10+rdx], r8d
++                            e.b(&[0x41, 0x8b, 0x41, TLB_VBASE as u8]);
++                            e.b(&[0x89, 0xd1, 0xc1, 0xe9, VPAGE_SHIFT as u8, 0x01, 0xc8]);
++                            e.b(&[0x48, 0x8b, 0x4c, 0x24, 8]);
++                            e.b(&[0xff, 0x04, 0x81]);
++                            if matches!(i.op, Ssip | Ssxp) { e.b(&[0x89, 0xf0]); st_ar(&mut e, s, 0); }
++                            e.b(&[0x45, 0x31, 0xd2]);
++                        } else { e.jmp(slow); }
++                        e.bind(done);
++                        flag = true;
++                    }
++                    _ => unreachable!(),
++                }
++            }
++            // ---- MAC16 non-memory forms (.aa/.ad/.da/.dd without LDINC/LDDEC)
++            Mac16 if matches!((i.raw >> 20) & 0xf, 2 | 3 | 6 | 7) => {
++                let op1 = (i.raw >> 16) & 0xf;
++                let op2 = (i.raw >> 20) & 0xf;
++                let (half, kind) = (op1 & 3, (op1 >> 2) & 3);
++                // x -> eax, y -> edx
++                match op2 {
++                    7 => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); }
++                    3 => { ld_ar(&mut e, 0, s); e.b(&[0x8b, 0x93]); e.i32(OFF_M + 4 * (2 + ((t >> 2) & 1) as u32)); }
++                    6 => { e.b(&[0x8b, 0x83]); e.i32(OFF_M + 4 * ((r >> 2) & 1) as u32); ld_ar(&mut e, 2, t); }
++                    _ => {
++                        e.b(&[0x8b, 0x83]); e.i32(OFF_M + 4 * ((r >> 2) & 1) as u32);
++                        e.b(&[0x8b, 0x93]); e.i32(OFF_M + 4 * (2 + ((t >> 2) & 1) as u32));
++                    }
++                }
++                if half & 2 != 0 { e.b(&[0xc1, 0xe8, 16]); }
++                if half & 1 != 0 { e.b(&[0xc1, 0xea, 16]); }
++                if kind == 0 {
++                    e.b(&[0x0f, 0xb7, 0xc0, 0x0f, 0xb7, 0xd2]); // movzx eax,ax; movzx edx,dx
++                } else {
++                    e.b(&[0x0f, 0xbf, 0xc0, 0x0f, 0xbf, 0xd2]); // movsx eax,ax; movsx edx,dx
++                }
++                e.b(&[0x48, 0x63, 0xc0, 0x48, 0x63, 0xd2, 0x48, 0x0f, 0xaf, 0xc2]); // movsxd rax,eax; movsxd rdx,edx; imul rax,rdx
++                if kind >= 2 {
++                    e.b(&[0x48, 0x89, 0xc1]);                // mov rcx, rax (prod)
++                    e.b(&[0x8b, 0x83]); e.i32(OFF_ACCLO);
++                    e.b(&[0x8b, 0x93]); e.i32(OFF_ACCHI);
++                    e.b(&[0x48, 0xc1, 0xe2, 32, 0x48, 0x09, 0xd0]); // shl rdx,32; or rax,rdx
++                    e.b(&[0x48, 0xc1, 0xe0, 24, 0x48, 0xc1, 0xf8, 24]); // sign-extend 40 bits
++                    if kind == 2 { e.b(&[0x48, 0x01, 0xc8]); } else { e.b(&[0x48, 0x29, 0xc8]); }
++                }
++                e.b(&[0x89, 0x83]); e.i32(OFF_ACCLO);
++                e.b(&[0x48, 0xc1, 0xe8, 32, 0x25]); e.i32(0xff);
++                e.b(&[0x89, 0x83]); e.i32(OFF_ACCHI);
++            }
++            // ---- PIE native subset; the rest keeps the helper
++            Pie if emit_pie(&mut e, &mut stubs, i, &raw const *block_insn, pc, next, fast, exit_trap, exit_left, left_eax)
++                .map(|f| flag = f).is_some() => {}
++            // ---- everything else: the interpreter (remaining PIE, MAC16 memory forms,
+             // system, atomics, ...)
+             _ => {
+                 emit_fallback(&mut e, &raw const *block_insn, pc, next, i.op == Op::Pie, exit_trap, exit_left);
+diff --git a/xtensa-lx7/tests/jit_diff.rs b/xtensa-lx7/tests/jit_diff.rs
+index 5b07ce2..c228b26 100644
+--- a/xtensa-lx7/tests/jit_diff.rs
++++ b/xtensa-lx7/tests/jit_diff.rs
+@@ -290,3 +290,151 @@ fn windowed_call_entry_loop_retw_match_the_interpreter() {
+         assert!(b.blocks.jit_instructions > 0);
+     }
+ }
++
++fn full_state(cpu: &Cpu, ram: &FlatRam) -> String {
++    format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:?}",
++        cpu.ar, cpu.fr, cpu.qr, cpu.accx, cpu.qacc_h, cpu.qacc_l, cpu.m,
++        cpu.pc, cpu.br, cpu.sar, cpu.sar_byte, cpu.acclo, cpu.acchi,
++        &ram.mem[0x8000..0x8100])
++}
++
++fn run_both(prog: &[u8], steps: u32, setup_fn: &dyn Fn(&mut Cpu, &mut FlatRam)) -> (String, Option<Trap>, String, Option<Trap>, u64) {
++    let mk = || {
++        let (mut cpu, mut ram) = setup(99);
++        ram.mem[..prog.len()].copy_from_slice(prog);
++        cpu.lcount = 0;
++        setup_fn(&mut cpu, &mut ram);
++        (cpu, ram)
++    };
++    let (mut a, mut ra) = mk();
++    let (mut b, mut rb) = mk();
++    b.blocks.jit_enabled = true;
++    let mut ta = None;
++    for _ in 0..steps { if let Err(t) = step(&mut a, &mut ra) { ta = Some(t); break; } }
++    let mut tb = None;
++    let mut left = steps;
++    while left > 0 {
++        let (used, t) = run_block(&mut b, &mut rb, left);
++        if used == 0 && t.is_none() { break; }
++        left -= used.min(left);
++        if let Some(t) = t { tb = Some(t); break; }
++    }
++    (full_state(&a, &ra), ta, full_state(&b, &rb), tb, b.blocks.jit_instructions)
++}
++
++#[test]
++fn fpu_edge_values_match_the_interpreter() {
++    // Every FPU op over edge operands: NaNs (quiet/signalling payloads), infinities,
++    // signed zeros, subnormals, saturation boundaries. FCR/FSR untouched by both.
++    let edges: [u32; 16] = [
++        0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x7f80_0000, 0xff80_0000,
++        0x7fc0_0001, 0xffc0_0000, 0x7f80_0001, 0x0000_0001, 0x007f_ffff, 0x7f7f_ffff,
++        0x4f00_0000, 0xcf00_0000, 0x4f80_0000, 0x3dcc_cccd,
++    ];
++    let mut prog = Vec::new();
++    let qrst = |prog: &mut Vec<u8>, op1: u8, op2: u8, r: u8, s: u8, t: u8| {
++        prog.extend_from_slice(&[t << 4, (r << 4) | s, (op2 << 4) | op1]);
++    };
++    for round in 0..16u8 {
++        let (r, s, t) = (round, (round + 1) % 16, (round + 5) % 16);
++        for op2 in [0u8, 1, 2, 4, 5, 6, 7] { qrst(&mut prog, 10, op2, r, s, t); }
++        for op2 in [8u8, 9, 10, 11, 12, 13, 14] { qrst(&mut prog, 10, op2, r, s, round); }
++        for t2 in [0u8, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] { qrst(&mut prog, 10, 15, r, s, t2); }
++        for op2 in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] { qrst(&mut prog, 11, op2, r % 16, s, t); }
++        // lsi/ssi/lsip/ssip via a2, lsx/ssx/lsxp/ssxp via a2+a3 (a3 preset small)
++        prog.extend_from_slice(&[(r << 4) | 3, 2, 4]);              // lsi fr, [a2+16]
++        prog.extend_from_slice(&[(r << 4) | 3, (4 << 4) | 2, 8]);   // ssi fr, [a2+32]
++        qrst(&mut prog, 8, 0, r, 2, 3);                             // lsx
++        qrst(&mut prog, 8, 4, r, 2, 3);                             // ssx
++    }
++    prog.extend_from_slice(&[0x06, 0xff, 0xff]);
++    let n = (prog.len() / 3) as u32;
++    for cp in [1u32, 0] {
++        let (sa, ta, sb, tb, compiled) = run_both(&prog, n, &|cpu, _| {
++            cpu.fr = edges;
++            cpu.cpenable = cp;
++            cpu.set_ar(3, 16);
++            for i in 0..16 { cpu.set_ar(i, edges[i as usize]); }
++            cpu.set_ar(2, BASE + 0x8000);
++            cpu.set_ar(1, BASE + 0x8100);
++        });
++        assert_eq!(ta, tb, "cp {cp}: trap differs");
++        assert_eq!(sa, sb, "cp {cp}: state differs");
++        assert!(compiled > 0);
++    }
++}
++
++#[test]
++fn pie_all_encodings_match_the_interpreter() {
++    // Every table encoding, operands constructed from its field layout, over
++    // several SAR values; native and fallback forms alike must match exactly.
++    use xtensa_lx7::pie::{Role, OPS};
++    let mut checked = 0u32;
++    for (idx, p) in OPS.iter().enumerate() {
++        for sar in [0u32, 1, 7, 31, 63] {
++            let mut w = p.value;
++            for f in p.fields {
++                let v: u32 = match f.role {
++                    Role::As => 2, Role::Ad => 3, Role::Au => 4, Role::Ax => 5, Role::Ay => 6, Role::At => 7,
++                    Role::Imm => 1, Role::Sel => 1, Role::Sar => 1, Role::Upd => 0,
++                    Role::Fu0 | Role::Fv0 => 0, Role::Fu1 | Role::Fv1 => 1,
++                    Role::Fu2 | Role::Fv2 => 2, Role::Fu3 | Role::Fv3 => 3,
++                    _ => 1,
++                };
++                for &(hi, lo, wp) in f.pieces {
++                    let bits = (v >> lo) & ((1u32 << (hi - lo + 1)) - 1);
++                    w |= bits << wp;
++                }
++            }
++            let bytes = w.to_le_bytes();
++            let insn = xtensa_lx7::decode(BASE, bytes);
++            if insn.op != xtensa_lx7::Op::Pie || insn.imm as usize != idx { continue; }
++            let prog = &bytes[..p.len as usize];
++            let (sa, ta, sb, tb, _) = run_both(prog, 1, &|cpu, ram| {
++                let mut s = 0x1234_5678_9abc_def0u64 ^ (idx as u64) << 8 ^ sar as u64;
++                for q in cpu.qr.iter_mut() { *q = (rng(&mut s) as u128) | (rng(&mut s) as u128) << 64; }
++                for f in cpu.fr.iter_mut() { *f = rng(&mut s) as u32; }
++                cpu.accx = [rng(&mut s) as u32, 0x5a];
++                cpu.qacc_h = [rng(&mut s) as u32; 5];
++                cpu.qacc_l = [rng(&mut s) as u32; 5];
++                cpu.cpenable = 1 | (1 << 3);
++                cpu.sar = sar;
++                cpu.sar_byte = 3;
++                cpu.set_ar(2, BASE + 0x8040);
++                cpu.set_ar(3, 16);
++                for b in ram.mem[0x8000..0x8100].iter_mut() { *b = rng(&mut s) as u8; }
++            });
++            assert_eq!(ta, tb, "{} sar {sar}: trap differs", p.name);
++            if sa != sb { let a: Vec<&str> = sa.split("|").collect(); let b: Vec<&str> = sb.split("|").collect(); for (x,y) in a.iter().zip(&b) { if x!=y { panic!("{} sar {sar}:\n{x}\n{y}", p.name); } } }
++            checked += 1;
++        }
++    }
++    eprintln!("pie diff: {checked} encoding/sar cases");
++    assert!(checked > 900, "most encodings must be exercised, got {checked}");
++}
++
++#[test]
++fn mac16_all_forms_match_the_interpreter() {
++    let mut checked = 0u32;
++    for op2 in 0..16u32 {
++        for op1 in 0..16u32 {
++            // op0=4, s=2 (data ptr), t=5, r=9
++            let w: u32 = 4 | (5 << 4) | (2 << 8) | (9 << 12) | (op1 << 16) | (op2 << 20);
++            let prog = w.to_le_bytes();
++            if xtensa_lx7::decode(BASE, prog).op != xtensa_lx7::Op::Mac16 { continue; }
++            let (sa, ta, sb, tb, _) = run_both(&prog[..3], 1, &|cpu, _| {
++                cpu.m = [0x8001_7fff, 0xffff_0001, 0x1234_8000, 0x7fff_ffff];
++                cpu.acclo = 0x89ab_cdef;
++                cpu.acchi = 0x5a;
++                cpu.set_ar(5, 0x8000_ffff);
++                cpu.set_ar(2, BASE + 0x8040);
++            });
++            assert_eq!(ta, tb, "op2 {op2} op1 {op1}: trap differs");
++            assert_eq!(sa, sb, "op2 {op2} op1 {op1}: state differs");
++            checked += 1;
++        }
++    }
++    eprintln!("mac16 diff: {checked} forms");
++    assert!(checked > 100);
++}
++

@@ -660,7 +660,7 @@ impl Chrome {
     fn core_controls_ui(&mut self, ui: &mut egui::Ui, actions: &mut ChromeActions) {
         ui.label(egui::RichText::new("Core controls").strong());
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.settings.jit, "RV32 JIT");
+            ui.checkbox(&mut self.settings.jit, "JIT");
             ui.checkbox(&mut self.settings.pacing, "Real-time pacing");
             ui.label("Speed limit ×");
             ui.add(
@@ -672,7 +672,7 @@ impl Chrome {
                 actions.apply_core_controls = true;
             }
         });
-        ui.label("JIT off = interpreter oracle (RV32_JIT=0). Pacing/speed apply via the bridge; closed core ignores them.");
+        ui.label("JIT off = interpreter oracle (RV32_JIT=0 / XTENSA_JIT=0 via the bridge). Pacing/speed apply via the bridge; closed core ignores them.");
     }
 
     fn running_ui(

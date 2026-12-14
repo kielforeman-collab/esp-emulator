@@ -91,12 +91,15 @@ pub(crate) fn spawn_emu(
         }
     );
     let mut cmd = Command::new(&cfg.esp_emu);
-    // Core controls: JIT via env (read by esp32sim's block
-    // cache; harmless to the closed core). Pacing/speed are
-    // bridge flags — only pass them to the bridge, the closed
-    // core would reject unknown arguments.
-    cmd.env("RV32_JIT", if cfg.jit { "1" } else { "0" });
+    // Core controls: JIT via env, read by esp32sim's block
+    // caches (RV32_JIT for P4, XTENSA_JIT for S3). Only the
+    // bridge gets them; the closed core is left untouched.
+    // Pacing/speed are bridge flags for the same reason.
     let is_bridge = cfg.esp_emu.contains("bridge");
+    if is_bridge {
+        cmd.env("RV32_JIT", if cfg.jit { "1" } else { "0" });
+        cmd.env("XTENSA_JIT", if cfg.jit { "1" } else { "0" });
+    }
     cmd.arg("--chip")
         .arg(&cfg.chip)
         .arg("--firmware")
