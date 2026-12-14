@@ -4,8 +4,14 @@
 //! - `part list` -> `ok display touch`
 //! - `part <name> state` -> `ok NAME=VALUE ...`
 //! - `part clock` -> `ok <emulated_ms>`
-//! - `part display render` -> `ok <hex>` dirty band, `ok` = nothing new
-//! - `part display input redraw` -> `ok` (full frame next poll)
+//! - `part display render` -> `ok <hex>` dirty band, `ok` = nothing new.
+//!   With a board panel part (DSI/LCD claim) the band is the
+//!   part's own `part_render` output — same 8-byte-header
+//!   rgba-rows layout the GUI already parses — drained one
+//!   band per poll; without one, the native frame tap serves.
+//! - `part <name> render` -> same, for any board part.
+//! - `part display input redraw` -> `ok` (full frame next poll;
+//!   also handed to the panel part as its `redraw` input)
 //! - `part touch input down:X,Y|move:X,Y|up|tap:X,Y` -> `ok`
 //! - `reset` -> `ok` (guest reset; process survives)
 //! - empty line -> no reply
@@ -90,11 +96,36 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
             None => "ok display touch".to_string(),
         },
         ["part", "clock"] => format!("ok {}", state.clock_ms()),
-        ["part", "display", "render"] => state.tap.render_reply(),
+        ["part", "display", "render"] => {
+            panel_render_reply(state).unwrap_or_else(|| state.tap.render_reply())
+        }
         ["part", "display", "input", "redraw"] => {
             state.tap.request_redraw();
+            if let Some(router) = &state.parts {
+                let mut r = router.lock().unwrap();
+                if let Some(idx) = r.panel_part() {
+                    r.parts[idx].on_input("redraw");
+                }
+            }
+            state.panel_render_queue.lock().unwrap().clear();
             "ok".to_string()
         }
+        ["part", name, "render"] => match &state.parts {
+            Some(router) => {
+                let mut r = router.lock().unwrap();
+                match r.parts.iter().position(|p| p.board_name == *name) {
+                    Some(idx) => {
+                        let bands = r.render_bands(idx);
+                        match bands.into_iter().next() {
+                            Some(band) => format!("ok {}", hex(&band)),
+                            None => "ok".to_string(),
+                        }
+                    }
+                    None => format!("err no part {name:?}"),
+                }
+            }
+            None => format!("err no part {name:?}"),
+        },
         ["part", "display", "state"] => {
             let (w, h) = state.tap.geometry().unwrap_or((0, 0));
             // Lowercase keys (audit L2), matching the panel parts
@@ -152,6 +183,27 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
         _ => format!("err unknown command {cmd:?}"),
     };
     Some(reply)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One render band from the board panel part, if the board has
+/// one. Bands queue so a multi-band frame reaches the GUI one
+/// poll at a time, in order; `Some("ok")` is nothing new.
+fn panel_render_reply(state: &BridgeState) -> Option<String> {
+    let router = state.parts.as_ref()?;
+    let mut queue = state.panel_render_queue.lock().unwrap();
+    if queue.is_empty() {
+        let mut r = router.lock().unwrap();
+        let idx = r.panel_part()?;
+        queue.extend(r.render_bands(idx));
+    }
+    Some(match queue.pop_front() {
+        Some(band) => format!("ok {}", hex(&band)),
+        None => "ok".to_string(),
+    })
 }
 
 fn parse_xy(s: &str) -> Option<(u16, u16)> {
