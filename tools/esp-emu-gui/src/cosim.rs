@@ -137,6 +137,64 @@ fn decode(buf: &[u8]) -> Vec<(u64, u64, Vec<u8>)> {
     out
 }
 
+/// Borrowed variant of `decode` for the rows hot path (Phase 3):
+/// length-delimited payloads are slices of the input, varint
+/// payloads carry their value. The old path copied every 64 KiB
+/// rows chunk three times (outer decode, inner decode, DpiRows).
+/// Same stop-on-malformed semantics as `decode`.
+fn decode_borrowed(buf: &[u8]) -> Vec<(u64, u64, &[u8], u64)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < buf.len() {
+        let (tag, ni) = match read_varint(buf, i) {
+            Some(t) => t,
+            None => break,
+        };
+        i = ni;
+        let num = tag >> 3;
+        let wire = tag & 7;
+        match wire {
+            0 => {
+                let (v, ni) = match read_varint(buf, i) {
+                    Some(t) => t,
+                    None => break,
+                };
+                out.push((num, wire, &buf[i..ni], v));
+                i = ni;
+            }
+            2 => {
+                let (n, ni) = match read_varint(buf, i) {
+                    Some(t) => t,
+                    None => break,
+                };
+                i = ni;
+                if n > (buf.len() - i) as u64 {
+                    break;
+                }
+                let n = n as usize;
+                out.push((num, wire, &buf[i..i + n], 0));
+                i += n;
+            }
+            1 => {
+                if i + 8 > buf.len() {
+                    break;
+                }
+                out.push((num, wire, &buf[i..i + 8], 0));
+                i += 8;
+            }
+            5 => {
+                if i + 4 > buf.len() {
+                    break;
+                }
+                out.push((num, wire, &buf[i..i + 4], 0));
+                i += 4;
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 fn varint_value(payload: &[u8]) -> u64 {
     read_varint(payload, 0).map(|(v, _)| v).unwrap_or(0)
 }
@@ -179,25 +237,25 @@ fn parse_dpi_format(ev: &[u8]) -> DpiFormat {
 
 /// Parsed `DpiRows` (DsiEvent field 3): 1=frame, 2=y, 3=rows,
 /// 4=pixels.
-struct DpiRows {
+struct DpiRows<'a> {
     frame: u64,
     y: usize,
     rows: usize,
-    pixels: Vec<u8>,
+    pixels: &'a [u8],
 }
 
-fn parse_dpi_rows(ev: &[u8]) -> DpiRows {
+fn parse_dpi_rows<'a>(ev: &'a [u8]) -> DpiRows<'a> {
     let mut r = DpiRows {
         frame: 0,
         y: 0,
         rows: 0,
-        pixels: Vec::new(),
+        pixels: &[],
     };
-    for (num, _w, v) in decode(ev) {
+    for (num, _w, v, value) in decode_borrowed(ev) {
         match num {
-            1 => r.frame = varint_value(&v),
-            2 => r.y = varint_value(&v) as usize,
-            3 => r.rows = varint_value(&v) as usize,
+            1 => r.frame = value,
+            2 => r.y = value as usize,
+            3 => r.rows = value as usize,
             4 => r.pixels = v,
             _ => {}
         }
@@ -263,16 +321,41 @@ fn flush_counts_as_received(stop_requested: bool) -> bool {
 /// Convert one RGB565 row-chunk into RGBA8, writing into `dst`.
 /// `src` is `pixels * 2` bytes LE RGB565; `dst` is `pixels * 4` bytes.
 fn rgb565_to_rgba(src: &[u8], dst: &mut [u8]) {
-    for (i, chunk) in src.chunks_exact(2).enumerate() {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let r = ((v >> 11) & 0x1f) as u8;
-        let g = ((v >> 5) & 0x3f) as u8;
-        let b = (v & 0x1f) as u8;
-        let o = i * 4;
-        dst[o] = (r << 3) | (r >> 2);
-        dst[o + 1] = (g << 2) | (g >> 4);
-        dst[o + 2] = (b << 3) | (b >> 2);
-        dst[o + 3] = 255;
+    // Phase 3: the iterator form auto-vectorizes only with AVX2
+    // in the target (0.16 ms/frame at 1280x800) vs 1.77 ms on
+    // the generic x86-64 baseline, so dispatch at runtime.
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 presence just checked.
+            unsafe { rgb565_to_rgba_avx2(src, dst) }
+            return;
+        }
+    }
+    rgb565_to_rgba_scalar(src, dst);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rgb565_to_rgba_avx2(src: &[u8], dst: &mut [u8]) {
+    rgb565_to_rgba_scalar(src, dst);
+}
+
+fn rgb565_to_rgba_scalar(src: &[u8], dst: &mut [u8]) {
+    for (px, out) in src
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0)
+    {
+        let v = u16::from_le_bytes(*px) as u32;
+        let r = (v >> 11) & 0x1f;
+        let g = (v >> 5) & 0x3f;
+        let b = v & 0x1f;
+        out[0] = ((r << 3) | (r >> 2)) as u8;
+        out[1] = ((g << 2) | (g >> 4)) as u8;
+        out[2] = ((b << 3) | (b >> 2)) as u8;
+        out[3] = 255;
     }
 }
 
@@ -514,6 +597,7 @@ pub fn run_cosim(
     let mut height = 0usize;
     let mut bpp = 0usize;
     let mut assembler = FrameAssembler::new();
+    let mut payload_buf: Vec<u8> = Vec::new(); // reused per message (Phase 3)
 
     while !stop.load(Ordering::SeqCst) {
         let head = match read_exact(&mut stream, 4) {
@@ -531,10 +615,11 @@ pub fn run_cosim(
             log_error!("cosim: implausible frame length {n}, stopping");
             break;
         }
-        let payload = match read_exact(&mut stream, n) {
-            Ok(p) => p,
-            Err(_) => break,
-        };
+        payload_buf.resize(n, 0);
+        if stream.read_exact(&mut payload_buf).is_err() {
+            break;
+        }
+        let payload = &payload_buf[..];
         if payload.len() < 2 {
             continue;
         }
@@ -543,19 +628,19 @@ pub fn run_cosim(
             continue;
         }
         let msg = &payload[2 + tl..];
-        for (num, _w, v) in decode(msg) {
+        for (num, _w, v, _value) in decode_borrowed(msg) {
             if num != 36 {
                 continue; // only DsiEvent
             }
             stats.dsi_bytes.fetch_add(v.len() as u64, Ordering::Relaxed);
-            for (en, _ew, ev) in decode(&v) {
+            for (en, _ew, ev, _value) in decode_borrowed(v) {
                 match en {
                     1 => {
                         stats.command_events.fetch_add(1, Ordering::Relaxed);
                     }
                     2 => {
                         stats.format_events.fetch_add(1, Ordering::Relaxed);
-                        let f = parse_dpi_format(&ev);
+                        let f = parse_dpi_format(ev);
                         let (streaming, fmt, new_bpp) = (f.streaming, f.format, f.bpp);
                         if new_bpp == 0 {
                             log_error!("cosim: unknown pixel format {fmt}, stopping");
@@ -583,10 +668,10 @@ pub fn run_cosim(
                     }
                     3 => {
                         stats.rows_events.fetch_add(1, Ordering::Relaxed);
-                        let r = parse_dpi_rows(&ev);
+                        let r = parse_dpi_rows(ev);
                         // Publish on completion (all rows covered),
                         // not on next-frame arrival (audit M2).
-                        for frame in assembler.apply_rows(r.frame, r.y, r.rows, &r.pixels) {
+                        for frame in assembler.apply_rows(r.frame, r.y, r.rows, r.pixels) {
                             // A frame completing after `stop` is set (event
                             // loop exited, main joining this thread) can
                             // never be presented or coalesced; publish it
@@ -987,20 +1072,20 @@ mod tests {
     /// returning any frames published.
     fn feed(a: &mut FrameAssembler, msg: &[u8]) -> Vec<Frame> {
         let mut out = Vec::new();
-        for (num, _w, v) in decode(msg) {
+        for (num, _w, v, _value) in decode_borrowed(msg) {
             if num != 36 {
                 continue;
             }
-            for (en, _ew, ev) in decode(&v) {
+            for (en, _ew, ev, _value) in decode_borrowed(v) {
                 match en {
                     2 => {
-                        let f = parse_dpi_format(&ev);
+                        let f = parse_dpi_format(ev);
                         assert_ne!(f.bpp, 0, "unknown format {}", f.format);
                         a.set_geometry(f.width, f.height, f.bpp);
                     }
                     3 => {
-                        let r = parse_dpi_rows(&ev);
-                        out.extend(a.apply_rows(r.frame, r.y, r.rows, &r.pixels));
+                        let r = parse_dpi_rows(ev);
+                        out.extend(a.apply_rows(r.frame, r.y, r.rows, r.pixels));
                     }
                     _ => {}
                 }
@@ -1079,5 +1164,51 @@ mod tests {
         assert_eq!((f.streaming, f.format, f.bpp), (false, 0, 0));
         let r = parse_dpi_rows(&[]);
         assert_eq!((r.frame, r.y, r.rows, r.pixels.len()), (0, 0, 0, 0));
+    }
+    /// Phase 3 synthetic display benchmark: GUI-side DpiRows parse +
+    /// RGB565->RGBA convert + assemble + snapshot, 1280x800.
+    /// Run: cargo test --release bench_display -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_display_gui_decode() {
+        let (w, h) = (1280usize, 800usize);
+        // Pre-encode one full frame as 256KiB-band DpiRows messages.
+        let px = vec![0x5au8; w * h * 2];
+        let max_rows = 256 * 1024 / (w * 2);
+        let mut msgs: Vec<Vec<u8>> = Vec::new();
+        let mut y = 0;
+        while y < h {
+            let n = max_rows.min(h - y);
+            let mut r = field(1, 1);
+            r.extend(field(2, y as u64));
+            r.extend(field(3, n as u64));
+            r.extend(ld(4, &px[y * w * 2..(y + n) * w * 2]));
+            msgs.push(r);
+            y += n;
+        }
+        let mut a = FrameAssembler::new();
+        a.set_geometry(w, h, 2);
+        let t = std::time::Instant::now();
+        let mut published = 0usize;
+        for i in 0..300u64 {
+            for m in &msgs {
+                let rows = parse_dpi_rows(m);
+                published += a.apply_rows(i + 1, rows.y, rows.rows, rows.pixels).len();
+            }
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+        eprintln!("bench gui decode+convert+assemble full: {ms:.3} ms/frame, {:.1}% core @60fps, published {published}", ms * 6.0);
+        // Conversion alone.
+        let mut dst = vec![0u8; w * h * 4];
+        let t = std::time::Instant::now();
+        for _ in 0..300 {
+            rgb565_to_rgba(&px, &mut dst);
+            std::hint::black_box(&dst);
+        }
+        let ms = t.elapsed().as_secs_f64() * 1e3 / 300.0;
+        eprintln!(
+            "bench gui rgb565_to_rgba alone: {ms:.3} ms/frame, {:.1}% core @60fps",
+            ms * 6.0
+        );
     }
 }

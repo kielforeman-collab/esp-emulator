@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -53,6 +53,13 @@ deliberately, re-apply, and re-run the firmware checks below.
   `idle_skip_limit` lets sleeping cores skip to that deadline
   (`IDLE_CHUNK` 64 → 512). No guest-visible semantics change:
   interrupts land at their deadline, register reads are exact.
+
+- `0004-dsi-scanout-owned.patch` (3 files, +74/−15): Phase 3
+  display fast path (`docs/core-speed-phase3-report.md`). Owned
+  scanout: the DW-GDMA buffer becomes the frame allocation
+  (`split_off` chunking, surplus kept for the next frame),
+  `BoardModel::dsi_frame_owned` moves it to the board with no
+  copy; default forwards to `dsi_frame`. One new unit test.
 
 ## What is modelled, what is not
 

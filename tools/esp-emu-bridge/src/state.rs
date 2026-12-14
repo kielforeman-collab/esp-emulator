@@ -3,7 +3,7 @@
 use crate::frame::FrameTap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Copy)]
 pub enum TouchEvent {
@@ -27,7 +27,9 @@ pub enum DsiQueued {
         width: u32,
         height: u32,
         raw_type: u32,
-        pixels: Vec<u8>,
+        /// Arc-shared with the control-tcp tap: scanout bytes move
+        /// PSRAM -> queue with no copy (Phase 3).
+        pixels: Arc<[u8]>,
     },
 }
 
