@@ -114,6 +114,23 @@ deliberately, re-apply, and re-run the firmware checks below.
   16.5–16.7 s (1.20×), identical instruction/exception/frame counts
   (561,828,491 + 7,916,453 insns, 613 RGB frames).
 
+- `0009-xtensa-fpu-pie-mac16-jit.patch` (2 files): native x86_64
+  codegen for the Xtensa FPU (all 50 ops: arithmetic via SSE/FMA,
+  conversions with interpreter-identical saturation, compares,
+  conditional moves, Lsi/Ssi/Lsx/Ssx + post-increment forms), a PIE
+  subset (105 of 219 table encodings: logic/zero/move, 128/64-bit
+  and broadcast loads/stores, saturating arithmetic incl.
+  ld/st.incp variants, compares, zip/unzip, shifts), and MAC16
+  non-memory forms. CP0/CP3-disabled and TLB misses fall back to
+  the interpreter, which raises exactly as before; FCR/FSR remain
+  untouched, matching the interpreter. Differential tests cover
+  FPU edge values (NaN payloads, infinities, subnormals,
+  saturation bounds), all 219 PIE encodings x 5 SAR values, and
+  148 MAC16 forms. The GUI core-controls JIT toggle now passes
+  `XTENSA_JIT` alongside `RV32_JIT` (bridge spawn only). Diffed
+  against pristine + 0001-0008 and verified applying there
+  byte-for-byte.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):

@@ -57,7 +57,7 @@ binary as a child process; it does not touch the emulator core.
   session/console/stats drawers (closed by default), error /
   paused (held-input count) / core-died (exit status, restart,
   export log) banners, live stats sparklines (fps, frame ms,
-  core %), core controls (RV32 JIT on/off via `RV32_JIT`,
+  core %), core controls (JIT on/off via `RV32_JIT`/`XTENSA_JIT`,
   pacing + speed limit via bridge `--unpaced`/`--speed-limit`),
   console search + level filter + export + GUI log-level,
   session restore (theme, drawers, core controls, recents,
