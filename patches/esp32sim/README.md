@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -94,6 +94,25 @@ deliberately, re-apply, and re-run the firmware checks below.
   cycle/size guards, no-zero-fill scanout append + 2-buffer pool
   (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
   tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
+
+- `0008-xtensa-x86_64-jit.patch` (7 files, +1169/−11): ESP32-S3 Xtensa
+  LX7 x86_64 JIT (`xtensa-lx7/src/jit/x64.rs`, new), mirroring the
+  existing AArch64 backend's contract (same block layer, budget cut,
+  window-overflow pre-check, TLB probe, helper fallback) with a direct
+  byte emitter. Native: ALU/shifts/multiply/divide, extui/sext/clamps,
+  nsa/nsau, min/max, conditional moves, boolean ops, field-backed Rsr,
+  TLB-probed loads/stores (incl. L32e/S32e), branches, J/Jx, Call0/4/8/12
+  + Callx, Entry, Rotw, Movsp, Loop/Loopnez/Loopgtz, guarded Retw.
+  Interpreter fallback (honest): FPU arithmetic, PIE, MAC16, Wsr/Xsr/
+  Rur/Wur, system/trap ops, S32c1i, Lsi/Ssi. `XTENSA_JIT=0` disables
+  (mirrors `RV32_JIT`); the GUI core-controls toggle does not pass it
+  yet. New `xtensa-lx7/tests/jit_diff.rs` differential vs the
+  interpreter; existing JIT tests enabled on x86_64 Linux. Diffed
+  against pristine + 0001–0007 and verified applying there
+  byte-for-byte. CrowPanel firmware, VM, same binary 20 guest-seconds:
+  JIT 12.5–13.0 s wall (1.54–1.60× real-time) vs interpreter
+  16.5–16.7 s (1.20×), identical instruction/exception/frame counts
+  (561,828,491 + 7,916,453 insns, 613 RGB frames).
 
 ## What is modelled, what is not
 

@@ -1,0 +1,1242 @@
+diff -ruN s3jit-base/xtensa-lx7/src/block.rs s3jit-new/xtensa-lx7/src/block.rs
+--- a/xtensa-lx7/src/block.rs
++++ b/xtensa-lx7/src/block.rs
+@@ -158,7 +158,7 @@
+                      alias_hits: 0,
+                      #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
+                      profile_entry: 0,
+-                     code, jit_enabled: crate::jit::AVAILABLE, observed: false, compiled: 0, jit_instructions: 0 }
++                     code, jit_enabled: crate::jit::AVAILABLE && std::env::var_os("XTENSA_JIT").is_none_or(|v| v != "0"), observed: false, compiled: 0, jit_instructions: 0 }
+     }
+     pub fn flush(&mut self) {
+         for e in self.entries.iter_mut() { *e = Entry::EMPTY; }
+@@ -331,14 +331,14 @@
+ /// (review T1: speculative head recovery must not enter an exception for a PC it is not at).
+ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u32, u16)> {
+     let mut bytes = bus.fetch(pc0).ok()?;
+-    #[cfg(all(
+-        target_arch = "aarch64",
+-        any(target_os = "macos", target_os = "linux")
++    #[cfg(any(
++        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
++        all(target_arch = "x86_64", target_os = "linux")
+     ))]
+     let code_short = cpu.blocks.jit_active() && cpu.blocks.code.as_ref().unwrap().remaining() < crate::jit::MAX_BLOCK_CODE;
+-    #[cfg(not(all(
+-        target_arch = "aarch64",
+-        any(target_os = "macos", target_os = "linux")
++    #[cfg(not(any(
++        all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")),
++        all(target_arch = "x86_64", target_os = "linux")
+     )))]
+     let code_short = false;
+     if cpu.blocks.arena.len() + MAX_LEN > ARENA_MAX || code_short { cpu.blocks.flush(); }
+diff -ruN s3jit-base/xtensa-lx7/src/jit/mod.rs s3jit-new/xtensa-lx7/src/jit/mod.rs
+--- a/xtensa-lx7/src/jit/mod.rs
++++ b/xtensa-lx7/src/jit/mod.rs
+@@ -630,7 +630,11 @@
+     #[allow(dead_code)] fn _uses(_: Label, _: Trap) {}
+ }
+ 
+-#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))))]
++#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
++#[path = "x64.rs"]
++mod native;
++
++#[cfg(not(any(target_arch = "wasm32", all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux"))))]
+ mod native {
+     use crate::block::BlockInsn;
+     use crate::bus::Bus;
+diff -ruN s3jit-base/xtensa-lx7/src/jit/x64.rs s3jit-new/xtensa-lx7/src/jit/x64.rs
+--- a/xtensa-lx7/src/jit/x64.rs
++++ b/xtensa-lx7/src/jit/x64.rs
+@@ -0,0 +1,862 @@
++//! x86-64 Linux backend: the AArch64 module's structure and exit rules with a direct
++//! byte emitter (mirroring the RV32 x86-64 backend). Guest registers stay in `Cpu::ar`;
++//! native instructions load/compute/store through eax/edx, loads/stores probe the same
++//! software TLB and otherwise call the same helpers, and everything not implemented
++//! natively calls back into `exec_insn` (or `pie::exec`) through the helper table.
++//!
++//! Register plan (SysV, callee-saved across helper calls): rbx = &Cpu, r12 = &Bus,
++//! r13 = &Helpers, r14 = TLB entries, ebp = windowbase*4, r15d = instructions left.
++//! Budget and the write-version counters pointer live in stack slots. The entry
++//! argument is a byte offset from the body start, as on AArch64.
++#![allow(clippy::too_many_arguments)]
++
++use crate::block::BlockInsn;
++use crate::bus::{Bus, FastMem, TlbEntry, TLB_ENTRIES, TLB_INDEX_SHIFT, TLB_XOR_SHIFT, VPAGE_SHIFT};
++use crate::decode::Op;
++use crate::exec::{exec_insn, Trap};
++use crate::state::{exc, Cpu};
++use std::ffi::{c_int, c_void};
++use std::mem::offset_of;
++
++pub const AVAILABLE: bool = true;
++pub const NONE: u32 = u32::MAX;
++/// Most code one block can need, with slack; the cache is flushed when less is free.
++pub const MAX_BLOCK_CODE: usize = 32 * 1024;
++
++const EXIT_END: u32 = 0; const EXIT_LEFT: u32 = 1; const EXIT_TRAP: u32 = 2;
++const EXIT_CUT: u32 = 3; const EXIT_TRAP_PRE: u32 = 4;
++pub const CODE_END: u32 = EXIT_END; pub const CODE_LEFT: u32 = EXIT_LEFT;
++pub const CODE_TRAP: u32 = EXIT_TRAP; pub const CODE_CUT: u32 = EXIT_CUT;
++pub const CODE_TRAP_PRE: u32 = EXIT_TRAP_PRE;
++
++// ------------------------------------------------------------------ executable memory
++extern "C" {
++    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
++    fn munmap(addr: *mut c_void, len: usize) -> c_int;
++}
++
++pub struct CodeCache { base: *mut u8, size: usize, used: usize }
++// SAFETY: Moving the cache transfers ownership of its process-local mapping. Access to the
++// mapping remains synchronized through the cache.
++unsafe impl Send for CodeCache {}
++// SAFETY: Shared access cannot mutate the mapping, and generated code is published only while
++// the cache is exclusively borrowed.
++unsafe impl Sync for CodeCache {}
++impl Drop for CodeCache {
++    fn drop(&mut self) {
++        if !self.base.is_null() {
++            // SAFETY: base/size are the mapping this cache owns; nothing runs from it now.
++            unsafe { munmap(self.base as *mut c_void, self.size); }
++        }
++    }
++}
++
++impl CodeCache {
++    pub fn new(size: usize) -> Option<CodeCache> {
++        // SAFETY: A null address lets the operating system select the mapping; failure is
++        // checked before the pointer is stored. PROT_READ|WRITE|EXEC, PRIVATE|ANONYMOUS.
++        let p = unsafe { mmap(std::ptr::null_mut(), size, 7, 0x0002 | 0x0020, -1, 0) };
++        if p as isize == -1 || p.is_null() { return None; }
++        Some(CodeCache { base: p as *mut u8, size, used: 0 })
++    }
++    pub fn remaining(&self) -> usize { self.size - self.used }
++    pub fn used(&self) -> usize { self.used }
++    pub fn reset(&mut self) { self.used = 0; }
++    fn write(&mut self, code: &[u8]) -> Option<u32> {
++        if self.used + code.len() > self.size { return None; }
++        let off = self.used;
++        // SAFETY: bounds checked above; x86-64 icache is coherent with data writes, and
++        // nothing runs code from the range while it is written (exclusive borrow).
++        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.add(off), code.len()); }
++        self.used += code.len();
++        Some(off as u32)
++    }
++    /// Copy the executable address without retaining a reference to this cache.
++    /// Calling it requires the published-code and lifetime guarantees of `run`.
++    pub fn entry_point(&self, off: u32) -> *const u8 { self.base.wrapping_add(off as usize) }
++}
++
++// ------------------------------------------------------------------ helpers (same contract as AArch64)
++#[repr(C)]
++pub struct Helpers { read8: *const (), read16: *const (), read32: *const (), write8: *const (), write16: *const (), write32: *const (), exec: *const (), raise_mem: *const (), overflow: *const (), pie: *const () }
++const H_READ8: u8 = 0; const H_READ16: u8 = 8; const H_READ32: u8 = 16;
++const H_WRITE8: u8 = 24; const H_WRITE16: u8 = 32; const H_WRITE32: u8 = 40;
++const H_EXEC: u8 = 48; const H_RAISE_MEM: u8 = 56; const H_OVERFLOW: u8 = 64; const H_PIE: u8 = 72;
++
++macro_rules! read_helper {
++    ($name:ident, $f:ident) => {
++        extern "C" fn $name<B: Bus>(bus: *mut B, addr: u32, pc: u32) -> u64 {
++            // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
++            let bus = unsafe { &mut *bus };
++            bus.note_pc(pc);
++            match bus.$f(addr) { Ok(v) => v as u64 | (bus.block_break() as u64) << 33, Err(_) => 1 << 32 }
++        }
++    };
++}
++read_helper!(h_read8, read8);
++read_helper!(h_read16, read16);
++read_helper!(h_read32, read32);
++macro_rules! write_helper {
++    ($name:ident, $f:ident, $t:ty) => {
++        extern "C" fn $name<B: Bus>(bus: *mut B, addr: u32, v: u32, pc: u32) -> u32 {
++            // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
++            let bus = unsafe { &mut *bus };
++            bus.note_pc(pc);
++            match bus.$f(addr, v as $t) { Ok(()) => (bus.block_break() as u32) << 1, Err(_) => 1 }
++        }
++    };
++}
++write_helper!(h_write8, write8, u8);
++write_helper!(h_write16, write16, u16);
++write_helper!(h_write32, write32, u32);
++extern "C" fn h_exec<B: Bus>(cpu: *mut Cpu, bus: *mut B, insn: *const BlockInsn, pc: u32) -> u32 {
++    // SAFETY: exclusive pointers from `run`; instruction copied before borrowing Cpu.
++    let i = unsafe { *insn };
++    let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
++    cpu.pc = pc;
++    bus.note_pc(pc);
++    match exec_insn(cpu, bus, &i.insn) { Ok(()) => (bus.block_break() as u32) << 1, Err(t) => { cpu.jit_trap = Some(t); 1 } }
++}
++extern "C" fn h_pie<B: Bus>(cpu: *mut Cpu, bus: *mut B, insn: *const BlockInsn, pc: u32) -> u32 {
++    // SAFETY: as for h_exec.
++    let i = unsafe { *insn };
++    let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
++    cpu.pc = pc;
++    bus.note_pc(pc);
++    match crate::pie::exec(cpu, bus, &i.insn) {
++        Ok(()) => {
++            let mut next = pc.wrapping_add(i.insn.len as u32);
++            if next == cpu.lend && cpu.lcount != 0 {
++                cpu.lcount = cpu.lcount.wrapping_sub(1);
++                next = cpu.lbeg;
++            }
++            cpu.pc = next;
++            (bus.block_break() as u32) << 1
++        }
++        Err(t) => { cpu.jit_trap = Some(t); 1 }
++    }
++}
++extern "C" fn h_raise_mem(cpu: *mut Cpu, cause: u32, addr: u32, pc: u32) {
++    // SAFETY: exclusive CPU pointer from `run`.
++    let cpu = unsafe { &mut *cpu };
++    cpu.pc = pc;
++    let t = cpu.raise_mem(cause, addr);
++    cpu.jit_trap = Some(t);
++}
++extern "C" fn h_overflow(cpu: *mut Cpu, max_ar: u32, pc: u32) -> u32 {
++    // SAFETY: exclusive CPU pointer from `run`.
++    let cpu = unsafe { &mut *cpu };
++    cpu.pc = pc;
++    match cpu.check_overflow(max_ar as u8) { Some(t) => { cpu.jit_trap = Some(t); 1 } None => 0 }
++}
++
++impl Helpers {
++    pub const fn new<B: Bus>() -> Helpers {
++        Helpers {
++            read8: h_read8::<B> as *const (), read16: h_read16::<B> as *const (), read32: h_read32::<B> as *const (),
++            write8: h_write8::<B> as *const (), write16: h_write16::<B> as *const (), write32: h_write32::<B> as *const (),
++            exec: h_exec::<B> as *const (), raise_mem: h_raise_mem as *const (), overflow: h_overflow as *const (),
++            pie: h_pie::<B> as *const (),
++        }
++    }
++    pub fn shared<B: Bus>() -> &'static Helpers { &const { Helpers::new::<B>() } }
++}
++const _: () = {
++    assert!(std::mem::size_of::<Helpers>() == 80);
++    assert!(offset_of!(Helpers, exec) == H_EXEC as usize);
++    assert!(offset_of!(Helpers, pie) == H_PIE as usize);
++};
++
++// ------------------------------------------------------------------ emitter
++const CC_B: u8 = 2; const CC_AE: u8 = 3; const CC_E: u8 = 4; const CC_NE: u8 = 5;
++const CC_A: u8 = 7; const CC_S: u8 = 8; const CC_NS: u8 = 9; const CC_L: u8 = 12; const CC_GE: u8 = 13; const CC_LE: u8 = 14;
++
++
++#[derive(Clone, Copy)]
++struct Label(u32);
++struct E { c: Vec<u8>, labels: Vec<Option<usize>>, fix: Vec<(usize, Label)> }
++impl E {
++    fn new() -> E { E { c: Vec::with_capacity(8192), labels: Vec::new(), fix: Vec::new() } }
++    fn b(&mut self, bytes: &[u8]) { self.c.extend_from_slice(bytes); }
++    fn i32(&mut self, v: u32) { self.c.extend_from_slice(&v.to_le_bytes()); }
++    fn label(&mut self) -> Label { self.labels.push(None); Label(self.labels.len() as u32 - 1) }
++    fn bind(&mut self, l: Label) { self.labels[l.0 as usize] = Some(self.c.len()); }
++    fn jmp(&mut self, l: Label) { self.b(&[0xe9]); self.fix.push((self.c.len(), l)); self.i32(0); }
++    fn jcc(&mut self, cc: u8, l: Label) { self.b(&[0x0f, 0x80 | cc]); self.fix.push((self.c.len(), l)); self.i32(0); }
++    fn finish(mut self) -> Vec<u8> {
++        for (at, l) in self.fix {
++            let t = self.labels[l.0 as usize].expect("bound label");
++            let rel = t as i64 - (at as i64 + 4);
++            self.c[at..at + 4].copy_from_slice(&(rel as i32).to_le_bytes());
++        }
++        self.c
++    }
++}
++
++const OFF_PC: u32 = offset_of!(Cpu, pc) as u32;
++const OFF_AR: u32 = offset_of!(Cpu, ar) as u32;
++const OFF_WB: u32 = offset_of!(Cpu, windowbase) as u32;
++const OFF_WS: u32 = offset_of!(Cpu, windowstart) as u32;
++const OFF_PS: u32 = offset_of!(Cpu, ps) as u32;
++const OFF_SAR: u32 = offset_of!(Cpu, sar) as u32;
++const OFF_LBEG: u32 = offset_of!(Cpu, lbeg) as u32;
++const OFF_LEND: u32 = offset_of!(Cpu, lend) as u32;
++const OFF_LCOUNT: u32 = offset_of!(Cpu, lcount) as u32;
++const OFF_BR: u32 = offset_of!(Cpu, br) as u32;
++const TLB_LO: u32 = offset_of!(TlbEntry, lo) as u32;
++const TLB_HI: u32 = offset_of!(TlbEntry, hi) as u32;
++const TLB_BASE: u32 = offset_of!(TlbEntry, base) as u32;
++const TLB_VBASE: u32 = offset_of!(TlbEntry, vbase) as u32;
++const TLB_WRITABLE: u32 = offset_of!(TlbEntry, writable) as u32;
++const _: () = {
++    assert!(TLB_ENTRIES == 512 && TLB_INDEX_SHIFT == 16 && TLB_XOR_SHIFT == 24 && VPAGE_SHIFT == 8);
++    assert!(std::mem::size_of::<TlbEntry>() == 32);
++    assert!(TLB_WRITABLE < 128);
++};
++
++/// Guest AR[n] -> eax (dst 0) or edx (dst 2); clobbers ecx.
++fn ld_ar(e: &mut E, dst: u8, n: u8) {
++    e.b(&[0x89, 0xe9]);                                   // mov ecx, ebp
++    if n != 0 { e.b(&[0x83, 0xc1, n]); }                  // add ecx, n
++    e.b(&[0x83, 0xe1, 63]);                               // and ecx, 63
++    e.b(&[0x8b, 0x84 | (dst << 3), 0x8b]); e.i32(OFF_AR); // mov dst, [rbx+rcx+ar]
++}
++/// eax (src 0) or edx (src 2) -> guest AR[n]; clobbers ecx.
++fn st_ar(e: &mut E, n: u8, src: u8) {
++    e.b(&[0x89, 0xe9]);
++    if n != 0 { e.b(&[0x83, 0xc1, n]); }
++    e.b(&[0x83, 0xe1, 63]);
++    e.b(&[0x89, 0x84 | (src << 3), 0x8b]); e.i32(OFF_AR);
++}
++fn ld_field(e: &mut E, off: u32) { e.b(&[0x8b, 0x83]); e.i32(off); }        // mov eax, [rbx+off]
++fn st_field(e: &mut E, off: u32) { e.b(&[0x89, 0x83]); e.i32(off); }        // mov [rbx+off], eax
++fn mov_eax(e: &mut E, v: u32) { e.b(&[0xb8]); e.i32(v); }
++fn call_helper(e: &mut E, off: u8) { e.b(&[0x49, 0x8b, 0x45, off, 0xff, 0xd0]); }
++fn reload_wb(e: &mut E) { e.b(&[0x8b, 0xab]); e.i32(OFF_WB); e.b(&[0xc1, 0xe5, 2]); } // mov ebp,[rbx+wb]; shl ebp,2
++
++/// Probe the software TLB for `size` bytes at esi. Hit: r9 = &entry, r10 = host base,
++/// edx = offset within it. Miss: jump `slow`. esi (the address) is preserved.
++fn tlb_probe(e: &mut E, size: u32, slow: Label) {
++    e.b(&[0x89, 0xf0, 0xc1, 0xe8, TLB_INDEX_SHIFT as u8]);   // mov eax, esi; shr eax, 16
++    e.b(&[0x89, 0xf1, 0xc1, 0xe9, TLB_XOR_SHIFT as u8]);     // mov ecx, esi; shr ecx, 24
++    e.b(&[0x31, 0xc8, 0x25]); e.i32((TLB_ENTRIES - 1) as u32); // xor eax, ecx; and eax, 511
++    e.b(&[0xc1, 0xe0, 5]);                                   // shl eax, 5 (entry = 32 bytes)
++    e.b(&[0x4d, 0x8d, 0x0c, 0x06]);                          // lea r9, [r14+rax]
++    e.b(&[0x41, 0x3b, 0x71, TLB_LO as u8]); e.jcc(CC_B, slow);   // cmp esi, [r9+lo]; jb slow
++    e.b(&[0x41, 0x3b, 0x71, TLB_HI as u8]); e.jcc(CC_AE, slow);  // cmp esi, [r9+hi]; jae slow
++    e.b(&[0x41, 0x8b, 0x41, TLB_HI as u8, 0x29, 0xf0]);      // mov eax, [r9+hi]; sub eax, esi
++    e.b(&[0x83, 0xf8, size as u8]); e.jcc(CC_B, slow);       // cmp eax, size; jb slow
++    e.b(&[0x89, 0xf2, 0x41, 0x2b, 0x51, TLB_LO as u8]);      // mov edx, esi; sub edx, [r9+lo]
++    e.b(&[0x4d, 0x8b, 0x51, TLB_BASE as u8]);                // mov r10, [r9+base]
++}
++
++/// The interpreter fallback for one instruction, with the AArch64 tail: trap leaves,
++/// a moved pc or a bus-break request leaves, otherwise execution continues in-block
++/// (the interpreter already applied the loop back-edge). Flag lands in r10d.
++fn emit_fallback(e: &mut E, insn: *const BlockInsn, pc: u32, next: u32, pie: bool, exit_trap: Label, exit_left: Label) {
++    e.b(&[0x48, 0x89, 0xdf]);                                // mov rdi, rbx
++    e.b(&[0x4c, 0x89, 0xe6]);                                // mov rsi, r12
++    e.b(&[0x48, 0xba]); e.c.extend_from_slice(&(insn as u64).to_le_bytes()); // mov rdx, insn
++    e.b(&[0xb9]); e.i32(pc);                                 // mov ecx, pc
++    call_helper(e, if pie { H_PIE } else { H_EXEC });
++    e.b(&[0xa8, 1]); e.jcc(CC_NE, exit_trap);                // test al, 1; jne trap
++    e.b(&[0x44, 0x0f, 0xb6, 0xd0, 0x41, 0xc1, 0xea, 1]);     // movzx r10d, al; shr r10d, 1
++    reload_wb(e);
++    e.b(&[0x81, 0xbb]); e.i32(OFF_PC); e.i32(next);          // cmp [rbx+pc], next
++    e.jcc(CC_NE, exit_left);
++    e.b(&[0x45, 0x85, 0xd2]); e.jcc(CC_NE, exit_left);       // test r10d, r10d; jne left
++}
++
++/// Field-backed Rsr numbers answered natively (exact mid-block: they change only via
++/// instructions that end the block or traps). CCOUNT/INTERRUPT/ICOUNT/CCOMPARE stay
++/// with the interpreter, as do unknown numbers (which trap there).
++fn rsr_offset(n: u32) -> Option<u32> {
++    use crate::state::sr;
++    Some(match n {
++        sr::LBEG => OFF_LBEG, sr::LEND => OFF_LEND, sr::LCOUNT => OFF_LCOUNT,
++        sr::SAR => OFF_SAR, sr::BR => OFF_BR,
++        sr::SCOMPARE1 => offset_of!(Cpu, scompare1) as u32,
++        sr::ACCLO => offset_of!(Cpu, acclo) as u32, sr::ACCHI => offset_of!(Cpu, acchi) as u32,
++        32..=35 => offset_of!(Cpu, m) as u32 + 4 * (n - 32),
++        sr::WINDOWBASE => OFF_WB, sr::WINDOWSTART => OFF_WS,
++        sr::IBREAKENABLE => offset_of!(Cpu, ibreakenable) as u32,
++        sr::MEMCTL => offset_of!(Cpu, memctl) as u32,
++        sr::ATOMCTL => offset_of!(Cpu, atomctl) as u32,
++        sr::DDR => offset_of!(Cpu, ddr) as u32,
++        128 | 129 => offset_of!(Cpu, ibreaka) as u32 + 4 * (n - 128),
++        144 | 145 => offset_of!(Cpu, dbreaka) as u32 + 4 * (n - 144),
++        160 | 161 => offset_of!(Cpu, dbreakc) as u32 + 4 * (n - 160),
++        sr::CONFIGID0 => offset_of!(Cpu, configid) as u32,
++        sr::CONFIGID1 => offset_of!(Cpu, configid) as u32 + 4,
++        177..=183 => offset_of!(Cpu, epc) as u32 + 4 * (n - 176),
++        sr::DEPC => offset_of!(Cpu, depc) as u32,
++        194..=199 => offset_of!(Cpu, eps) as u32 + 4 * (n - 192),
++        209..=215 => offset_of!(Cpu, excsave) as u32 + 4 * (n - 208),
++        sr::CPENABLE => offset_of!(Cpu, cpenable) as u32,
++        sr::INTENABLE => offset_of!(Cpu, intenable) as u32,
++        sr::PS => OFF_PS, sr::VECBASE => offset_of!(Cpu, vecbase) as u32,
++        sr::EXCCAUSE => offset_of!(Cpu, exccause) as u32,
++        sr::DEBUGCAUSE => offset_of!(Cpu, debugcause) as u32,
++        sr::PRID => offset_of!(Cpu, prid) as u32,
++        sr::ICOUNTLEVEL => offset_of!(Cpu, icountlevel) as u32,
++        sr::EXCVADDR => offset_of!(Cpu, excvaddr) as u32,
++        244..=247 => offset_of!(Cpu, misc) as u32 + 4 * (n - 244),
++        _ => return None,
++    })
++}
++
++type Stub = Box<dyn FnOnce(&mut E)>;
++
++/// Compile one block. Fills `insns[i].off` with each instruction's byte offset from the
++/// body start (the entry-point argument of `run`) and returns the code's cache offset.
++pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool) -> Option<u32> {
++    if cc.remaining() < MAX_BLOCK_CODE { return None; }
++    let mut e = E::new();
++    let (exit, exit_trap, exit_trap_pre, exit_left, left_eax, cut_eax, loop_shared, body) =
++        (e.label(), e.label(), e.label(), e.label(), e.label(), e.label(), e.label(), e.label());
++    // prologue: push rbx, rbp, r12-r15; sub rsp, 40 (rsp % 16 == 0 at helper calls)
++    e.b(&[0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xec, 40]);
++    e.b(&[0x48, 0x89, 0xfb]);                                // mov rbx, rdi (cpu)
++    e.b(&[0x49, 0x89, 0xf4]);                                // mov r12, rsi (bus)
++    e.b(&[0x49, 0x89, 0xd5]);                                // mov r13, rdx (helpers)
++    e.b(&[0x41, 0x89, 0xcf]);                                // mov r15d, ecx (left)
++    e.b(&[0x89, 0x4c, 0x24, 0]);                             // mov [rsp], ecx (budget)
++    e.b(&[0x4d, 0x89, 0xce]);                                // mov r14, r9 (tlb)
++    e.b(&[0x48, 0x8b, 0x44, 0x24, 96]);                      // mov rax, [rsp+96] (page_ver, 7th arg)
++    e.b(&[0x48, 0x89, 0x44, 0x24, 8]);                       // mov [rsp+8], rax
++    reload_wb(&mut e);
++    e.b(&[0x45, 0x89, 0xc0]);                                // mov r8d, r8d (zero-extend entry)
++    e.b(&[0x48, 0x8d, 0x05]); e.fix.push((e.c.len(), body)); e.i32(0); // lea rax, [rip+body]
++    e.b(&[0x4c, 0x01, 0xc0, 0xff, 0xe0]);                    // add rax, r8; jmp rax
++    e.bind(body);
++    let body_at = e.c.len();
++    let mut stubs: Vec<Stub> = Vec::new();
++    let mut checked_w: u32 = 0;
++    let (mut pc, last_ix) = (pc0, insns.len().saturating_sub(1));
++
++    for (ix, block_insn) in insns.iter_mut().enumerate() {
++        let i = block_insn.insn;
++        let max_ar = block_insn.max_ar;
++        let next = pc.wrapping_add(i.len as u32);
++        block_insn.off = (e.c.len() - body_at) as u32;
++        // budget: cut before this instruction if none left
++        e.b(&[0x45, 0x85, 0xff]);                            // test r15d, r15d
++        let cut = e.label(); e.jcc(CC_E, cut);
++        stubs.push(Box::new(move |e: &mut E| { e.bind(cut); mov_eax(e, pc); e.jmp(cut_eax); }));
++        // window overflow pre-check (exact decision in the helper), once per frame count
++        if max_ar >= 4 && (max_ar / 4) as u32 > checked_w {
++            let w = (max_ar / 4) as u32;
++            checked_w = w;
++            let (ovf, back) = (e.label(), e.label());
++            ld_field(&mut e, OFF_WS);
++            e.b(&[0x89, 0xc2, 0xc1, 0xe2, 16, 0x09, 0xd0]);  // mov edx,eax; shl edx,16; or eax,edx
++            e.b(&[0x89, 0xe9, 0x83, 0xc1, 4, 0xc1, 0xe9, 2]); // mov ecx,ebp; add ecx,4; shr ecx,2
++            e.b(&[0xd3, 0xe8]);                              // shr eax, cl
++            e.b(&[0x83, 0xe0, ((1u32 << w) - 1) as u8]);     // and eax, (1<<w)-1: next w windows
++            e.jcc(CC_NE, ovf);
++            e.bind(back);
++            let mar = max_ar as u32;
++            stubs.push(Box::new(move |e: &mut E| {
++                e.bind(ovf);
++                e.b(&[0x48, 0x89, 0xdf]);                    // mov rdi, rbx
++                e.b(&[0xbe]); e.i32(mar);                    // mov esi, max_ar
++                e.b(&[0xba]); e.i32(pc);                     // mov edx, pc
++                call_helper(e, H_OVERFLOW);
++                e.b(&[0x85, 0xc0]); e.jcc(CC_NE, exit_trap_pre);
++                e.jmp(back);
++            }));
++        }
++        e.b(&[0x41, 0xff, 0xcf]);                            // dec r15d
++
++        let (r, s, t, imm, imm2) = (i.r, i.s, i.t, i.imm, i.imm2);
++        let immu = imm as u32;
++        let mut flag = false;                                // r10d = bus wants the block to end
++        let mut fell_through = true;
++        use Op::*;
++        match i.op {
++            Nop | NopN | Isync | Rsync | Esync | Dsync | Excw | Memw | Extw
++            | Dpfr | Dpfw | Dpfro | Dpfwo | Dhwb | Dhwbi | Dhi | Dii | Ipf | Ihi | Iii | Ipfl | Ihu | Iiu | Dpfl | Dhu | Diu
++            | Ritlb0 | Ritlb1 | Rdtlb0 | Rdtlb1 => { if matches!(i.op, Ritlb0 | Ritlb1 | Rdtlb0 | Rdtlb1) { e.b(&[0x31, 0xc0]); st_ar(&mut e, t, 0); } }
++            Movi => { mov_eax(&mut e, immu); st_ar(&mut e, t, 0); }
++            MoviN => { mov_eax(&mut e, immu); st_ar(&mut e, s, 0); }
++            Mov | MovN => { ld_ar(&mut e, 0, s); st_ar(&mut e, t, 0); }
++            Add | AddN => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x01, 0xd0]); st_ar(&mut e, r, 0); }
++            Sub => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x29, 0xd0]); st_ar(&mut e, r, 0); }
++            Addi | Addmi => { ld_ar(&mut e, 0, s); e.b(&[0x05]); e.i32(immu); st_ar(&mut e, t, 0); }
++            AddiN => { ld_ar(&mut e, 0, s); e.b(&[0x05]); e.i32(immu); st_ar(&mut e, r, 0); }
++            Addx2 | Addx4 | Addx8 => {
++                let sib = match i.op { Addx2 => 0x42, Addx4 => 0x82, _ => 0xc2 };
++                ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x8d, 0x04, sib]); st_ar(&mut e, r, 0);
++            }
++            Subx2 | Subx4 | Subx8 => {
++                let sh = match i.op { Subx2 => 1, Subx4 => 2, _ => 3 };
++                ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0xc1, 0xe0, sh, 0x29, 0xd0]); st_ar(&mut e, r, 0);
++            }
++            And => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x21, 0xd0]); st_ar(&mut e, r, 0); }
++            Or => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x09, 0xd0]); st_ar(&mut e, r, 0); }
++            Xor => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x31, 0xd0]); st_ar(&mut e, r, 0); }
++            Neg => { ld_ar(&mut e, 0, t); e.b(&[0xf7, 0xd8]); st_ar(&mut e, r, 0); }
++            Abs => { ld_ar(&mut e, 0, t); e.b(&[0x89, 0xc2, 0xc1, 0xfa, 31, 0x31, 0xd0, 0x29, 0xd0]); st_ar(&mut e, r, 0); }
++            Extui => {
++                ld_ar(&mut e, 0, t);
++                let (sh, w) = (immu & 31, imm2 as u32);
++                if sh != 0 { e.b(&[0xc1, 0xe8, sh as u8]); }
++                if sh + w < 32 { e.b(&[0x25]); e.i32((1u32 << w) - 1); }
++                st_ar(&mut e, r, 0);
++            }
++            Sext => { ld_ar(&mut e, 0, s); let sh = (31 - immu) as u8; e.b(&[0xc1, 0xe0, sh, 0xc1, 0xf8, sh]); st_ar(&mut e, r, 0); }
++            Clamps => {
++                let (lo, hi) = (-(1i32 << imm), (1i32 << imm) - 1);
++                ld_ar(&mut e, 0, s);
++                e.b(&[0x3d]); e.i32(hi as u32); e.b(&[0xba]); e.i32(hi as u32); e.b(&[0x0f, 0x4f, 0xc2]); // cmp eax,hi; mov edx,hi; cmovg eax,edx
++                e.b(&[0x3d]); e.i32(lo as u32); e.b(&[0xba]); e.i32(lo as u32); e.b(&[0x0f, 0x4c, 0xc2]); // cmp eax,lo; mov edx,lo; cmovl eax,edx
++                st_ar(&mut e, r, 0);
++            }
++            Slli => { ld_ar(&mut e, 0, s); e.b(&[0xc1, 0xe0, (immu & 31) as u8]); st_ar(&mut e, r, 0); }
++            Srai => { ld_ar(&mut e, 0, t); e.b(&[0xc1, 0xf8, (immu & 31) as u8]); st_ar(&mut e, r, 0); }
++            Srli => { ld_ar(&mut e, 0, t); e.b(&[0xc1, 0xe8, (immu & 31) as u8]); st_ar(&mut e, r, 0); }
++            Ssr => { ld_ar(&mut e, 0, s); e.b(&[0x83, 0xe0, 31]); st_field(&mut e, OFF_SAR); }
++            Ssl => { ld_ar(&mut e, 0, s); e.b(&[0x83, 0xe0, 31, 0xba, 32, 0, 0, 0, 0x29, 0xc2, 0x89, 0x93]); e.i32(OFF_SAR); }
++            Ssa8l => { ld_ar(&mut e, 0, s); e.b(&[0x83, 0xe0, 3, 0xc1, 0xe0, 3]); st_field(&mut e, OFF_SAR); }
++            Ssa8b => { ld_ar(&mut e, 0, s); e.b(&[0x83, 0xe0, 3, 0xc1, 0xe0, 3, 0xba, 32, 0, 0, 0, 0x29, 0xc2, 0x89, 0x93]); e.i32(OFF_SAR); }
++            Ssai => { e.b(&[0xc7, 0x83]); e.i32(OFF_SAR); e.i32(immu & 31); }
++            Sll => {
++                ld_ar(&mut e, 0, s);
++                e.b(&[0xb9, 32, 0, 0, 0, 0x2b, 0x8b]); e.i32(OFF_SAR); // mov ecx,32; sub ecx,[sar]
++                let (zero, done) = (e.label(), e.label());
++                e.b(&[0x83, 0xf9, 32]); e.jcc(CC_AE, zero);
++                e.b(&[0xd3, 0xe0]); e.jmp(done);
++                e.bind(zero); e.b(&[0x31, 0xc0]); e.bind(done);
++                st_ar(&mut e, r, 0);
++            }
++            Srl | Sra => {
++                ld_ar(&mut e, 0, t);
++                e.b(&[0x8b, 0x8b]); e.i32(OFF_SAR);          // mov ecx, [sar]
++                let (big, done) = (e.label(), e.label());
++                e.b(&[0x83, 0xf9, 32]); e.jcc(CC_AE, big);
++                e.b(&[0xd3, if i.op == Srl { 0xe8 } else { 0xf8 }]); e.jmp(done);
++                e.bind(big);
++                if i.op == Srl { e.b(&[0x31, 0xc0]); } else { e.b(&[0xc1, 0xf8, 31]); }
++                e.bind(done);
++                st_ar(&mut e, r, 0);
++            }
++            Src => {
++                ld_ar(&mut e, 0, s); e.b(&[0x48, 0xc1, 0xe0, 32]); // shl rax, 32
++                ld_ar(&mut e, 2, t); e.b(&[0x48, 0x09, 0xd0]);    // or rax, rdx
++                e.b(&[0x8b, 0x8b]); e.i32(OFF_SAR);
++                e.b(&[0x48, 0xd3, 0xe8]);                         // shr rax, cl
++                st_ar(&mut e, r, 0);
++            }
++            Nsau | Nsa => {
++                ld_ar(&mut e, 0, s);
++                if i.op == Nsa {
++                    // v ^ (v >> 31), then clz - 1; 0 and -1 both give 31 via the zero path
++                    e.b(&[0x89, 0xc2, 0xc1, 0xfa, 31, 0x31, 0xd0]);
++                }
++                let (nz, done) = (e.label(), e.label());
++                e.b(&[0x85, 0xc0]); e.jcc(CC_NE, nz);
++                mov_eax(&mut e, if i.op == Nsau { 32 } else { 31 }); e.jmp(done);
++                e.bind(nz);
++                e.b(&[0x0f, 0xbd, 0xc0, 0x83, 0xf0, 31]);    // bsr eax,eax; xor eax,31
++                if i.op == Nsa { e.b(&[0x83, 0xe8, 1]); }
++                e.bind(done);
++                st_ar(&mut e, t, 0);
++            }
++            Min | Max | Minu | Maxu => {
++                ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x39, 0xd0]);
++                let cc = match i.op { Min => 0x4f, Max => 0x4c, Minu => 0x47, _ => 0x42 };
++                e.b(&[0x0f, cc, 0xc2]); st_ar(&mut e, r, 0);
++            }
++            Moveqz | Movnez | Movltz | Movgez => {
++                let skip = e.label();
++                ld_ar(&mut e, 2, t); e.b(&[0x85, 0xd2]);
++                e.jcc(match i.op { Moveqz => CC_NE, Movnez => CC_E, Movltz => CC_NS, _ => CC_S }, skip);
++                ld_ar(&mut e, 0, s); st_ar(&mut e, r, 0); e.bind(skip);
++            }
++            Movf | Movt => {
++                let skip = e.label();
++                ld_field(&mut e, OFF_BR);
++                e.b(&[0x0f, 0xba, 0xe0, t]);
++                e.jcc(if i.op == Movf { CC_B } else { CC_AE }, skip);
++                ld_ar(&mut e, 0, s); st_ar(&mut e, r, 0); e.bind(skip);
++            }
++            Mull => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x0f, 0xaf, 0xc2]); st_ar(&mut e, r, 0); }
++            Muluh => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0xf7, 0xe2, 0x89, 0xd0]); st_ar(&mut e, r, 0); }
++            Mulsh => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0xf7, 0xea, 0x89, 0xd0]); st_ar(&mut e, r, 0); }
++            Mul16u => { ld_ar(&mut e, 0, s); e.b(&[0x0f, 0xb7, 0xc0]); ld_ar(&mut e, 2, t); e.b(&[0x0f, 0xb7, 0xd2, 0x0f, 0xaf, 0xc2]); st_ar(&mut e, r, 0); }
++            Mul16s => { ld_ar(&mut e, 0, s); e.b(&[0x0f, 0xbf, 0xc0]); ld_ar(&mut e, 2, t); e.b(&[0x0f, 0xbf, 0xd2, 0x0f, 0xaf, 0xc2]); st_ar(&mut e, r, 0); }
++            Quou | Quos | Remu | Rems => {
++                // Zero divisor takes the interpreter (raises DivideByZero); i32::MIN / -1
++                // is guarded inline, matching wrapping_div / wrapping_rem.
++                let (slow, done) = (e.label(), e.label());
++                ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t);
++                e.b(&[0x85, 0xd2]); e.jcc(CC_E, slow);
++                if matches!(i.op, Quos | Rems) {
++                    let ok = e.label();
++                    e.b(&[0x3d]); e.i32(0x8000_0000); e.jcc(CC_NE, ok);
++                    e.b(&[0x83, 0xfa, 0xff]); e.jcc(CC_NE, ok);
++                    if i.op == Rems { e.b(&[0x31, 0xc0]); }
++                    e.jmp(done);
++                    e.bind(ok);
++                    e.b(&[0x89, 0xd1, 0x99, 0xf7, 0xf9]);    // mov ecx,edx; cdq; idiv ecx
++                } else {
++                    e.b(&[0x89, 0xd1, 0x31, 0xd2, 0xf7, 0xf1]); // mov ecx,edx; xor edx,edx; div ecx
++                }
++                if matches!(i.op, Remu | Rems) { e.b(&[0x89, 0xd0]); }
++                e.bind(done);
++                st_ar(&mut e, r, 0);
++                let insn = &raw const *block_insn;
++                stubs.push(Box::new(move |e: &mut E| {
++                    e.bind(slow);
++                    emit_fallback(e, insn, pc, next, false, exit_trap, exit_left);
++                    // fallback continued only if pc == next; leave with that pc
++                    mov_eax(e, next); e.jmp(left_eax);
++                }));
++            }
++            Salt | Saltu => {
++                ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x39, 0xd0]);
++                e.b(&[0x0f, if i.op == Salt { 0x9c } else { 0x92 }, 0xc0, 0x0f, 0xb6, 0xc0]);
++                st_ar(&mut e, r, 0);
++            }
++            Andb | Andbc | Orb | Orbc | Xorb => {
++                ld_field(&mut e, OFF_BR);
++                e.b(&[0x89, 0xc2]);                          // mov edx, eax
++                e.b(&[0xc1, 0xe8, s, 0x83, 0xe0, 1]);        // shr eax, s; and eax, 1
++                e.b(&[0xc1, 0xea, t, 0x83, 0xe2, 1]);        // shr edx, t; and edx, 1
++                match i.op {
++                    Andb => e.b(&[0x21, 0xd0]),
++                    Andbc => e.b(&[0xf7, 0xd2, 0x21, 0xd0]),
++                    Orb => e.b(&[0x09, 0xd0]),
++                    Orbc => e.b(&[0xf7, 0xd2, 0x09, 0xd0]),
++                    _ => e.b(&[0x31, 0xd0]),
++                }
++                e.b(&[0x83, 0xe0, 1, 0xc1, 0xe0, r]);        // and eax,1; shl eax, r
++                e.b(&[0xba]); e.i32(!(1u32 << r));           // mov edx, ~bit
++                e.b(&[0x21, 0x93]); e.i32(OFF_BR);           // and [br], edx
++                e.b(&[0x09, 0x83]); e.i32(OFF_BR);           // or [br], eax
++            }
++            Any4 | All4 | Any8 | All8 => {
++                let (shift, mask) = match i.op { Any4 | All4 => (s & 12, 0xfu32), _ => (s & 8, 0xff) };
++                ld_field(&mut e, OFF_BR);
++                if shift != 0 { e.b(&[0xc1, 0xe8, shift]); }
++                e.b(&[0x25]); e.i32(mask);
++                e.b(&[0x3d]); e.i32(if matches!(i.op, Any4 | Any8) { 0 } else { mask });
++                e.b(&[0x0f, if matches!(i.op, Any4 | Any8) { 0x95 } else { 0x94 }, 0xc0, 0x0f, 0xb6, 0xc0]);
++                e.b(&[0xc1, 0xe0, t]);
++                e.b(&[0xba]); e.i32(!(1u32 << t));
++                e.b(&[0x21, 0x93]); e.i32(OFF_BR);
++                e.b(&[0x09, 0x83]); e.i32(OFF_BR);
++            }
++            Rsr if rsr_offset(immu).is_some() => { ld_field(&mut e, rsr_offset(immu).unwrap()); st_ar(&mut e, t, 0); }
++
++            // ---- loads and stores
++            L8ui | L16ui | L16si | L32i | L32iN | L32ai | L32r | L32e => {
++                let (h, size) = match i.op { L8ui => (H_READ8, 1), L16ui | L16si => (H_READ16, 2), _ => (H_READ32, 4) };
++                if i.op == L32r { e.b(&[0xbe]); e.i32(immu); }          // mov esi, addr
++                else { ld_ar(&mut e, 0, s); e.b(&[0x8d, 0xb0]); e.i32(immu); } // lea esi, [rax+imm]
++                let (slow, done) = (e.label(), e.label());
++                if fast {
++                    tlb_probe(&mut e, size, slow);
++                    match i.op {
++                        L8ui => e.b(&[0x42, 0x0f, 0xb6, 0x04, 0x12]),
++                        L16ui => e.b(&[0x42, 0x0f, 0xb7, 0x04, 0x12]),
++                        L16si => e.b(&[0x42, 0x0f, 0xbf, 0x04, 0x12]),
++                        _ => e.b(&[0x42, 0x8b, 0x04, 0x12]),
++                    }
++                    st_ar(&mut e, t, 0);
++                    e.b(&[0x45, 0x31, 0xd2]);                // xor r10d, r10d (no bus break)
++                    e.jmp(done);
++                } else { e.jmp(slow); }
++                flag = true;
++                let op = i.op;
++                stubs.push(Box::new(move |e: &mut E| {
++                    e.bind(slow);
++                    e.b(&[0x4c, 0x89, 0xe7]);                // mov rdi, r12
++                    e.b(&[0xba]); e.i32(pc);                 // mov edx, pc (esi = addr)
++                    call_helper(e, h);
++                    let fault = e.label();
++                    e.b(&[0x48, 0x0f, 0xba, 0xe0, 32]); e.jcc(CC_B, fault); // bt rax,32; jc fault
++                    e.b(&[0x49, 0x89, 0xc2, 0x49, 0xc1, 0xea, 33]);        // mov r10,rax; shr r10,33
++                    if op == Op::L16si { e.b(&[0x0f, 0xbf, 0xc0]); }
++                    st_ar(e, t, 0);
++                    e.jmp(done);
++                    e.bind(fault);
++                    // recompute the address: the helper may have clobbered esi
++                    if op == Op::L32r { e.b(&[0xba]); e.i32(immu); }
++                    else { ld_ar(e, 0, s); e.b(&[0x8d, 0x90]); e.i32(immu); } // lea edx, [rax+imm]
++                    e.b(&[0x48, 0x89, 0xdf, 0xbe]); e.i32(exc::LOAD_PROHIBITED);
++                    e.b(&[0xb9]); e.i32(pc);
++                    call_helper(e, H_RAISE_MEM);
++                    e.jmp(exit_trap);
++                }));
++                e.bind(done);
++            }
++            S8i | S16i | S32i | S32iN | S32ri | S32e | S32nb => {
++                let (h, size) = match i.op { S8i => (H_WRITE8, 1), S16i => (H_WRITE16, 2), _ => (H_WRITE32, 4) };
++                ld_ar(&mut e, 0, s); e.b(&[0x8d, 0xb0]); e.i32(immu);   // lea esi, [rax+imm]
++                ld_ar(&mut e, 2, t); e.b(&[0x41, 0x89, 0xd0]);          // mov r8d, edx (value)
++                let (slow, done) = (e.label(), e.label());
++                if fast {
++                    tlb_probe(&mut e, size, slow);
++                    e.b(&[0x66, 0x41, 0x83, 0x79, TLB_WRITABLE as u8, 0]); e.jcc(CC_E, slow);
++                    // one page only, not its first three bytes (straddling instruction)
++                    e.b(&[0x89, 0xd0, 0x25]); e.i32((1 << VPAGE_SHIFT) - 1);
++                    e.b(&[0x83, 0xe8, emu_core::bus::PREV_PAGE_BYTES as u8]);
++                    e.b(&[0x3d]); e.i32((1 << VPAGE_SHIFT) - emu_core::bus::PREV_PAGE_BYTES - size);
++                    e.jcc(CC_A, slow);                       // ja slow (unsigned)
++                    match i.op {
++                        S8i => e.b(&[0x45, 0x88, 0x04, 0x12]),
++                        S16i => e.b(&[0x66, 0x45, 0x89, 0x04, 0x12]),
++                        _ => e.b(&[0x45, 0x89, 0x04, 0x12]),
++                    }
++                    // bump the write version of the page
++                    e.b(&[0x41, 0x8b, 0x41, TLB_VBASE as u8]);       // mov eax, [r9+vbase]
++                    e.b(&[0x89, 0xd1, 0xc1, 0xe9, VPAGE_SHIFT as u8, 0x01, 0xc8]); // mov ecx,edx; shr ecx,8; add eax,ecx
++                    e.b(&[0x48, 0x8b, 0x4c, 0x24, 8]);               // mov rcx, [rsp+8] (page_ver)
++                    e.b(&[0xff, 0x04, 0x81]);                        // inc dword [rcx+rax*4]
++                    e.b(&[0x45, 0x31, 0xd2]);
++                    e.jmp(done);
++                } else { e.jmp(slow); }
++                flag = true;
++                stubs.push(Box::new(move |e: &mut E| {
++                    e.bind(slow);
++                    e.b(&[0x4c, 0x89, 0xe7]);                // mov rdi, r12
++                    e.b(&[0x44, 0x89, 0xc2]);                // mov edx, r8d (value; esi = addr)
++                    e.b(&[0xb9]); e.i32(pc);                 // mov ecx, pc
++                    call_helper(e, h);
++                    let fault = e.label();
++                    e.b(&[0xa8, 1]); e.jcc(CC_NE, fault);
++                    e.b(&[0x44, 0x0f, 0xb6, 0xd0, 0x41, 0xc1, 0xea, 1]);
++                    e.jmp(done);
++                    e.bind(fault);
++                    ld_ar(e, 0, s); e.b(&[0x8d, 0x90]); e.i32(immu);
++                    e.b(&[0x48, 0x89, 0xdf, 0xbe]); e.i32(exc::STORE_PROHIBITED);
++                    e.b(&[0xb9]); e.i32(pc);
++                    call_helper(e, H_RAISE_MEM);
++                    e.jmp(exit_trap);
++                }));
++                e.bind(done);
++            }
++
++            // ---- control transfers
++            J => { mov_eax(&mut e, immu); e.jmp(left_eax); fell_through = false; }
++            Jx => { ld_ar(&mut e, 0, s); e.jmp(left_eax); fell_through = false; }
++            Call0 => { mov_eax(&mut e, next); st_ar(&mut e, 0, 0); mov_eax(&mut e, immu); e.jmp(left_eax); fell_through = false; }
++            Callx0 => { ld_ar(&mut e, 2, s); mov_eax(&mut e, next); st_ar(&mut e, 0, 0); e.b(&[0x89, 0xd0]); e.jmp(left_eax); fell_through = false; }
++            Ret | RetN => { ld_ar(&mut e, 0, 0); e.jmp(left_eax); fell_through = false; }
++            Beqz | BeqzN | Bnez | BnezN | Bltz | Bgez | Beqi | Bnei | Blti | Bgei | Bltui | Bgeui
++            | Bnone | Bany | Ball | Bnall | Beq | Bne | Blt | Bge | Bltu | Bgeu | Bbc | Bbs | Bbci | Bbsi | Bf | Bt => {
++                let tk = e.label();
++                stubs.push(Box::new(move |e: &mut E| { e.bind(tk); mov_eax(e, immu); e.jmp(left_eax); }));
++                match i.op {
++                    Beqz | BeqzN => { ld_ar(&mut e, 0, s); e.b(&[0x85, 0xc0]); e.jcc(CC_E, tk); }
++                    Bnez | BnezN => { ld_ar(&mut e, 0, s); e.b(&[0x85, 0xc0]); e.jcc(CC_NE, tk); }
++                    Bltz => { ld_ar(&mut e, 0, s); e.b(&[0x85, 0xc0]); e.jcc(CC_S, tk); }
++                    Bgez => { ld_ar(&mut e, 0, s); e.b(&[0x85, 0xc0]); e.jcc(CC_NS, tk); }
++                    Beqi | Bnei | Blti | Bgei | Bltui | Bgeui => {
++                        let cc = match i.op { Beqi => CC_E, Bnei => CC_NE, Blti => CC_L, Bgei => CC_GE, Bltui => CC_B, _ => CC_AE };
++                        ld_ar(&mut e, 0, s); e.b(&[0x3d]); e.i32(imm2 as u32); e.jcc(cc, tk);
++                    }
++                    Bnone | Bany => { ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x85, 0xd0]); e.jcc(if i.op == Bnone { CC_E } else { CC_NE }, tk); }
++                    Ball | Bnall => {
++                        ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t);
++                        e.b(&[0xf7, 0xd0, 0x21, 0xd0, 0x85, 0xc0]); // not eax; and eax,edx; test eax,eax
++                        e.jcc(if i.op == Ball { CC_E } else { CC_NE }, tk);
++                    }
++                    Beq | Bne | Blt | Bge | Bltu | Bgeu => {
++                        let cc = match i.op { Beq => CC_E, Bne => CC_NE, Blt => CC_L, Bge => CC_GE, Bltu => CC_B, _ => CC_AE };
++                        ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t); e.b(&[0x39, 0xd0]); e.jcc(cc, tk);
++                    }
++                    Bbc | Bbs => {
++                        ld_ar(&mut e, 0, s); ld_ar(&mut e, 2, t);
++                        e.b(&[0x0f, 0xa3, 0xd0]);            // bt eax, edx
++                        e.jcc(if i.op == Bbc { CC_AE } else { CC_B }, tk);
++                    }
++                    Bbci | Bbsi => {
++                        ld_ar(&mut e, 0, s); e.b(&[0x0f, 0xba, 0xe0, imm2 as u8]);
++                        e.jcc(if i.op == Bbci { CC_AE } else { CC_B }, tk);
++                    }
++                    _ => {
++                        ld_field(&mut e, OFF_BR); e.b(&[0x0f, 0xba, 0xe0, s]);
++                        e.jcc(if i.op == Bf { CC_AE } else { CC_B }, tk);
++                    }
++                }
++            }
++            Call4 | Call8 | Call12 | Callx4 | Callx8 | Callx12 => {
++                let n: u32 = match i.op { Call4 | Callx4 => 1, Call8 | Callx8 => 2, _ => 3 };
++                let (slow, done) = (e.label(), e.label());
++                ld_field(&mut e, OFF_PS);
++                e.b(&[0x0f, 0xba, 0xe0, crate::state::ps::WOE.trailing_zeros() as u8]);
++                e.jcc(CC_AE, slow);
++                if matches!(i.op, Callx4 | Callx8 | Callx12) { ld_ar(&mut e, 2, s); }
++                ld_field(&mut e, OFF_PS);
++                e.b(&[0x25]); e.i32(!crate::state::ps::CALLINC_MASK);
++                e.b(&[0x0d]); e.i32(n << crate::state::ps::CALLINC_SHIFT);
++                st_field(&mut e, OFF_PS);
++                mov_eax(&mut e, (n << 30) | (next & 0x3fff_ffff));
++                st_ar(&mut e, (n * 4) as u8, 0);
++                if matches!(i.op, Callx4 | Callx8 | Callx12) { e.b(&[0x89, 0xd0]); } else { mov_eax(&mut e, immu); }
++                e.jmp(left_eax);
++                e.bind(slow);
++                emit_fallback(&mut e, &raw const *block_insn, pc, next, false, exit_trap, exit_left);
++                e.bind(done);
++                fell_through = false;
++                checked_w = 0;
++            }
++            Entry => {
++                if s > 3 {
++                    emit_fallback(&mut e, &raw const *block_insn, pc, next, false, exit_trap, exit_left);
++                } else {
++                    let (slow, done) = (e.label(), e.label());
++                    ld_field(&mut e, OFF_PS);
++                    e.b(&[0x0f, 0xba, 0xe0, crate::state::ps::WOE.trailing_zeros() as u8]);
++                    e.jcc(CC_AE, slow);
++                    ld_ar(&mut e, 2, s);                     // edx = old a[s]
++                    e.b(&[0x81, 0xea]); e.i32(immu);         // sub edx, frame
++                    ld_field(&mut e, OFF_PS);
++                    e.b(&[0xc1, 0xe8, crate::state::ps::CALLINC_SHIFT as u8, 0x83, 0xe0, 3]); // eax = callinc
++                    e.b(&[0x03, 0x83]); e.i32(OFF_WB);       // add eax, windowbase
++                    e.b(&[0x83, 0xe0, 15]);                  // and eax, 15
++                    st_field(&mut e, OFF_WB);
++                    e.b(&[0x89, 0xc1, 0xb8, 1, 0, 0, 0, 0xd3, 0xe0]); // mov ecx,eax; mov eax,1; shl eax,cl
++                    e.b(&[0x09, 0x83]); e.i32(OFF_WS);       // or [windowstart], eax
++                    reload_wb(&mut e);
++                    st_ar(&mut e, s, 2);                     // new a[s] = sp
++                    e.jmp(done);
++                    e.bind(slow);
++                    emit_fallback(&mut e, &raw const *block_insn, pc, next, false, exit_trap, exit_left);
++                    e.bind(done);
++                }
++                fell_through = false;
++                checked_w = 0;
++            }
++            Rotw => {
++                ld_field(&mut e, OFF_WB);
++                e.b(&[0x05]); e.i32(immu);
++                e.b(&[0x83, 0xe0, 15]);
++                st_field(&mut e, OFF_WB);
++                reload_wb(&mut e);
++                fell_through = false;
++                checked_w = 0;
++            }
++            Movsp => {
++                let (slow, done) = (e.label(), e.label());
++                // live = bits wb-1, wb-2, wb-3 of windowstart (duplicated high half)
++                ld_field(&mut e, OFF_WS);
++                e.b(&[0x89, 0xc2, 0xc1, 0xe2, 16, 0x09, 0xd0]);
++                e.b(&[0x8b, 0x8b]); e.i32(OFF_WB);           // mov ecx, windowbase
++                e.b(&[0x83, 0xc1, 13, 0xd3, 0xe8, 0x83, 0xe0, 7]); // add ecx,13; shr eax,cl; and eax,7
++                e.jcc(CC_E, slow);
++                ld_ar(&mut e, 0, s); st_ar(&mut e, t, 0);
++                e.jmp(done);
++                e.bind(slow);
++                emit_fallback(&mut e, &raw const *block_insn, pc, next, false, exit_trap, exit_left);
++                e.bind(done);
++            }
++            Loop | Loopnez | Loopgtz => {
++                ld_ar(&mut e, 0, s);
++                e.b(&[0x83, 0xe8, 1]);                       // dec eax
++                st_field(&mut e, OFF_LCOUNT);
++                mov_eax(&mut e, next); st_field(&mut e, OFF_LBEG);
++                mov_eax(&mut e, immu); st_field(&mut e, OFF_LEND);
++                if i.op != Loop {
++                    let tk = e.label();
++                    stubs.push(Box::new(move |e: &mut E| { e.bind(tk); mov_eax(e, immu); e.jmp(left_eax); }));
++                    ld_ar(&mut e, 0, s); e.b(&[0x85, 0xc0]);
++                    e.jcc(if i.op == Loopnez { CC_E } else { CC_LE }, tk);
++                }
++            }
++            Retw | RetwN => {
++                debug_assert!(ix == last_ix, "windowed returns must terminate the block");
++                let (slow, done) = (e.label(), e.label());
++                ld_field(&mut e, OFF_PS);
++                e.b(&[0x0f, 0xba, 0xe0, crate::state::ps::WOE.trailing_zeros() as u8]);
++                e.jcc(CC_AE, slow);                          // bt eax, WOE; jnc slow
++                ld_ar(&mut e, 2, 0);                         // edx = a0
++                e.b(&[0x89, 0xd0, 0xc1, 0xe8, 30]);          // mov eax,edx; shr eax,30 (callinc)
++                e.b(&[0x85, 0xc0]); e.jcc(CC_E, slow);
++                e.b(&[0x41, 0x89, 0xc0]);                    // mov r8d, eax
++                e.b(&[0x8b, 0x8b]); e.i32(OFF_WB);           // mov ecx, windowbase
++                e.b(&[0x29, 0xc1, 0x83, 0xe1, 15]);          // sub ecx,eax; and ecx,15 (new base)
++                e.b(&[0x41, 0x89, 0xc9]);                    // mov r9d, ecx
++                ld_field(&mut e, OFF_WS);
++                e.b(&[0x0f, 0xa3, 0xc8]); e.jcc(CC_AE, slow); // bt eax, ecx; jnc slow
++                e.b(&[0xb8, 1, 0, 0, 0, 0x8b, 0x8b]); e.i32(OFF_WB); // mov eax,1; mov ecx,windowbase
++                e.b(&[0xd3, 0xe0, 0xf7, 0xd0, 0x21, 0x83]); e.i32(OFF_WS); // shl eax,cl; not eax; and [ws],eax
++                e.b(&[0x44, 0x89, 0x8b]); e.i32(OFF_WB);     // mov [windowbase], r9d
++                ld_field(&mut e, OFF_PS);
++                e.b(&[0x25]); e.i32(!crate::state::ps::CALLINC_MASK);
++                e.b(&[0x44, 0x89, 0xc1, 0xc1, 0xe1, 16, 0x09, 0xc8]); // mov ecx,r8d; shl ecx,16; or eax,ecx
++                st_field(&mut e, OFF_PS);
++                e.b(&[0x89, 0xd0, 0x25]); e.i32(0x3fff_ffff);
++                e.b(&[0x0d]); e.i32(pc & 0xc000_0000);
++                st_field(&mut e, OFF_PC);
++                e.b(&[0x3d]); e.i32(next); e.jcc(CC_NE, exit_left);
++                e.jmp(done);
++                e.bind(slow);
++                emit_fallback(&mut e, &raw const *block_insn, pc, next, false, exit_trap, exit_left);
++                e.bind(done);
++                fell_through = false;
++                checked_w = 0;
++            }
++            // ---- everything else: the interpreter (FPU, PIE via its helper, MAC16,
++            // system, atomics, ...)
++            _ => {
++                emit_fallback(&mut e, &raw const *block_insn, pc, next, i.op == Op::Pie, exit_trap, exit_left);
++                fell_through = false;
++                checked_w = 0;
++            }
++        }
++
++        if fell_through {
++            let cont = e.label();
++            e.b(&[0x81, 0xbb]); e.i32(OFF_LEND); e.i32(next); // cmp [lend], next
++            e.jcc(CC_NE, cont);
++            e.b(&[0x83, 0xbb]); e.i32(OFF_LCOUNT); e.b(&[0]); // cmp [lcount], 0
++            e.jcc(CC_E, cont);
++            e.jmp(loop_shared);
++            e.bind(cont);
++            if flag {
++                e.b(&[0x45, 0x85, 0xd2]);                    // test r10d, r10d
++                let nx = e.label(); e.jcc(CC_NE, nx);
++                stubs.push(Box::new(move |e: &mut E| { e.bind(nx); mov_eax(e, next); e.jmp(left_eax); }));
++            }
++        }
++        pc = next;
++    }
++    // fell off the end of the block
++    mov_eax(&mut e, pc); st_field(&mut e, OFF_PC);
++    mov_eax(&mut e, EXIT_END); e.jmp(exit);
++
++    e.bind(exit_trap); mov_eax(&mut e, EXIT_TRAP); e.jmp(exit);
++    e.bind(exit_trap_pre); mov_eax(&mut e, EXIT_TRAP_PRE); e.jmp(exit);
++    e.bind(exit_left); mov_eax(&mut e, EXIT_LEFT); e.jmp(exit);
++    e.bind(loop_shared);
++    e.b(&[0xff, 0x8b]); e.i32(OFF_LCOUNT);                   // dec [lcount]
++    ld_field(&mut e, OFF_LBEG);
++    e.bind(left_eax); st_field(&mut e, OFF_PC); mov_eax(&mut e, EXIT_LEFT); e.jmp(exit);
++    e.bind(cut_eax); st_field(&mut e, OFF_PC); mov_eax(&mut e, EXIT_CUT); e.jmp(exit);
++    e.bind(exit);
++    e.b(&[0x8b, 0x4c, 0x24, 0]);                             // mov ecx, [rsp] (budget)
++    e.b(&[0x44, 0x29, 0xf9]);                                // sub ecx, r15d (done)
++    e.b(&[0xc1, 0xe0, 16, 0x09, 0xc8]);                      // shl eax,16; or eax,ecx
++    e.b(&[0x48, 0x83, 0xc4, 40]);                            // add rsp, 40
++    e.b(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0xc3]);
++    for s in stubs { s(&mut e); }
++    cc.write(&e.finish())
++}
++
++/// Run compiled code. Returns `done | code << 16`; see the EXIT_* codes.
++///
++/// # Safety
++/// Same contract as the AArch64 backend: `code`/`entry` from a live `compile` in a
++/// cache that stays alive and unreset, the `BlockInsn` slice unmoved, `h` built for
++/// `B`, and `fast = true` code requires `Some(fm)` describing `bus`.
++pub unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, h: &Helpers, budget: u32, entry: u32, fm: Option<FastMem>) -> u32 {
++    // SAFETY: caller guarantees the compiled entry point and ABI.
++    let f: extern "C" fn(*mut Cpu, *mut B, *const Helpers, u32, u32, *const TlbEntry, *mut u32) -> u32 =
++        unsafe { std::mem::transmute(code) };
++    let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (std::ptr::null(), std::ptr::null_mut()) };
++    f(cpu, bus, h, budget, entry, tlb, pv)
++}
++#[allow(dead_code)] fn _uses(_: Trap) {}
+diff -ruN s3jit-base/xtensa-lx7/tests/jit_diff.rs s3jit-new/xtensa-lx7/tests/jit_diff.rs
+--- a/xtensa-lx7/tests/jit_diff.rs
++++ b/xtensa-lx7/tests/jit_diff.rs
+@@ -0,0 +1,292 @@
++//! Differential test: random instruction streams must leave bit-identical state
++//! through the interpreter (`step`) and through compiled blocks (the JIT), including
++//! the first trap. The interpreter is the oracle.
++#![cfg(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux")))]
++
++use xtensa_lx7::block::run_block;
++use xtensa_lx7::state::ps;
++use xtensa_lx7::{step, Cpu, FlatRam, Trap};
++
++const BASE: u32 = 0x4037_0000;
++
++fn rng(seed: &mut u64) -> u64 {
++    // xorshift64*
++    let mut x = *seed;
++    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
++    *seed = x;
++    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
++}
++
++fn setup(seed: u64) -> (Cpu, FlatRam) {
++    let mut s = seed | 1;
++    let mut ram = FlatRam::new(BASE, 64 * 1024);
++    for i in (0..4096).step_by(8) {
++        ram.mem[i..i + 8].copy_from_slice(&rng(&mut s).to_le_bytes());
++    }
++    // data area the preset registers point at
++    for i in (0x8000..0x8100).step_by(8) {
++        ram.mem[i..i + 8].copy_from_slice(&rng(&mut s).to_le_bytes());
++    }
++    let mut cpu = Cpu::new(0);
++    cpu.pc = BASE;
++    cpu.ps = ps::WOE;
++    cpu.vecbase = BASE + 0x8000;
++    cpu.windowstart = 1;
++    for n in 0..16u8 {
++        cpu.set_ar(n, (rng(&mut s) % 0x1000) as u32);
++    }
++    cpu.set_ar(1, BASE + 0x8100);            // stack-ish
++    cpu.set_ar(2, BASE + 0x8000);            // data pointer
++    cpu.set_ar(3, BASE + 0x8040);
++    cpu.sar = (rng(&mut s) % 40) as u32;
++    cpu.br = (rng(&mut s) & 0xffff) as u32;
++    cpu.lbeg = BASE;
++    cpu.lend = BASE + 0x40;
++    cpu.lcount = (rng(&mut s) % 3) as u32;
++    cpu.cpenable = 1;
++    (cpu, ram)
++}
++
++type State = ((Vec<u32>, u32, u32, u32, u32, u32, u32), (u32, u32, u64, Vec<u32>, Vec<u32>, u32, u32));
++
++fn state(cpu: &Cpu, ram: &FlatRam) -> State {
++    (
++        (cpu.ar.to_vec(), cpu.windowbase, cpu.windowstart, cpu.pc, cpu.ps, cpu.sar, cpu.br),
++        (cpu.lcount, cpu.lend, cpu.insn_count, cpu.fr.to_vec(),
++         ram.mem[0x8000..0x8100].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect(),
++         cpu.exccause, cpu.excvaddr),
++    )
++}
++
++#[test]
++fn random_streams_match_the_interpreter() {
++    let seeds: u64 = std::env::var("JIT_DIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
++    let mut compiled = 0u64;
++    for seed in 0..seeds {
++        let (mut a, mut ra) = setup(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
++        let (mut b, mut rb) = setup(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
++        b.blocks.jit_enabled = true;
++        let mut trap_a: Option<Trap> = None;
++        let mut trap_b: Option<Trap> = None;
++        for _ in 0..200 {
++            match step(&mut a, &mut ra) {
++                Ok(()) => {}
++                Err(t) => { trap_a = Some(t); break; }
++            }
++        }
++        let mut left = 200u32;
++        while left > 0 {
++            let (used, t) = run_block(&mut b, &mut rb, left);
++            if used == 0 && t.is_none() { break; }
++            left -= used.min(left);
++            if let Some(t) = t { trap_b = Some(t); break; }
++        }
++        compiled += b.blocks.jit_instructions;
++        assert_eq!(trap_a, trap_b, "seed {seed}: trap differs");
++        assert_eq!(state(&a, &ra), state(&b, &rb), "seed {seed}: state differs");
++    }
++    assert!(compiled > 0, "the JIT must have run");
++    eprintln!("jit_diff: {seeds} seeds, {compiled} compiled instructions");
++}
++
++/// Structured random programs: safe encodings of the native-covered instruction
++/// classes (ALU, shifts, mul/div, booleans, Rsr, loads/stores via a2, forward
++/// branches, FPU arithmetic), so execution stays in-program and compiled.
++fn gen_program(seed: u64) -> Vec<u8> {
++    let mut s = seed | 1;
++    let mut pick = |n: u64| (rng(&mut s) % n) as u8;
++    let reg = |p: &mut dyn FnMut(u64) -> u8| 4 + p(12); // a4..a15
++    let mut prog = Vec::new();
++    let qrst = |prog: &mut Vec<u8>, op1: u8, op2: u8, r: u8, ss: u8, t: u8| {
++        prog.extend_from_slice(&[t << 4, (r << 4) | ss, (op2 << 4) | op1]);
++    };
++    for _ in 0..160 {
++        match pick(16) {
++            0 => { let (r, a, b) = (reg(&mut pick), reg(&mut pick), reg(&mut pick));
++                   qrst(&mut prog, 0, [1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15][pick(11) as usize], r, a, b); }
++            1 => { let (r, a, b) = (reg(&mut pick), reg(&mut pick), reg(&mut pick));
++                   qrst(&mut prog, 1, [8, 9, 10, 12, 13][pick(5) as usize], r, a, b); } // src/srl/sll/mul16
++            2 => { let (r, a) = (reg(&mut pick), reg(&mut pick));
++                   // slli (op2 0/1, imm = 32-(((op2&1)<<4)|t)), srai, srli
++                   match pick(3) {
++                       0 => { let sh = 1 + pick(31); let v = 32 - sh; qrst(&mut prog, 1, v >> 4, r, a, v & 15); }
++                       1 => { let sh = pick(32); qrst(&mut prog, 1, 2 | (sh >> 4), r, a, sh & 15); }
++                       _ => { let sh = pick(16); qrst(&mut prog, 1, 4, r, a, sh); }
++                   } }
++            3 => { let (r, a, b) = (reg(&mut pick), reg(&mut pick), reg(&mut pick));
++                   qrst(&mut prog, 2, [0, 1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15][pick(14) as usize], r, a, b); }
++            4 => { let (r, a, b) = (reg(&mut pick), reg(&mut pick), reg(&mut pick));
++                   qrst(&mut prog, 3, [4, 5, 6, 7, 8, 9, 10, 11][pick(8) as usize], r, a, b); }
++            5 => { let (r, a) = (reg(&mut pick), reg(&mut pick));
++                   // sext/clamps (t = imm-7), movf/movt (t = br bit), neg/abs, nsa/nsau, ssr/ssl/ssa8
++                   match pick(6) {
++                       0 => qrst(&mut prog, 3, 2, r, a, pick(16)),
++                       1 => qrst(&mut prog, 3, 3, r, a, pick(16)),
++                       2 => qrst(&mut prog, 3, 12 + pick(2), r, a, pick(16)),
++                       3 => qrst(&mut prog, 0, 6, r, pick(2), a),
++                       4 => qrst(&mut prog, 0, 4, 14 + pick(2), a, pick(16)),
++                       _ => qrst(&mut prog, 0, 4, pick(4), a, pick(16)),
++                   } }
++            6 => { let (r, a) = (reg(&mut pick), reg(&mut pick));
++                   // extui: op1 4/5, shift = ((op1&1)<<4)|s, width = op2+1
++                   let sh = pick(32); let w = pick(16);
++                   qrst(&mut prog, 4 | (sh >> 4), w, r, sh & 15, a); }
++            7 => { // loads/stores via a2 (data), dest a4..a15
++                   let t = reg(&mut pick);
++                   let r = [0, 1, 2, 4, 5, 6, 9][pick(7) as usize];
++                   prog.extend_from_slice(&[(t << 4) | 2, (r << 4) | 2, pick(64)]); }
++            8 => { // movi/addi/addmi
++                   let t = reg(&mut pick); let a = reg(&mut pick);
++                   match pick(3) {
++                       0 => prog.extend_from_slice(&[(t << 4) | 2, (10 << 4) | pick(16), pick(256)]),
++                       1 => prog.extend_from_slice(&[(t << 4) | 2, (12 << 4) | a, pick(256)]),
++                       _ => prog.extend_from_slice(&[(t << 4) | 2, (13 << 4) | a, pick(256)]),
++                   } }
++            9 => { // forward branch (B format), skip 1..=4 instructions
++                   let (a, b) = (reg(&mut pick), reg(&mut pick));
++                   let r = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13][pick(12) as usize];
++                   let imm = 3 * (1 + pick(4)) - 1;
++                   prog.extend_from_slice(&[(b << 4) | 7, (r << 4) | a, imm]); }
++            10 => { // beqz/bnez/bltz/bgez forward
++                    let a = reg(&mut pick); let m = pick(4);
++                    let imm = 3 * (1 + pick(4)) - 1;
++                    prog.extend_from_slice(&[(m << 6) | (1 << 4) | 6, a | ((imm & 15) << 4), imm >> 4]); }
++            11 => { // beqi/bnei/blti/bgei/bltui/bgeui forward
++                    let a = reg(&mut pick); let imm = 3 * (1 + pick(4)) - 1;
++                    if pick(2) == 0 {
++                        prog.extend_from_slice(&[(pick(4) << 6) | (2 << 4) | 6, (pick(16) << 4) | a, imm]);
++                    } else {
++                        prog.extend_from_slice(&[((2 + pick(2)) << 6) | (3 << 4) | 6, (pick(16) << 4) | a, imm]);
++                    } }
++            12 => { // any4/all4/any8/all8 + bf/bt forward
++                    if pick(2) == 0 {
++                        qrst(&mut prog, 0, 0, 8 + pick(4), pick(16), pick(16));
++                    } else {
++                        let imm = 3 * (1 + pick(4)) - 1;
++                        prog.extend_from_slice(&[(1 << 6) | (3 << 4) | 6, (pick(2) << 4) | pick(16), imm]);
++                    } }
++            13 => { // rsr of a native field
++                    let t = reg(&mut pick);
++                    let n = [0u8, 1, 2, 3, 4, 12, 16, 17, 32, 72, 73, 224, 228, 230, 231, 232, 235][pick(17) as usize];
++                    qrst(&mut prog, 3, 0, n >> 4, n & 15, t); }
++            14 => { // FPU arithmetic + lsi/ssi via a2
++                    match pick(3) {
++                        0 => { let (r, a, b) = (pick(16), pick(16), pick(16));
++                               qrst(&mut prog, 10, [0, 1, 2, 4, 5][pick(5) as usize], r, a, b); }
++                        1 => prog.extend_from_slice(&[(pick(16) << 4) | 3, 2, pick(64)]),        // lsi
++                        _ => prog.extend_from_slice(&[(pick(16) << 4) | 3, (4 << 4) | 2, pick(64)]), // ssi
++                    } }
++            _ => { // ssai + nop
++                   if pick(2) == 0 { let v = pick(32); qrst(&mut prog, 0, 4, 4, v & 15, v >> 4); }
++                   else { qrst(&mut prog, 0, 0, 2, 0, 15); } }
++        }
++    }
++    prog.extend_from_slice(&[0x06, 0xff, 0xff]); // j self
++    prog
++}
++
++#[test]
++fn structured_programs_match_the_interpreter() {
++    let seeds: u64 = std::env::var("JIT_DIFF_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
++    let mut compiled = 0u64;
++    for seed in 0..seeds {
++        let prog = gen_program(seed.wrapping_mul(0x2545_f491_4f6c_dd1d));
++        let mk = || {
++            let (mut cpu, mut ram) = setup(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
++            ram.mem[..prog.len()].copy_from_slice(&prog);
++            cpu.lcount = 0;
++            (cpu, ram)
++        };
++        let (mut a, mut ra) = mk();
++        let (mut b, mut rb) = mk();
++        b.blocks.jit_enabled = true;
++        let mut trap_a: Option<Trap> = None;
++        for _ in 0..300 {
++            if let Err(t) = step(&mut a, &mut ra) { trap_a = Some(t); break; }
++        }
++        let mut trap_b: Option<Trap> = None;
++        let mut left = 300u32;
++        while left > 0 {
++            let (used, t) = run_block(&mut b, &mut rb, left);
++            if used == 0 && t.is_none() { break; }
++            left -= used.min(left);
++            if let Some(t) = t { trap_b = Some(t); break; }
++        }
++        compiled += b.blocks.jit_instructions;
++        assert_eq!(trap_a, trap_b, "seed {seed}: trap differs");
++        assert_eq!(state(&a, &ra), state(&b, &rb), "seed {seed}: state differs");
++    }
++    eprintln!("jit_diff structured: {seeds} seeds, {compiled} compiled instructions");
++    assert!(compiled > seeds * 100, "most instructions must run compiled, got {compiled}");
++}
++
++#[test]
++fn window_overflow_precheck_matches_the_interpreter() {
++    // addi.n a12, a12, 1 touches the third window out; with any of the next
++    // three windows marked in WINDOWSTART the overflow exception must raise
++    // before it runs, exactly as the interpreter raises it.
++    for ws in [0u32, 0b0010, 0b0100, 0b1000, 0b1110, 0b0001] {
++        let mk = || {
++            let mut ram = FlatRam::new(BASE, 64 * 1024);
++            ram.mem[..5].copy_from_slice(&[0x1b, 0xcc, 0x06, 0xff, 0xff]);
++            let mut cpu = Cpu::new(0);
++            cpu.pc = BASE; cpu.ps = ps::WOE; cpu.vecbase = BASE + 0x8000;
++            cpu.windowstart = ws | 1;
++            cpu.set_ar(12, 41);
++            (cpu, ram)
++        };
++        let (mut a, mut ra) = mk();
++        let (mut b, mut rb) = mk();
++        b.blocks.jit_enabled = true;
++        let ta = step(&mut a, &mut ra).err();
++        let (used, tb) = run_block(&mut b, &mut rb, 1);
++        assert_eq!(ta, tb, "ws {ws:#b}");
++        assert_eq!(used, 1, "ws {ws:#b}");
++        assert_eq!(state(&a, &ra), state(&b, &rb), "ws {ws:#b}");
++    }
++}
++
++#[test]
++fn windowed_call_entry_loop_retw_match_the_interpreter() {
++    // call4 -> entry a1,32; loop a2 (old a6) over two addi; l32e/s32e via a2
++    // (data pointer after rotation is old a6, so point it at the data area and
++    // use a3 as the loop count instead); retw; addi; j self.
++    let mut prog = vec![0xd5, 0x00, 0x00];                 // call4 +16
++    prog.extend_from_slice(&[0x62, 0xc6, 0x01]);           // addi a6, a6, 1
++    prog.extend_from_slice(&[0x06, 0xff, 0xff]);           // j self
++    while prog.len() < 16 { prog.extend_from_slice(&[0xf0, 0x20, 0x00]); }
++    prog.truncate(16);
++    prog.extend_from_slice(&[0xf6, 0x01, 0x40]);           // entry a1, 32
++    prog.extend_from_slice(&[0x76, 0x83, 0x0b]);           // loop a3, +11 (lend after 4 insns)
++    prog.extend_from_slice(&[0x42, 0xc4, 0x02]);           // addi a4, a4, 2
++    prog.extend_from_slice(&[0x59, 0xf2, 0x09]);           // l32e a5, [a2-4]
++    prog.extend_from_slice(&[0x59, 0xf2, 0x49]);           // s32e a5, [a2-4]
++    prog.extend_from_slice(&[0xf0, 0x20, 0x00]);           // nop
++    prog.extend_from_slice(&[0x90, 0x00, 0x00]);           // retw
++    // rotw/movsp program: rotw 1; movsp a3, a1; rotw -1; j self
++    let prog2 = [0x10, 0x80, 0x40, 0x30, 0x11, 0x00, 0xf0, 0x80, 0x40, 0x06, 0xff, 0xff];
++    for (prog, count) in [(&prog[..], 3u32), (&prog2[..], 0)] {
++        let mk = || {
++            let (mut cpu, mut ram) = setup(7);
++            ram.mem[..prog.len()].copy_from_slice(prog);
++            cpu.lcount = 0;
++            cpu.set_ar(6, BASE + 0x8004);   // becomes a2 after call4+entry
++            cpu.set_ar(7, count);           // becomes a3
++            cpu.set_ar(8, 10);              // becomes a4
++            (cpu, ram)
++        };
++        let (mut a, mut ra) = mk();
++        let (mut b, mut rb) = mk();
++        b.blocks.jit_enabled = true;
++        for _ in 0..40 { if step(&mut a, &mut ra).is_err() { break; } }
++        let mut left = 40u32;
++        while left > 0 {
++            let (used, t) = run_block(&mut b, &mut rb, left);
++            if used == 0 { break; }
++            left -= used.min(left);
++            if t.is_some() { break; }
++        }
++        assert_eq!(state(&a, &ra), state(&b, &rb));
++        assert!(b.blocks.jit_instructions > 0);
++    }
++}
+diff -ruN s3jit-base/xtensa-lx7/tests/jit_divide.rs s3jit-new/xtensa-lx7/tests/jit_divide.rs
+--- a/xtensa-lx7/tests/jit_divide.rs
++++ b/xtensa-lx7/tests/jit_divide.rs
+@@ -1,6 +1,6 @@
+ //! Native code divides (QUOU, QUOS, REMU, REMS) without the interpreter, with the interpreter's
+ //! result: quotients and remainders, i32::MIN / -1, the zero-divisor exception and the loop back-edge.
+-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++#![cfg(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux")))]
+ 
+ use xtensa_lx7::block::run_block;
+ use xtensa_lx7::state::exc;
+diff -ruN s3jit-base/xtensa-lx7/tests/jit_memory.rs s3jit-new/xtensa-lx7/tests/jit_memory.rs
+--- a/xtensa-lx7/tests/jit_memory.rs
++++ b/xtensa-lx7/tests/jit_memory.rs
+@@ -1,5 +1,5 @@
+ //! Native fast-memory bounds must fault through the bus before any host pointer access.
+-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++#![cfg(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux")))]
+ 
+ use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
+ use xtensa_lx7::block::run_block;
+diff -ruN s3jit-base/xtensa-lx7/tests/jit_retw.rs s3jit-new/xtensa-lx7/tests/jit_retw.rs
+--- a/xtensa-lx7/tests/jit_retw.rs
++++ b/xtensa-lx7/tests/jit_retw.rs
+@@ -1,5 +1,5 @@
+ //! Native guarded windowed returns match interpreter state and exception paths.
+-#![cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
++#![cfg(any(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")), all(target_arch = "x86_64", target_os = "linux")))]
+ use xtensa_lx7::block::run_block;
+ use xtensa_lx7::state::ps;
+ use xtensa_lx7::{decode, Bus, Cpu, Fault, FlatRam, Op, Trap};
