@@ -26,12 +26,14 @@
 //!   status-bits only, panel replies are zeros, DPI timing paces
 //!   at an assumed 80 MHz pixel clock (see patches/esp32sim/).
 //! - No EMAC/networking (`--net user` accepted, logged
-//!   as not bridged), no wasm parts host (Phase 1b; `--cosim-board`
-//!   accepted and logged, board geometry comes from the frames).
+//!   as not bridged). Phase 1b slice 1: `--cosim-board` loads
+//!   wasm parts through esp-parts-host (I2C/GPIO/DSI/LCD claim
+//!   routing; other claim kinds recorded unrouted).
 
 mod control;
 mod cosim;
 mod frame;
+mod parts;
 mod shim;
 mod state;
 
@@ -47,6 +49,7 @@ use std::time::{Duration, Instant};
 struct CrowPanelBoard {
     state: Arc<BridgeState>,
     touch: Arc<Mutex<esp32s3::i2c::TouchState>>,
+    router: Option<parts::SharedRouter>,
 }
 
 impl esp_soc::BoardModel for CrowPanelBoard {
@@ -56,6 +59,9 @@ impl esp_soc::BoardModel for CrowPanelBoard {
 
     fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) {
         self.state.tap.push_rgb565(w, h, rgb565);
+        if let Some(router) = &self.router {
+            feed_lcd_part(router, w, h, rgb565);
+        }
     }
 
     fn display_frames(&self) -> u64 {
@@ -63,6 +69,12 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     }
 
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+        if let Some(router) = &self.router {
+            let devs = parts::i2c_devices(router);
+            if !devs.is_empty() {
+                return devs;
+            }
+        }
         // GT911 answers at 0x5D or 0x14 depending on its INT strap;
         // the CrowPanel board.json wires SCL=20/SDA=19. Offer the
         // model on both buses at both addresses, sharing one touch
@@ -93,6 +105,9 @@ impl esp_soc::BoardModel for CrowPanelBoard {
 struct DsiPanelBoard {
     state: Arc<BridgeState>,
     touch: Arc<Mutex<esp_soc::devices::TouchState>>,
+    router: Option<parts::SharedRouter>,
+    dsi_format_sent: Option<(u32, u32, u32)>,
+    dsi_frame_no: u64,
 }
 
 impl esp_soc::BoardModel for DsiPanelBoard {
@@ -120,6 +135,18 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         if raw_type == 2 {
             self.state.tap.push_rgb565_shared(w, h, pixels.clone());
         }
+        if let Some(router) = &self.router {
+            self.dsi_frame_no += 1;
+            feed_dsi_part(
+                router,
+                &mut self.dsi_format_sent,
+                self.dsi_frame_no,
+                w,
+                h,
+                raw_type,
+                &pixels,
+            );
+        }
         self.state.dsi.push(DsiQueued::Frame {
             width: w,
             height: h,
@@ -134,6 +161,12 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         self.state.dsi.frames.load(Ordering::SeqCst)
     }
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
+        if let Some(router) = &self.router {
+            let devs = parts::i2c_devices(router);
+            if !devs.is_empty() {
+                return devs;
+            }
+        }
         // GT911 answers at 0x5D or 0x14 depending on its INT strap;
         // offer both addresses sharing one touch state, as on S3.
         // esp32sim's P4 bus attaches bus 0 to I2C1 (the bus the
@@ -156,6 +189,106 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     }
     fn touch(&mut self, x: u16, y: u16, down: bool) {
         self.touch.lock().unwrap().update(x, y, down);
+    }
+}
+
+/// Feed a DSI frame to a board dsi_panel part, if one claimed
+/// the virtual channel. Whole frame in <=64 KiB row pieces
+/// (dirty-row diffing for parts is a later slice; the cosim
+/// GUI path already diffs). Format sent on change.
+fn feed_dsi_part(
+    router: &parts::SharedRouter,
+    format_sent: &mut Option<(u32, u32, u32)>,
+    frame_no: u64,
+    w: u32,
+    h: u32,
+    raw_type: u32,
+    pixels: &[u8],
+) {
+    use esp_parts_host::proto::*;
+    let mut r = router.lock().unwrap();
+    let Some(idx) = r.dsi_part(0) else { return };
+    let format = match raw_type {
+        2 => DpiPixelFormat::Rgb565Le,
+        0 => DpiPixelFormat::Bgr888,
+        _ => return,
+    };
+    if *format_sent != Some((w, h, raw_type)) {
+        *format_sent = Some((w, h, raw_type));
+        r.parts[idx].on_message(&EmulatorMessage {
+            sim_time_ns: 0,
+            payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
+                what: Some(dsi_event::What::Format(DpiFormat {
+                    streaming: true,
+                    width: w,
+                    height: h,
+                    format: format as i32,
+                })),
+            })),
+        });
+    }
+    let bpp = if raw_type == 2 { 2 } else { 3 } as usize;
+    let row_bytes = w as usize * bpp;
+    if row_bytes == 0 || pixels.len() < row_bytes * h as usize {
+        return;
+    }
+    let rows_per = (65536 / row_bytes).max(1) as u32;
+    let mut y = 0;
+    while y < h {
+        let rows = rows_per.min(h - y);
+        r.parts[idx].on_message(&EmulatorMessage {
+            sim_time_ns: 0,
+            payload: Some(emulator_message::Payload::DsiEvent(DsiEvent {
+                what: Some(dsi_event::What::Rows(DpiRows {
+                    frame: frame_no,
+                    y,
+                    rows,
+                    pixels: pixels[y as usize * row_bytes..(y + rows) as usize * row_bytes]
+                        .to_vec(),
+                })),
+            })),
+        });
+        y += rows;
+    }
+}
+
+/// Feed an RGB frame to a board rgb_panel part, if one claimed LCD.
+fn feed_lcd_part(router: &parts::SharedRouter, w: u32, h: u32, rgb565: &[u8]) {
+    use esp_parts_host::proto::*;
+    let mut r = router.lock().unwrap();
+    let Some(idx) = r.lcd_part() else { return };
+    r.parts[idx].on_message(&EmulatorMessage {
+        sim_time_ns: 0,
+        payload: Some(emulator_message::Payload::LcdEvent(LcdEvent {
+            what: Some(lcd_event::What::Format(DpiFormat {
+                streaming: true,
+                width: w,
+                height: h,
+                format: DpiPixelFormat::Rgb565Le as i32,
+            })),
+        })),
+    });
+    let row_bytes = w as usize * 2;
+    if row_bytes == 0 {
+        return;
+    }
+    let rows_per = (65536 / row_bytes).max(1) as u32;
+    let mut y = 0;
+    while y < h {
+        let rows = rows_per.min(h - y);
+        let end = ((y + rows) as usize * row_bytes).min(rgb565.len());
+        r.parts[idx].on_message(&EmulatorMessage {
+            sim_time_ns: 0,
+            payload: Some(emulator_message::Payload::LcdEvent(LcdEvent {
+                what: Some(lcd_event::What::Rows(DpiRows {
+                    frame: 0,
+                    y,
+                    rows,
+                    pixels: rgb565[y as usize * row_bytes..end].to_vec(),
+                })),
+            })),
+        });
+        y += rows;
     }
 }
 
@@ -226,14 +359,22 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
             cfg.net.as_deref().unwrap_or("")
         );
     }
-    if let Some(board) = &cfg.board {
-        eprintln!(
-            "[bridge] --cosim-board {board} accepted; wasm parts host is Phase 1b, display geometry comes from {} frames",
-            geometry_source(cfg.chip)
-        );
-    }
+    let router = match &cfg.board {
+        Some(board) => {
+            let r = esp_parts_host::board::load_board(std::path::Path::new(board))?;
+            eprintln!(
+                "[bridge] --cosim-board {board}: {} part(s) loaded via esp-parts-host; display geometry from {} frames",
+                r.parts.len(),
+                geometry_source(cfg.chip)
+            );
+            Some(Arc::new(Mutex::new(r)))
+        }
+        None => None,
+    };
 
-    let state = Arc::new(BridgeState::new(cfg.chip.name()));
+    let mut state = BridgeState::new(cfg.chip.name());
+    state.parts = router;
+    let state = Arc::new(state);
     {
         let state = state.clone();
         let addr = cfg.control_addr.clone();
@@ -272,6 +413,7 @@ fn run_s3(
     m.bus.board = Box::new(CrowPanelBoard {
         state: state.clone(),
         touch: Arc::new(Mutex::new(esp32s3::i2c::TouchState::default())),
+        router: state.parts.clone(),
     });
     m.bus.attach_board_devices();
     prepare(&mut m, image, flash_mb, psram_mb)?;
@@ -295,6 +437,9 @@ fn run_p4(
         m.bus.board = Box::new(DsiPanelBoard {
             state: state.clone(),
             touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
+            router: state.parts.clone(),
+            dsi_format_sent: None,
+            dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
@@ -307,6 +452,9 @@ fn run_p4(
         m.bus.board = Box::new(DsiPanelBoard {
             state: state.clone(),
             touch: Arc::new(Mutex::new(esp_soc::devices::TouchState::default())),
+            router: state.parts.clone(),
+            dsi_format_sent: None,
+            dsi_frame_no: 0,
         });
         m.bus.attach_board_devices();
         prepare(&mut m, image, flash_mb, psram_mb)?;
@@ -357,6 +505,12 @@ fn run_machine<S: esp_soc::Soc>(
     let guest_t0 = m.seconds();
     let mut last_log = Instant::now();
     let mut pending_up: Option<Instant> = None;
+    // Phase 1b: scheduled part GPIO edges (due guest ns, pin, level).
+    let mut part_edges: Vec<(u64, u8, bool)> = Vec::new();
+    let mut last_pin_levels: u64 = u64::MAX;
+    if let Some(router) = &state.parts {
+        router.lock().unwrap().on_pins_all(m.bus.gpio_input(), 0);
+    }
     eprintln!(
         "[bridge] running {} (guest console follows)",
         cfg.chip.name()
@@ -367,16 +521,36 @@ fn run_machine<S: esp_soc::Soc>(
             // Audit H7: Down/Move/Up cancel a tap's pending
             // auto-release; Tap (re)arms it.
             pending_up = pending_up_after(&ev, Instant::now());
-            match ev {
-                TouchEvent::Down(x, y) | TouchEvent::Move(x, y) => {
-                    m.bus.touch_input(x, y, true);
+            // Board touch part (gt911.wasm) takes the input via
+            // part_on_input; otherwise the native model does.
+            let part_input = match ev {
+                TouchEvent::Down(x, y) => format!("down:{x},{y}"),
+                TouchEvent::Move(x, y) => format!("move:{x},{y}"),
+                TouchEvent::Up => "up".to_string(),
+                TouchEvent::Tap(x, y) => format!("tap:{x},{y}"),
+            };
+            let routed = state.parts.as_ref().is_some_and(|router| {
+                let mut r = router.lock().unwrap();
+                match r.part_named("touch") {
+                    Some(p) => {
+                        p.on_input(&part_input);
+                        true
+                    }
+                    None => false,
                 }
-                TouchEvent::Up => {
-                    let (_, x, y) = *state.touch_state.lock().unwrap();
-                    m.bus.touch_input(x, y, false);
-                }
-                TouchEvent::Tap(x, y) => {
-                    m.bus.touch_input(x, y, true);
+            });
+            if !routed {
+                match ev {
+                    TouchEvent::Down(x, y) | TouchEvent::Move(x, y) => {
+                        m.bus.touch_input(x, y, true);
+                    }
+                    TouchEvent::Up => {
+                        let (_, x, y) = *state.touch_state.lock().unwrap();
+                        m.bus.touch_input(x, y, false);
+                    }
+                    TouchEvent::Tap(x, y) => {
+                        m.bus.touch_input(x, y, true);
+                    }
                 }
             }
         }
@@ -403,6 +577,46 @@ fn run_machine<S: esp_soc::Soc>(
             if target_wall > wall {
                 std::thread::sleep(Duration::from_secs_f64((target_wall - wall).min(0.05)));
             }
+        }
+        // Phase 1b: poll board parts, apply their GPIO drives.
+        if let Some(router) = &state.parts {
+            let now_ns = (m.seconds() * 1e9) as u64;
+            let levels = m.bus.gpio_input();
+            let msgs = {
+                let mut r = router.lock().unwrap();
+                if levels != last_pin_levels {
+                    last_pin_levels = levels;
+                    r.on_pins_all(levels, now_ns);
+                }
+                r.poll_all(now_ns)
+            };
+            for (_name, msg) in msgs {
+                use esp_parts_host::proto::emulator_message::Payload;
+                match msg.payload {
+                    Some(Payload::GpioDrive(d)) => {
+                        part_edges.push((msg.sim_time_ns.max(now_ns), d.pin as u8, d.level));
+                    }
+                    Some(Payload::PulseDrive(p)) => {
+                        let mut at = msg.sim_time_ns.max(now_ns);
+                        let mut level = p.first_level;
+                        part_edges.push((at, p.pin as u8, level));
+                        for width in p.widths_ns.iter().take(512) {
+                            at += *width as u64;
+                            level = !level;
+                            part_edges.push((at, p.pin as u8, level));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            part_edges.sort_by_key(|e| e.0);
+            let mut i = 0;
+            while i < part_edges.len() && part_edges[i].0 <= now_ns {
+                let (_, pin, level) = part_edges[i];
+                m.bus.gpio_set_input(pin, level);
+                i += 1;
+            }
+            part_edges.drain(..i);
         }
         for (dt, data) in m.bus.dsi_commands() {
             state.dsi.push(DsiQueued::Command { dt, data });

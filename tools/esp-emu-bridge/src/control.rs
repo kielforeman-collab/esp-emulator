@@ -76,7 +76,19 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
             state.reset_requested.store(true, Ordering::SeqCst);
             "ok".to_string()
         }
-        ["part", "list"] => "ok display touch".to_string(),
+        ["part", "list"] => match &state.parts {
+            Some(router) => {
+                let r = router.lock().unwrap();
+                let mut names: Vec<String> = vec!["display".into()];
+                for p in &r.parts {
+                    if !names.contains(&p.board_name) {
+                        names.push(p.board_name.clone());
+                    }
+                }
+                format!("ok {}", names.join(" "))
+            }
+            None => "ok display touch".to_string(),
+        },
         ["part", "clock"] => format!("ok {}", state.clock_ms()),
         ["part", "display", "render"] => state.tap.render_reply(),
         ["part", "display", "input", "redraw"] => {
@@ -101,13 +113,41 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
             let (down, x, y) = *state.touch_state.lock().unwrap();
             format!("ok down={} x={} y={}", down as u8, x, y)
         }
-        ["part", _name, "state"] => "ok".to_string(),
-        ["part", _name, "input", input] => match parse_touch(input) {
-            Some(ev) => {
+        ["part", name, "state"] => match &state.parts {
+            Some(router) => {
+                let mut r = router.lock().unwrap();
+                match r.part_named(name).and_then(|p| p.state()) {
+                    Some(st) if !st.values.is_empty() => format!(
+                        "ok {}",
+                        st.values
+                            .iter()
+                            .map(|(k, v)| format!("{k}={v}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ),
+                    _ => "ok".to_string(),
+                }
+            }
+            None => "ok".to_string(),
+        },
+        ["part", name, "input", input] => match parse_touch(input) {
+            Some(ev) if *name == "touch" => {
                 state.queue_touch(ev);
                 "ok".to_string()
             }
-            None => format!("err bad input {input:?}"),
+            _ => match &state.parts {
+                Some(router) => {
+                    let mut r = router.lock().unwrap();
+                    match r.part_named(name) {
+                        Some(p) => {
+                            p.on_input(input);
+                            "ok".to_string()
+                        }
+                        None => format!("err no part {name:?}"),
+                    }
+                }
+                None => format!("err bad input {input:?}"),
+            },
         },
         _ => format!("err unknown command {cmd:?}"),
     };
