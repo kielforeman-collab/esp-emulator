@@ -10,12 +10,13 @@
 //! arms — those two copies had already diverged once (see
 //! `present`).
 
-use crate::chrome::{Chrome, ConsoleLog, HudData};
+use crate::chrome::{Chrome, ConsoleLog, HudData, Screen};
 use crate::control::{send_input, ControlQuery, ControlStats, GuiInput, PartInfo};
 use crate::cosim::CosimStats;
-use crate::emu::{restart_emu, set_paused, EmuConfig, EmuProc};
+use crate::emu::{poll_core_died, restart_emu, set_paused, stop_emu, EmuConfig, EmuProc};
 use crate::frame::{Frame, SharedFrame};
 use crate::input::window_to_guest;
+use crate::library;
 use crate::settings::{self, BindingAction};
 use pixels::Pixels;
 use std::collections::VecDeque;
@@ -321,6 +322,13 @@ pub(crate) struct App {
     pub(crate) last_clock_wall: Instant,
     pub(crate) last_cpu_sample: Option<(u64, Instant)>,
     pub(crate) restart_pending: Option<(String, String)>,
+    /// Launcher launch pending (firmware, board, chip).
+    pub(crate) launch_pending: Option<(String, String, String)>,
+    pub(crate) board: String,
+    pub(crate) launched: Arc<AtomicBool>,
+    pub(crate) fps_instant: f64,
+    pub(crate) last_fps_sample: (u64, Instant),
+    pub(crate) pause_at: Option<Duration>,
     /// Set when an input event egui may need to evaluate arrives
     /// (mouse, key, focus … — anything egui-winit reports as
     /// repaint-worthy). The redraw guard treats it as
@@ -754,6 +762,25 @@ impl App {
                 }
             }
             Event::WindowEvent {
+                event: WindowEvent::DroppedFile(path),
+                ..
+            } => {
+                let p = path.to_string_lossy().into_owned();
+                if p.to_lowercase().ends_with(".bin") {
+                    let chip = library::detect_chip(&path).unwrap_or("unknown");
+                    self.chrome.settings.firmware = p.clone();
+                    if !self.chrome.firmware_files.contains(&p) {
+                        self.chrome.firmware_files.push(p.clone());
+                    }
+                    self.chrome.invalidate_library();
+                    self.chrome.screen = Screen::Launcher;
+                    self.chrome.status = format!("added {p} (detected chip: {chip})");
+                    self.window.request_redraw();
+                } else {
+                    self.chrome.error_banner = Some(format!("dropped file is not a .bin: {p}"));
+                }
+            }
+            Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => elwt.exit(),
@@ -850,8 +877,10 @@ impl App {
                 } else {
                     0.0
                 },
+                fps_instant: self.fps_instant,
                 frames_received: recv,
                 frames_presented: self.presents.load(Ordering::Relaxed),
+                frames_coalesced: self.coalesced.load(Ordering::Relaxed),
                 geometry: (f.width, f.height),
                 format: match self.stats.format.load(Ordering::Relaxed) {
                     1 => "RGB565".to_string(),
@@ -861,6 +890,18 @@ impl App {
                 core_speed_pct: self.core_speed_x100.load(Ordering::Relaxed) as f64 / 100.0,
                 gui_cpu_pct: self.gui_cpu_x100.load(Ordering::Relaxed) as f64 / 100.0,
                 parts: self.part_info.snapshot(),
+                held_now: self.control_stats.held_now.load(Ordering::Relaxed),
+                input_acked: self.control_stats.acked.load(Ordering::Relaxed),
+                input_errors: self.control_stats.errors.load(Ordering::Relaxed),
+                state: if self.chrome.core_died.is_some() {
+                    "core died".to_string()
+                } else if self.chrome.paused {
+                    "paused".to_string()
+                } else if self.chrome.screen == Screen::Launcher {
+                    "launcher".to_string()
+                } else {
+                    "running".to_string()
+                },
             };
             let Some(cf) = self
                 .chrome
@@ -921,6 +962,51 @@ impl App {
                     self.chrome.settings.firmware.clone(),
                     self.chrome.settings.board.clone(),
                 ));
+            }
+            if let Some(launch) = cf.actions.launch {
+                self.launch_pending = Some(launch);
+            }
+            if cf.actions.home {
+                self.chrome.screen = Screen::Launcher;
+                self.chrome.invalidate_library();
+            }
+            if cf.actions.back_to_session {
+                self.chrome.screen = Screen::Running;
+            }
+            if cf.actions.stop_session {
+                stop_emu(&self.emu, &self.emu_pid);
+                self.chrome.paused = false;
+                self.paused_flag.store(false, Ordering::SeqCst);
+                self.chrome.core_died = None;
+                self.chrome.has_session = false;
+                self.chrome.screen = Screen::Launcher;
+                self.chrome.invalidate_library();
+                self.chrome.status = "core stopped".to_string();
+            }
+            if cf.actions.apply_core_controls {
+                self.cfg.jit = self.chrome.settings.jit;
+                self.cfg.pacing = self.chrome.settings.pacing;
+                self.cfg.speed_limit = self.chrome.settings.speed_limit;
+                self.restart_pending = Some((
+                    self.chrome.settings.firmware.clone(),
+                    self.chrome.settings.board.clone(),
+                ));
+            }
+            if let Some(level) = cf.actions.log_level {
+                crate::log::set_level(level);
+                self.chrome.status = format!("log level {}", level.name());
+            }
+            if let Some(path) = cf.actions.export_console {
+                let lines = self.console.snapshot();
+                match std::fs::write(&path, lines.join("\n") + "\n") {
+                    Ok(()) => {
+                        self.chrome.status =
+                            format!("console exported to {path} ({} lines)", lines.len())
+                    }
+                    Err(e) => {
+                        self.chrome.error_banner = Some(format!("console export failed: {e}"))
+                    }
+                }
             }
             // Render: guest texture first, chrome panels over
             // it, one present. A chrome-only redraw still
@@ -1053,6 +1139,14 @@ impl App {
     }
 
     fn on_about_to_wait(&mut self, elwt: &ActiveEventLoop) {
+        if let Some(at) = self.pause_at {
+            if self.start.elapsed() >= at {
+                self.pause_at = None;
+                if !self.chrome.paused {
+                    self.toggle_pause();
+                }
+            }
+        }
         // Fire due scripted taps/drags through the same input
         // path a real pointer event uses.
         while let Some((at, _)) = self.scripted.front() {
@@ -1069,6 +1163,28 @@ impl App {
         // here, not in the render arm: killing + respawning
         // the child blocks briefly and must not stall a
         // present.
+        // Core-died detection (B v2 banner): poll the child;
+        // a frozen frame must never look like a pause.
+        if self.chrome.has_session && self.chrome.core_died.is_none() {
+            if let Some(status) = poll_core_died(&self.emu, &self.emu_pid) {
+                self.chrome.core_died = Some(status.clone());
+                self.chrome.error_banner = None;
+                log_error!("gui: emulator core died: {status}");
+                self.window.request_redraw();
+            }
+        }
+        if let Some((fw, bd, chip)) = self.launch_pending.take() {
+            if !chip.is_empty() {
+                self.cfg.chip = chip.clone();
+            }
+            self.cfg.jit = self.chrome.settings.jit;
+            self.cfg.pacing = self.chrome.settings.pacing;
+            self.cfg.speed_limit = self.chrome.settings.speed_limit;
+            self.chrome.settings.firmware = fw.clone();
+            self.chrome.settings.board = bd.clone();
+            self.restart_pending = Some((fw, bd));
+            self.chrome.screen = Screen::Running;
+        }
         if let Some((fw, bd)) = self.restart_pending.take() {
             // Session boundary (audit L9): held input was
             // aimed at the old guest session; the control
@@ -1087,6 +1203,26 @@ impl App {
             ) {
                 Ok(()) => {
                     self.restarts.fetch_add(1, Ordering::Relaxed);
+                    self.firmware = fw.clone();
+                    self.board = bd.clone();
+                    self.chrome.has_session = true;
+                    self.chrome.core_died = None;
+                    self.launched.store(true, Ordering::SeqCst);
+                    // RGB vs DSI follows the launched board.
+                    let disp = if bd.is_empty() {
+                        crate::rgb::BoardDisplay::default()
+                    } else {
+                        crate::rgb::parse_board(&bd).unwrap_or_default()
+                    };
+                    self.is_rgb = disp.kind == crate::rgb::DisplayKind::Rgb;
+                    self.rgb_part = disp.part_name.clone();
+                    self.chrome.settings.record_launch(
+                        &fw,
+                        &bd,
+                        &self.cfg.chip.clone(),
+                        library::now_unix(),
+                    );
+                    self.chrome.invalidate_library();
                     self.chrome.status = format!("restarted with {fw}");
                     // The replacement child is running even if
                     // the old one was paused.
@@ -1095,6 +1231,7 @@ impl App {
                 }
                 Err(e) => {
                     self.chrome.status = format!("restart failed: {e}");
+                    self.chrome.error_banner = Some(format!("restart failed: {e}"));
                 }
             }
         }
@@ -1225,15 +1362,33 @@ impl App {
             let (lw, lh) = settings::logical_size(ws.width, ws.height, self.window.scale_factor());
             self.window_size_packed
                 .store(((lw as u64) << 32) | lh as u64, Ordering::Relaxed);
+            let _ = (fps, recv);
+            let short = std::path::Path::new(&self.firmware)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.firmware.clone());
             self.window.set_title(&format!(
-                "esp-emu-gui — {fps:.2} fps — frame {recv} — {}{}",
-                self.firmware,
+                "esp-emu-gui — {short}{}",
                 if self.chrome.paused {
                     " — PAUSED"
                 } else {
                     ""
                 }
             ));
+            // Instant fps (1 s window) + measured-speed record.
+            let presents_now = self.presents.load(Ordering::Relaxed);
+            let (last_p, last_t) = self.last_fps_sample;
+            let dt = last_t.elapsed().as_secs_f64();
+            if dt >= 1.0 {
+                self.fps_instant = (presents_now - last_p) as f64 / dt;
+                self.last_fps_sample = (presents_now, Instant::now());
+                let core_pct = self.core_speed_x100.load(Ordering::Relaxed) as f64 / 100.0;
+                if core_pct > 0.0 && !self.firmware.is_empty() {
+                    self.chrome
+                        .settings
+                        .record_speed(&self.firmware.clone(), core_pct);
+                }
+            }
             self.last_title_update = Instant::now();
         }
         // Idle wait: 250 ms, or sooner if egui asked for a

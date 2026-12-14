@@ -20,13 +20,19 @@ pub(crate) struct EmuConfig {
     pub(crate) cosim_addr: String,
     pub(crate) control_addr: String,
     pub(crate) log_path: String,
+    /// Core controls (GUI B v2): RV32 JIT, pacing, speed limit.
+    pub(crate) jit: bool,
+    pub(crate) pacing: bool,
+    pub(crate) speed_limit: f32,
 }
 
 /// The running emulator child, shared with the event loop so the
 /// Reset button / Pause can reach it. Reader threads (spawned in
 /// `spawn_emu`) hold the pipes, not this struct.
 pub(crate) struct EmuProc {
-    pub(crate) child: Child,
+    /// None in launcher mode (no session launched yet) or
+    /// after Stop.
+    pub(crate) child: Option<Child>,
     // No pid field (audit L11): it was write-only. Pause/resume
     // signal through the `emu_pid` atomic, which restart_emu
     // updates; that atomic is the live pid.
@@ -85,6 +91,12 @@ pub(crate) fn spawn_emu(
         }
     );
     let mut cmd = Command::new(&cfg.esp_emu);
+    // Core controls: JIT via env (read by esp32sim's block
+    // cache; harmless to the closed core). Pacing/speed are
+    // bridge flags — only pass them to the bridge, the closed
+    // core would reject unknown arguments.
+    cmd.env("RV32_JIT", if cfg.jit { "1" } else { "0" });
+    let is_bridge = cfg.esp_emu.contains("bridge");
     cmd.arg("--chip")
         .arg(&cfg.chip)
         .arg("--firmware")
@@ -97,6 +109,13 @@ pub(crate) fn spawn_emu(
         .arg("user");
     if !board.is_empty() {
         cmd.arg("--cosim-board").arg(board);
+    }
+    if is_bridge {
+        if !cfg.pacing {
+            cmd.arg("--unpaced");
+        } else if (cfg.speed_limit - 1.0).abs() > f32::EPSILON {
+            cmd.arg("--speed-limit").arg(format!("{}", cfg.speed_limit));
+        }
     }
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let Some(out) = child.stdout.take() {
@@ -193,8 +212,10 @@ pub(crate) fn restart_emu(
             console.push(format!(
                 "--- reset: replacement exited immediately ({status}); retiring old emulator and retrying ---"
             ));
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
+            if let Some(old) = proc.child.as_mut() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
             match spawn_and_grace(cfg, firmware, board, console, log_sink) {
                 Ok(SpawnOutcome::Up(child)) => child,
                 Ok(SpawnOutcome::Exited(status)) => {
@@ -234,11 +255,42 @@ pub(crate) fn restart_emu(
     console.push("--- reset: emulator restarted ---".to_string());
     // Retire the old child (a no-op if the retry path already
     // did) and install the replacement.
-    let _ = proc.child.kill();
-    let _ = proc.child.wait();
+    if let Some(old) = proc.child.as_mut() {
+        let _ = old.kill();
+        let _ = old.wait();
+    }
     emu_pid.store(child.id(), Ordering::SeqCst);
-    proc.child = child;
+    proc.child = Some(child);
     Ok(())
+}
+
+/// Stop the core (launcher Stop button): kill + reap, pid 0.
+pub(crate) fn stop_emu(emu: &Arc<Mutex<EmuProc>>, emu_pid: &Arc<AtomicU32>) {
+    if let Ok(mut proc) = emu.lock() {
+        if let Some(mut child) = proc.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    emu_pid.store(0, Ordering::SeqCst);
+}
+
+/// Poll whether the core died on its own. Returns the exit
+/// status string once (child reaped, slot cleared).
+pub(crate) fn poll_core_died(
+    emu: &Arc<Mutex<EmuProc>>,
+    emu_pid: &Arc<AtomicU32>,
+) -> Option<String> {
+    let mut proc = emu.lock().ok()?;
+    let child = proc.child.as_mut()?;
+    match child.try_wait() {
+        Ok(Some(status)) => {
+            proc.child = None;
+            emu_pid.store(0, Ordering::SeqCst);
+            Some(status.to_string())
+        }
+        _ => None,
+    }
 }
 
 /// SIGSTOP (pause) / SIGCONT (resume) the emulator child. The
@@ -310,7 +362,7 @@ mod tests {
         RestartFixture {
             firmware: firmware.to_string_lossy().into_owned(),
             log_path: log_path.to_string_lossy().into_owned(),
-            emu: Arc::new(Mutex::new(EmuProc { child: old })),
+            emu: Arc::new(Mutex::new(EmuProc { child: Some(old) })),
             emu_pid: Arc::new(AtomicU32::new(old_pid)),
             console: Arc::new(ConsoleLog::new(100)),
             log_sink,
@@ -336,19 +388,32 @@ mod tests {
             cosim_addr: "127.0.0.1:5597".to_string(),
             control_addr: "127.0.0.1:5556".to_string(),
             log_path: fx.log_path.clone(),
+            jit: true,
+            pacing: true,
+            speed_limit: 1.0,
         }
     }
 
     #[cfg(unix)]
     fn old_child_running(fx: &RestartFixture) -> bool {
-        fx.emu.lock().unwrap().child.try_wait().unwrap().is_none()
+        fx.emu
+            .lock()
+            .unwrap()
+            .child
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none()
     }
 
     #[cfg(unix)]
     fn cleanup(fx: &RestartFixture) {
         let mut proc = fx.emu.lock().unwrap();
-        let _ = proc.child.kill();
-        let _ = proc.child.wait();
+        if let Some(c) = proc.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         let _ = std::fs::remove_dir_all(&fx.dir);
     }
 

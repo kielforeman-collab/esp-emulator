@@ -77,6 +77,7 @@ mod cosim;
 mod emu;
 mod frame;
 mod input;
+mod library;
 mod rgb;
 mod settings;
 
@@ -129,6 +130,8 @@ fn main() {
         screenshot: screenshot_path,
         log: log_path,
         log_level,
+        screen_launcher,
+        pause_at,
     } = cli;
     // Audit L5: levelled logging from here on; the file tee
     // attaches when the log file is created below (earlier
@@ -181,8 +184,13 @@ fn main() {
     if is_rgb {
         log_info!("gui: RGB mode: polling part display render (no DSI stream; frames=0 is the expected no-emitter result)");
     }
-    if firmware.is_empty() || !std::path::Path::new(&firmware).exists() {
-        log_error!("gui: --firmware <bin> is required and must exist (or save one in Settings)");
+    // B v2 launcher: no firmware configured = open the
+    // launcher and spawn on Launch. A configured-but-missing
+    // firmware is still a hard error (typo must not silently
+    // become a launcher).
+    let launcher_first = firmware.is_empty();
+    if !firmware.is_empty() && !std::path::Path::new(&firmware).exists() {
+        log_error!("gui: --firmware {firmware} does not exist");
         usage();
     }
     // Fail loudly if the touch board is missing: without the GT911
@@ -205,6 +213,9 @@ fn main() {
         cosim_addr: cosim_addr.clone(),
         control_addr: control_addr.clone(),
         log_path: log_path.clone(),
+        jit: settings.jit,
+        pacing: settings.pacing,
+        speed_limit: settings.speed_limit,
     };
     let console = Arc::new(ConsoleLog::new(1000));
     let log_file = match File::create(&log_path) {
@@ -224,15 +235,20 @@ fn main() {
             "gui: touch: part \"{touch_part}\" via control-tcp {control_addr} (board {board})"
         );
     }
-    let child = match spawn_emu(&cfg, &firmware, &board, &console, &log_sink) {
-        Ok(c) => c,
-        Err(e) => {
-            log_error!("gui: failed to spawn {}: {e}", cfg.esp_emu);
-            std::process::exit(1);
+    let child = if launcher_first {
+        None
+    } else {
+        match spawn_emu(&cfg, &firmware, &board, &console, &log_sink) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log_error!("gui: failed to spawn {}: {e}", cfg.esp_emu);
+                std::process::exit(1);
+            }
         }
     };
-    let emu_pid = Arc::new(AtomicU32::new(child.id()));
+    let emu_pid = Arc::new(AtomicU32::new(child.as_ref().map(|c| c.id()).unwrap_or(0)));
     let emu = Arc::new(Mutex::new(EmuProc { child }));
+    let launched = Arc::new(AtomicBool::new(!launcher_first));
 
     let shared = Arc::new(SharedFrame::new(board_display.width, board_display.height));
     let stats = Arc::new(CosimStats::default());
@@ -241,21 +257,24 @@ fn main() {
     // RGB mode: the poller owns the working buffer and applies
     // `part display render` replies to the shared frame. The
     // control thread gets a handle to it (see run_control).
-    let rgb_poller: Option<Arc<Mutex<RgbPoller>>> = if is_rgb {
-        Some(Arc::new(Mutex::new(RgbPoller::new(
-            shared.clone(),
-            board_display.width,
-            board_display.height,
-        ))))
-    } else {
-        None
-    };
+    // Always created (B v2 board switching): polls only fire
+    // in RGB mode, but launching CrowPanel from a DSI session
+    // (or vice versa) must not need a GUI restart.
+    let rgb_poller: Option<Arc<Mutex<RgbPoller>>> = Some(Arc::new(Mutex::new(RgbPoller::new(
+        shared.clone(),
+        board_display.width,
+        board_display.height,
+    ))));
 
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(e) => {
             log_error!("gui: event loop: {e}");
-            let _ = emu.lock().map(|mut p| p.child.kill());
+            let _ = emu.lock().map(|mut p| {
+                if let Some(c) = p.child.as_mut() {
+                    let _ = c.kill();
+                }
+            });
             std::process::exit(1);
         }
     };
@@ -269,7 +288,7 @@ fn main() {
     // re-register with the new process (the wrapper sleeps 200 ms
     // between attempts; run_cosim itself waits up to 5 s for a
     // still-starting emulator).
-    let io_handle = if is_rgb {
+    let io_handle = if false {
         None
     } else {
         let io_shared = shared.clone();
@@ -304,7 +323,7 @@ fn main() {
     let session_gen = Arc::new(AtomicU64::new(0));
     let mut input_sender: Option<std::sync::mpsc::SyncSender<GuiInput>> = None;
     let mut query_sender: Option<std::sync::mpsc::SyncSender<ControlQuery>> = None;
-    let input_handle = if board.is_empty() {
+    let input_handle = if false {
         None
     } else {
         let (input_tx, input_rx) = sync_channel::<GuiInput>(64);
@@ -385,7 +404,11 @@ fn main() {
         Err(e) => {
             log_error!("gui: window: {e}");
             stop.store(true, Ordering::SeqCst);
-            let _ = emu.lock().map(|mut p| p.child.kill());
+            let _ = emu.lock().map(|mut p| {
+                if let Some(c) = p.child.as_mut() {
+                    let _ = c.kill();
+                }
+            });
             std::process::exit(1);
         }
     };
@@ -399,7 +422,11 @@ fn main() {
         Err(e) => {
             log_error!("gui: pixels surface: {e}");
             stop.store(true, Ordering::SeqCst);
-            let _ = emu.lock().map(|mut p| p.child.kill());
+            let _ = emu.lock().map(|mut p| {
+                if let Some(c) = p.child.as_mut() {
+                    let _ = c.kill();
+                }
+            });
             std::process::exit(1);
         }
     };
@@ -426,7 +453,7 @@ fn main() {
     let firmware_files = discover_firmware();
     // Live settings snapshot for the exit save (window size/zoom).
     let settings_snapshot = Arc::new(Mutex::new(settings.clone()));
-    let chrome = Chrome::new(
+    let mut chrome = Chrome::new(
         &window,
         &pixels,
         settings,
@@ -434,6 +461,15 @@ fn main() {
         firmware_files,
         settings_snapshot.clone(),
     );
+    chrome.has_session = !launcher_first;
+    if launcher_first || screen_launcher {
+        chrome.screen = crate::chrome::Screen::Launcher;
+    }
+    if !launcher_first {
+        chrome
+            .settings
+            .record_launch(&firmware, &board, &cfg.chip.clone(), library::now_unix());
+    }
 
     // NOTE: `presents` must be an Arc<AtomicU64>, not a plain u64:
     // the event-loop closure is `move`, and a plain u64 would be
@@ -519,6 +555,11 @@ fn main() {
         last_clock_wall: Instant::now(),
         last_cpu_sample: None,
         restart_pending: None,
+        launch_pending: None,
+        board: board.clone(),
+        launched: launched.clone(),
+        fps_instant: 0.0,
+        last_fps_sample: (0, Instant::now()),
         input_dirty: false,
         repaint_deadline: None,
         cursor: (640.0, 400.0),
@@ -528,6 +569,7 @@ fn main() {
         pending_press: None,
         pending_release: false,
         last_chrome_pass: Instant::now(),
+        pause_at: pause_at.map(Duration::from_secs_f64),
     };
     let r = event_loop.run(move |event, elwt| app.handle_event(event, elwt));
     if let Err(e) = r {
@@ -544,13 +586,15 @@ fn main() {
     }
     {
         let mut proc = emu.lock().unwrap_or_else(|e| e.into_inner());
-        match proc.child.try_wait() {
-            Ok(Some(status)) => log_info!("gui: emulator exited: {status}"),
-            _ => {
-                let _ = proc.child.kill();
-                match proc.child.wait() {
-                    Ok(status) => log_info!("gui: emulator killed: {status}"),
-                    Err(e) => log_error!("gui: emulator wait error: {e}"),
+        if let Some(child) = proc.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => log_info!("gui: emulator exited: {status}"),
+                _ => {
+                    let _ = child.kill();
+                    match child.wait() {
+                        Ok(status) => log_info!("gui: emulator killed: {status}"),
+                        Err(e) => log_error!("gui: emulator wait error: {e}"),
+                    }
                 }
             }
         }
@@ -659,11 +703,14 @@ fn main() {
     if packed != 0 {
         let w = (packed >> 32) as u32;
         let h = (packed & 0xffffffff) as u32;
-        let scale = settings_snapshot.lock().ok().map(|snap| snap.window_scale);
-        // Audit M5: exit_save_to refuses to overwrite an
-        // unparsable config with defaults (the old load+save
-        // here destroyed the saved settings in that case).
-        match settings::exit_save_to(&settings::config_path(), w, h, scale) {
+        let snap = settings_snapshot
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+        // Audit M5 + B v2 session restore: merge session
+        // fields from the snapshot, explicit-save fields from
+        // disk; refuse to overwrite an unparsable config.
+        match settings::exit_save_session_to(&settings::config_path(), w, h, &snap) {
             Ok(s) => log_info!(
                 "gui: window size {w}x{h} (zoom {}) saved to {}",
                 s.window_scale,
@@ -672,7 +719,7 @@ fn main() {
             Err(e) => log_warn!("gui: {e}"),
         }
     }
-    if recv == 0 && !is_rgb {
+    if recv == 0 && !is_rgb && launched.load(Ordering::SeqCst) {
         log_error!("gui: no DSI frames arrived — check the emulator log {log_path}");
         std::process::exit(2);
     }

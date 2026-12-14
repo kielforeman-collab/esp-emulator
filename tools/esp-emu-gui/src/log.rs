@@ -109,6 +109,10 @@ const PRE_FILE_CAP: usize = 200;
 
 /// Set the maximum verbosity (from `--log-level` / `--verbose`).
 /// Called once at startup, before any thread spawns.
+pub(crate) fn set_level(level: Level) {
+    MAX_LEVEL.store(level as u8, Ordering::SeqCst);
+}
+
 pub(crate) fn init(level: Level) {
     MAX_LEVEL.store(level as u8, Ordering::SeqCst);
     let _ = START.set(Instant::now());

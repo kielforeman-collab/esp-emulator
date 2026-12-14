@@ -47,6 +47,26 @@ binary as a child process; it does not touch the emulator core.
   files serve 200 with byte counts matching disk; live-browser
   rendering still needs a browser-task check.
 
+- **GUI B v2 slice 1 (Dec 14, 2026):** launcher home screen
+  (board cards Muse/AGC/CrowPanel with measured speeds, resume +
+  recents, firmware library table with chip/size/SHA-256/last
+  run/measured speed/profile, drag-drop .bin with chip
+  auto-detect from the ESP image header), running view with
+  grouped toolbar, status bar (state dot, identity counters,
+  geometry, core/GUI %), guest full-bleed with collapsible
+  session/console/stats drawers (closed by default), error /
+  paused (held-input count) / core-died (exit status, restart,
+  export log) banners, live stats sparklines (fps, frame ms,
+  core %), core controls (RV32 JIT on/off via `RV32_JIT`,
+  pacing + speed limit via bridge `--unpaced`/`--speed-limit`),
+  console search + level filter + export + GUI log-level,
+  session restore (theme, drawers, core controls, recents,
+  library metadata auto-saved on exit; firmware/board/scaling/
+  keys keep explicit-save), dark/light theme. Launch with no
+  `--firmware` to open the launcher; `--screen launcher` forces
+  it with a session running behind. Home button returns to the
+  launcher without stopping the core; Stop kills the core.
+
 ## Install
 
 ```sh

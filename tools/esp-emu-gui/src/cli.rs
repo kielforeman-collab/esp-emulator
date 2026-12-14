@@ -4,7 +4,7 @@ use crate::input::{self, parse_drag, parse_tap};
 use crate::log::Level;
 use crate::settings;
 
-pub(crate) const USAGE: &str = "usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>] [--verbose] [--log-level error|warn|info|debug]";
+pub(crate) const USAGE: &str = "usage: esp-emu-gui --firmware <bin> [--esp-emu <path>] [--chip esp32p4] [--cosim-tcp 127.0.0.1:5597] [--control-tcp 127.0.0.1:5556] [--board examples/boards/dsi-touch/board.json] [--touch-part touch] [--scaling nearest|linear] [--window-size 1920x800] [--tap \"X,Y@SECS\"] [--drag \"X1,Y1,X2,Y2@SECS\"] [--secs N] [--screenshot <png>] [--log <file>] [--verbose] [--log-level error|warn|info|debug] [--screen launcher|running] [--pause-at SECS]";
 
 pub(crate) fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -33,6 +33,10 @@ pub(crate) struct Cli {
     /// Maximum log verbosity (audit L5): `--verbose` is
     /// `--log-level debug`; if both are given the last wins.
     pub(crate) log_level: Level,
+    /// Initial screen (B v2): launcher even with firmware.
+    pub(crate) screen_launcher: bool,
+    /// Scripted pause at N seconds (harness screenshots).
+    pub(crate) pause_at: Option<f64>,
 }
 
 pub(crate) enum CliParse {
@@ -65,6 +69,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliParse, String> {
         screenshot: String::new(),
         log: "esp-emu-gui-emu.log".to_string(),
         log_level: Level::Info,
+        screen_launcher: false,
+        pause_at: None,
     };
     fn value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
         match args.get(*i + 1) {
@@ -129,6 +135,18 @@ pub(crate) fn parse_args(args: &[String]) -> Result<CliParse, String> {
                 let s = value(args, &mut i, "--log-level")?;
                 cli.log_level = Level::parse(s)
                     .ok_or_else(|| format!("bad --log-level {s:?} (want error|warn|info|debug)"))?;
+            }
+            "--screen" => {
+                let s = value(args, &mut i, "--screen")?;
+                cli.screen_launcher = match s {
+                    "launcher" => true,
+                    "running" => false,
+                    other => return Err(format!("bad --screen {other:?} (want launcher|running)")),
+                };
+            }
+            "--pause-at" => {
+                let s = value(args, &mut i, "--pause-at")?;
+                cli.pause_at = Some(s.parse().map_err(|_| format!("bad --pause-at {s:?}"))?);
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
