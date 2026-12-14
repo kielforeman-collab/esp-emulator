@@ -23,6 +23,8 @@ toml = "0.8"
 serde_json = "1.0"
 # Firmware library SHA-256 column (GUI B v2 slice 1).
 sha2 = "0.10"
+# Native file dialog (GUI B v2 slice 2; xdg-portal on Linux).
+rfd = "0.15"
 
 [profile.release]
 lto = "fat"

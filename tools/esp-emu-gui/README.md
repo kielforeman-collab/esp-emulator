@@ -67,6 +67,25 @@ binary as a child process; it does not touch the emulator core.
   it with a session running behind. Home button returns to the
   launcher without stopping the core; Stop kills the core.
 
+- **GUI B v2 slice 2 (Dec 14, 2026):** session profiles
+  (builtins Desk demo / Touch test / Perf / Headless + user
+  profiles saved from the live session, `--profile NAME`),
+  command palette (Ctrl/Cmd-K, filter + arrows/Enter) and
+  shortcuts overlay, touch visualization (active finger +
+  tap flash + multi-touch indicators; extra fingers are
+  indicators only — the GT911 model is single-point),
+  capture modes (touch direct / mouse grab with relative
+  motion / keyboard arrows+Space, Esc releases, bindings
+  suspended while keyboard-captured), zoom fit/1:1/2:1 +
+  pixel grid + nearest/linear scaling, peripherals panel
+  (display, board/chip, GT911/touch, parts detail), input
+  ack-latency stat (queue → control-tcp `ok`, held-pause
+  time excluded; guest poll + present add on top), and a
+  native open-file dialog (`rfd`, xdg-portal on Linux).
+  Harness flags: `--capture`, `--zoom`, `--pixel-grid`,
+  `--touch-viz/--no-touch-viz`, `--overlay palette|shortcuts`,
+  `--hold-touch "X,Y@SECS"`.
+
 ## Install
 
 ```sh
