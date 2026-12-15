@@ -55,6 +55,7 @@ pub use proto::{
 pub use proto::{CanFrame, TwaiBus, TwaiClaim, TwaiRx, TwaiTx};
 pub use proto::{UsbHostClaim, UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
 pub use proto::{SpiMasterClaim, SpiMasterResult, SpiMasterTransfer};
+pub use proto::{SdioClaim, SdioInterrupt, SdioTransfer};
 
 /// What a part's `lib.rs` needs.
 pub mod prelude {
@@ -67,7 +68,8 @@ pub mod prelude {
     pub use crate::proto::{CanFrame, TwaiBus};
     pub use crate::proto::{SpiMasterResult, SpiMasterTransfer};
     pub use crate::proto::{UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
-    pub use crate::{can_bus, can_send, spi_master, spi_master_transfer, usb_host, usb_transfer, Payload};
+    pub use crate::proto::SdioTransfer;
+    pub use crate::{can_bus, can_send, sdio, sdio_interrupt, spi_master, spi_master_transfer, usb_host, usb_transfer, Payload};
     pub use crate::{
         analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, lcd, play, reads_edges,
         reads_pwm, samples, serial, set_value, transmit, watches, wave, Device, State,
@@ -144,6 +146,24 @@ pub fn usb_host(port: u32) -> Claim {
 /// One claim per part; its buffer must hold the largest result.
 pub fn spi_master(cs: Option<u32>) -> Claim {
     Claim { what: Some(claim::What::SpiMaster(SpiMasterClaim { cs_pin: cs, ..Default::default() })) }
+}
+
+/// The claim to be the SDIO function on the chip's SD/MMC host: the
+/// firmware runs IDF's sdmmc IO driver and each CMD52/CMD53 to
+/// function 1 arrives at [`Device::on_bus`] as an [`SdioTransfer`]
+/// to answer (identification and function 0's CCCR/FBR/CIS are the
+/// host's card shell, not the part's). Assert DAT1 with
+/// [`sdio_interrupt`] from [`Device::poll`]. One per board; its
+/// buffer must hold the largest CMD53 (block size x blocks).
+pub fn sdio() -> Claim {
+    Claim { what: Some(claim::What::Sdio(SdioClaim {})) }
+}
+
+/// DAT1 asserted or released, at `at_ns`, as [`Device::poll`]
+/// returns it. Needs the [`sdio`] claim; the CCCR interrupt
+/// enables gate it as on a card.
+pub fn sdio_interrupt(asserted: bool, at_ns: u64) -> EmulatorMessage {
+    EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::SdioInterrupt(SdioInterrupt { asserted })) }
 }
 
 /// The claim to put a voltage on analog pad `pin`: the emulator refuses a pad

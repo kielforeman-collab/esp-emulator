@@ -1093,3 +1093,94 @@ on the VM, labelled).
   full-speed port (~3–5 h), LCD_CAM LCD side (~4–8 h).
 - P4 GPSPI3 (~2–4 h); S3 firmware-level proof once an
   Xtensa toolchain is available (~1–2 h).
+
+## SDIO function attach (patch 0021)
+
+The `sdio` claim routes on both chips; `sdio-host` (part as
+host of the chip's SDIO slave controller) remains gated —
+that controller model is the remainder below.
+
+- Patch `0021-sdio-function-attach.patch` (3 files, +25/−0):
+  `BoardModel::sdio_devices`, fresh after every reset as
+  `i2c_devices` are. P4 wires the function at the ESP-Hosted
+  slot-1 pins (CLK 18, CMD 19, D0-D3 14-17); S3 routes it to
+  the slot whose clock the firmware puts on a pad. DAT1 is
+  sampled with the device tick on both chips, not only after
+  a command — a function asserting between commands (the
+  part's poll schedule) otherwise never raises the slot's
+  RINTSTS SDIO bit or the P4 D1 pad level, and
+  `sdmmc_io_wait_int` times out. That was found by the live
+  proof below, not by unit tests.
+- Bridge: the card shell answers identification
+  (CMD5/CMD3/CMD7, RCA 1, one function) and function 0
+  (CCCR/FBR/CIS, IOE/IOR/IEN, bus width, block sizes, abort
+  and I/O reset); CMD52/CMD53 to function 1 forward to the
+  part as `SdioTransfer` (CMD53 write dispatched whole at
+  the end of the data phase, read fetched whole at its
+  start; ack false is no-response on CMD52, a data timeout
+  on CMD53 read, a missing CRC status on CMD53 write).
+  `SdioInterrupt` poll messages drive DAT1, gated by the
+  CCCR interrupt enables as on a card — firmware must write
+  CCCR IEN itself; `sdmmc_io_enable_int` only configures
+  the host pin (also found live).
+- esp-part SDK: `sdio()` claim, `sdio_interrupt(asserted,
+  at_ns)`. New example part `sdio_function` (97,796 B wasm)
+  + `examples/boards/sdio-function`: function 1 ID/version,
+  interrupt register, 512-byte CMD53 scratch echo.
+- Recount: **32 wasm parts, 31 fully routed** on their
+  board's chip. Remaining partial: CSI gated on S3 (no host
+  there); sdio-host kind no example part claims.
+
+### Live proof (P4, IDF v5.5.5)
+
+`test_apps/sdio_function` (stock sdmmc IO driver, slot 1,
+4-bit, CLK 18/CMD 19/D0-D3 14-17) through the bridge
+`--chip esp32p4 --cosim-board
+examples/boards/sdio-function/board.json`, real
+sdio_function.wasm, paced:
+
+```
+SDIO: io_functions=1
+SDIO: id=S ver=1
+SDIO: cmd53 byte echo ok
+SDIO: cmd53 block echo ok
+SDIO: wait_int=ESP_OK pending=1
+SDIO_FUNCTION PASSED
+```
+
+CMD53 byte mode 64 B and block mode 512 B echo through the
+scratch window; DAT1 triggered by register write, waited
+with `sdmmc_io_wait_int`, cleared by register write. Log:
+`esp-live-runs/sdio-function/bridge.log`. S3 proof is
+model/bus unit tests only (no Xtensa toolchain on the VM,
+labelled).
+
+### Tests (SDIO attach)
+
+- esp32p4 71/71, esp32s3 173/173, esp-soc 625 pass (7 NAT
+  sandbox failures, known); clippy `-D warnings` clean
+  esp-soc/esp32p4/esp32s3.
+- Bridge 38/38 + 3 ignored (gate table: sdio routed both
+  chips, sdio-host gated); esp-parts-host 9/9;
+  sdio_function part 2/2; channel_proof all PASS incl.
+  SDIO part side.
+- Patch 0021 verified applying byte-for-byte onto the
+  pre-change tree (3 files cmp-identical). Pristine
+  09d6678 + 0001–0021 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat shape as
+  0011/0013–0020.
+
+### Remainder after patch 0021, priced (AI hours)
+
+- SDIO slave controller (~4–6 h): the `sdio-host` claim —
+  part as host of the chip's SDIO slave (S3/P4 SLCHOST
+  register model + SdioHostTransfer routing). Last gated
+  claim kind.
+- Depth: SDIO multi-function/CIS from the part, CMD53
+  suspend/resume, high-speed timing (~2–4 h); spi_slave_hd
+  half-duplex (~3–5 h); TWAI arbitration/error generation
+  (~4–8 h); CAN FD (~6–10 h); CSI D-PHY/ECC-CRC/ISP
+  (~4–8 h); USB P4 full-speed port (~3–5 h); LCD_CAM LCD
+  side (~4–8 h).
+- P4 GPSPI3 (~2–4 h); S3 firmware-level proof once an
+  Xtensa toolchain is available (~1–2 h).

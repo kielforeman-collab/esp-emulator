@@ -1,0 +1,3 @@
+{ "parts": {
+    "function": { "module": "sdio_function.wasm" }
+} }

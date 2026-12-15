@@ -13,7 +13,10 @@
 //! phase 1b report). SPI master: the spi_master part clocking a
 //! transfer on handshake rise (patch 0020; the firmware-level
 //! exchange through the GP-SPI slave model is the bridge run in
-//! the phase 1b report).
+//! the phase 1b report). SDIO: the sdio_function part answering
+//! CMD52/CMD53 as the bridge's card shell forwards them (patch
+//! 0021; the firmware-level exchange through the SDMMC host is
+//! the bridge run in the phase 1b report).
 //! Firmware-level proof needs an S3 toolchain this VM lacks
 //! (no Xtensa GCC; IDF here is RISC-V only), so this is the
 //! real-part evidence beside the bridge unit tests, the P4
@@ -516,6 +519,50 @@ fn main() {
         "SPI master spi_master (part side): handshake transfer clocked, state {:?}",
         state.values
     );
+
+    // SDIO part side: sdio_function on sdio-function board.
+    // CMD52 ID read and a CMD53 scratch echo, as the bridge
+    // shell forwards function 1.
+    let mut router = load(&examples, "sdio-function");
+    assert_eq!(router.parts_with("sdio"), vec![0]);
+    let sdio_req = |t: SdioTransfer| BusRequest {
+        correlation_id: 1,
+        op: Some(bus_request::Op::Sdio(t)),
+    };
+    let reply = router.parts[0]
+        .on_bus(&sdio_req(SdioTransfer {
+            slot: 1,
+            function: 1,
+            ..Default::default()
+        }))
+        .expect("cmd52 id");
+    assert_eq!((reply.ack, reply.data), (true, vec![b'S']));
+    let data: Vec<u8> = (0..64u8).map(|i| i ^ 0xa5).collect();
+    router.parts[0]
+        .on_bus(&sdio_req(SdioTransfer {
+            slot: 1,
+            function: 1,
+            address: 0x100,
+            extended: true,
+            write: true,
+            incrementing: true,
+            data: data.clone(),
+            ..Default::default()
+        }))
+        .expect("cmd53 write");
+    let reply = router.parts[0]
+        .on_bus(&sdio_req(SdioTransfer {
+            slot: 1,
+            function: 1,
+            address: 0x100,
+            extended: true,
+            incrementing: true,
+            read_len: 64,
+            ..Default::default()
+        }))
+        .expect("cmd53 read");
+    assert_eq!(reply.data, data, "scratch echo");
+    println!("SDIO sdio_function (part side): CMD52 id=S, CMD53 64 B echo ok");
 
     println!("channel_proof: all channels PASS");
 }

@@ -1,0 +1,66 @@
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -63,6 +63,13 @@
+     fn gpio_events(&self) -> u64 { 0 }
+     /// Devices on the I2C buses: (bus, 7-bit address, device).
+     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> { Vec::new() }
++    /// SDIO functions on the SD/MMC host's bus, fresh after every reset as
++    /// `i2c_devices` are. The P4 wires them at the ESP-Hosted slot-1 pins
++    /// (CLK 18, CMD 19, D0-D3 14-17); the S3 routes them to whichever slot's
++    /// clock the firmware puts on a pad, as its SD card socket does. Empty
++    /// on a board with no SDIO function; a board that returns one replaces
++    /// any SD card in the socket.
++    fn sdio_devices(&mut self) -> Vec<Box<dyn esp_periph::sdmmc::SdDevice>> { Vec::new() }
+     /// Give the board's camera a picture to look at (RGB888).
+     fn set_camera_picture(&mut self, _p: crate::picture::Picture) -> Result<(), &'static str> { Err("no camera on this board") }
+     /// Next camera frame in the sensor's register-selected wire format, with its size.
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -455,6 +455,7 @@
+                 _ => {}
+             }
+         }
++        for dev in self.board.sdio_devices() { self.periph.attach_sd(crate::periph::SdPins::HOSTED, dev); }
+         for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
+         self.refresh_tick_budget();
+     }
+@@ -1221,6 +1222,9 @@
+         let edges = self.board.uses_gpio_edges();
+         if edges { self.board.advance_to(self.cycles); }
+         self.irq_dirty |= self.periph.tick(cycles as u64);
++        // A board SDIO function asserts DAT1 between commands (its own
++        // schedule), so sample it with the tick, not only after a command.
++        if self.periph.has_sdio { self.sync_sdio(); }
+         if self.uart_busy { self.pace_uart_input(cycles); }
+         if self.uart_pins {
+             let routes = [0, 1, 2, 3, 4].map(|port| self.periph.uart_route(port));
+--- a/esp32s3/src/bus.rs
++++ b/esp32s3/src/bus.rs
+@@ -341,6 +341,13 @@
+         for (bus, address, device) in self.board.i2c_devices() {
+             self.periph.i2c[bus as usize].attach(address, device);
+         }
++        let sdio = self.board.sdio_devices();
++        if !sdio.is_empty() {
++            // The function answers on the slot whose clock the firmware
++            // routes to a pad (`Peripherals::sd_routes`), in place of a card.
++            self.periph.sdmmc.devices.clear();
++            for dev in sdio { self.periph.sdmmc.attach(dev); }
++        }
+         for (pin, level) in self.board.input_levels() {
+             self.irq_dirty |= self.periph.gpio.set_input(pin, level);
+         }
+@@ -991,6 +998,13 @@
+         // Reads may flush before the periodic backstop. Refresh for either edge
+         // of a clocked source, without breaking every block that polls MMIO.
+         self.irq_dirty |= self.periph.tick(cycles as u64);
++        // A board SDIO function asserts DAT1 between commands: sample
++        // the edge into RINTSTS with the tick (the D1 pad level itself
++        // follows the routed slot, which only a command resolves).
++        if self.periph.sdmmc.devices.iter().any(|d| d.io()) {
++            self.periph.sdmmc.route = self.periph.sd_routes();
++            if self.periph.sdmmc.poll_sdio() { self.irq_dirty = true; }
++        }
+         if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
+         if self.uart_pins {
+             for input in self.board.uart_rx(self.cycles) {
