@@ -790,6 +790,17 @@ struct PartRuntime {
     /// An SPI-master claim/transfer is in flight: small chunks
     /// so resolution and completion land promptly.
     spi_fast_chunks: bool,
+    /// SdioHostTransfers waiting for their stamped start:
+    /// (due part ns, part index, transfer).
+    sdio_pending: Vec<(u64, usize, esp_parts_host::proto::SdioHostTransfer)>,
+    /// DAT1 level last sent to the sdio-host claimant; None
+    /// until the claim's first service (the level as the claim
+    /// is accepted, proto SdioInterrupt) and after a chip reset.
+    sdio_irq_sent: Option<bool>,
+    /// An SDIO-host claim is on the board: small chunks so a
+    /// DAT1 assertion and a queued command land promptly
+    /// between firmware runs.
+    sdio_fast_chunks: bool,
 }
 
 impl PartRuntime {
@@ -958,12 +969,13 @@ impl PartRuntime {
                     // the async queue and answers every one.
                     self.usb_pending.push((due, idx, t));
                 }
-                Some(Payload::SdioHostTransfer(_)) => self.log_once(
-                    "sdio-host-gated",
-                    format!(
-                        "SdioHostTransfer from part {name} dropped: no SDIO slave controller model"
-                    ),
-                ),
+                Some(Payload::SdioHostTransfer(t)) => {
+                    // Scheduled at its stamped start (proto
+                    // SdioHostTransfer); service_sdio_host runs
+                    // it against the chip's SDIO slave and
+                    // answers every one.
+                    self.sdio_pending.push((due, idx, t));
+                }
                 Some(Payload::SdioInterrupt(i)) => {
                     // DAT1 from the sdio claimant (patch 0021).
                     let routed = state
@@ -1067,6 +1079,7 @@ impl PartRuntime {
         self.service_usb(m, state, now_ns);
         self.service_twai(m, state, now_ns);
         self.service_spi_master(m, state, now_ns);
+        self.service_sdio_host(m, state, now_ns);
         // I2S: format on change, then the raw frames clocked out.
         for port in m.bus.i2s_ports() {
             let tx_part = (0..64u32).find_map(|pin| {
@@ -1532,6 +1545,158 @@ impl PartRuntime {
         self.spi_fast_chunks = !claims.is_empty();
     }
 
+    /// Answer due SDIO-host transfers without running them
+    /// (EN low, chip reset): responded=false, proto
+    /// SdioHostResult. `all` answers the whole queue (reset);
+    /// otherwise only those due by `now_ns`.
+    fn fail_sdio_pending(&mut self, state: &BridgeState, now_ns: u64, all: bool) {
+        use esp_parts_host::proto::*;
+        let Some(router) = &state.parts else {
+            self.sdio_pending.clear();
+            return;
+        };
+        let mut waiting = Vec::new();
+        for (due, idx, t) in std::mem::take(&mut self.sdio_pending) {
+            if all || due <= now_ns {
+                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::SdioHostResult(SdioHostResult {
+                        id: t.id,
+                        responded: false,
+                        data: Vec::new(),
+                    })),
+                });
+            } else {
+                waiting.push((due, idx, t));
+            }
+        }
+        self.sdio_pending = waiting;
+    }
+
+    /// SDIO-host service between run chunks (patch 0022): the
+    /// part is the host, the chip's SDIO slave the card. Due
+    /// commands run in the order sent against
+    /// `SocBus::sdio_slave_transfer` (identification is the
+    /// model's), every one answered; a transfer from a part
+    /// without the claim, or on a chip with no slave (P4,
+    /// gated at board load), answers responded=false. DAT1
+    /// changes go to the claimant as SdioInterrupt, the level
+    /// first as the claim is accepted (proto).
+    fn service_sdio_host<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) {
+        use esp_parts_host::proto::*;
+        use esp_soc::SocBus;
+        let Some(router) = &state.parts else { return };
+        let claimant = router.lock().unwrap().sdio_host_claim();
+        self.sdio_fast_chunks = claimant.is_some();
+        if claimant.is_none() && self.sdio_pending.is_empty() {
+            return;
+        }
+        let level = m.bus.sdio_slave_interrupt();
+        if let (Some(idx), Some(asserted)) = (claimant, level) {
+            if self.sdio_irq_sent != Some(asserted) {
+                self.sdio_irq_sent = Some(asserted);
+                eprintln!("[bridge] SDIO DAT1 {}", if asserted { "asserted" } else { "released" });
+                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::SdioInterrupt(SdioInterrupt {
+                        asserted,
+                    })),
+                });
+            }
+        }
+        self.sdio_pending.sort_by_key(|(due, _, _)| *due);
+        let mut waiting = Vec::new();
+        for (due, idx, t) in std::mem::take(&mut self.sdio_pending) {
+            if due > now_ns {
+                waiting.push((due, idx, t));
+                continue;
+            }
+            let Some(x) = t.transfer else {
+                waiting.push((due, idx, t));
+                continue;
+            };
+            let (responded, data) = if claimant != Some(idx) {
+                self.log_once(
+                    "sdio-host-unclaimed",
+                    format!("SdioHostTransfer id={} from a part without the sdio-host claim answered responded=false", t.id),
+                );
+                (false, Vec::new())
+            } else {
+                let xfer = esp_soc::SdioHostTransfer {
+                    function: x.function,
+                    address: x.address,
+                    extended: x.extended,
+                    write: x.write,
+                    data: x.data.clone(),
+                    read_len: x.read_len,
+                    block_mode: x.block_mode,
+                    block_size: x.block_size,
+                    incrementing: x.incrementing,
+                    read_after_write: x.read_after_write,
+                };
+                match m.bus.sdio_slave_transfer(&xfer) {
+                    Some(Ok(data)) => {
+                        eprintln!(
+                            "[bridge] SDIO {} id={} fn{} addr={:#x} {} {} bytes",
+                            if x.extended { "CMD53" } else { "CMD52" },
+                            t.id,
+                            x.function,
+                            x.address,
+                            if x.write { "write" } else { "read" },
+                            if x.write { x.data.len() } else { data.len() },
+                        );
+                        (true, data)
+                    }
+                    Some(Err(())) => {
+                        eprintln!(
+                            "[bridge] SDIO {} id={} fn{} addr={:#x}: no response",
+                            if x.extended { "CMD53" } else { "CMD52" },
+                            t.id,
+                            x.function,
+                            x.address
+                        );
+                        (false, Vec::new())
+                    }
+                    None => {
+                        self.log_once(
+                            "sdio-host-no-slave",
+                            format!("SdioHostTransfer id={} answered responded=false: this chip has no SDIO slave controller", t.id),
+                        );
+                        (false, Vec::new())
+                    }
+                }
+            };
+            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                sim_time_ns: now_ns,
+                payload: Some(emulator_message::Payload::SdioHostResult(SdioHostResult {
+                    id: t.id,
+                    responded,
+                    data,
+                })),
+            });
+        }
+        self.sdio_pending = waiting;
+        // A command can raise or clear DAT1 (INT_CLR): tell the
+        // claimant in the same service, in order after results.
+        if let (Some(idx), Some(asserted)) = (claimant, m.bus.sdio_slave_interrupt()) {
+            if self.sdio_irq_sent != Some(asserted) {
+                self.sdio_irq_sent = Some(asserted);
+                eprintln!("[bridge] SDIO DAT1 {}", if asserted { "asserted" } else { "released" });
+                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::SdioInterrupt(SdioInterrupt {
+                        asserted,
+                    })),
+                });
+            }
+        }
+    }
+
     /// TWAI service between run chunks (patch 0015): resolve
     /// each claim to a controller by its routed pads, tell the
     /// part the bus state on change (TwaiBus), hand completed
@@ -1788,6 +1953,11 @@ impl PartRuntime {
         self.csi_state = None;
         // Scheduled TwaiRx drop on reset (proto); bus state is
         // re-told from the fresh controllers.
+        // Scheduled SdioHostTransfers answer responded=false
+        // on chip reset (proto); DAT1 is re-told from the fresh
+        // slave at the next service.
+        self.fail_sdio_pending(state, (m.seconds() * 1e9) as u64, true);
+        self.sdio_irq_sent = None;
         self.twai_rx.clear();
         self.twai_bus_sent.clear();
         // USB: the device goes away with the chip; the queue
@@ -1893,6 +2063,7 @@ fn run_machine<S: esp_soc::Soc>(
         }
         runtime.twai_fast_chunks = router.lock().unwrap().has_kind("twai");
         runtime.spi_fast_chunks = router.lock().unwrap().has_kind("spi-master");
+        runtime.sdio_fast_chunks = router.lock().unwrap().has_kind("sdio-host");
     }
     eprintln!(
         "[bridge] running {} (guest console follows)",
@@ -1969,6 +2140,9 @@ fn run_machine<S: esp_soc::Soc>(
         if runtime.en.held() {
             let now_ns = runtime.part_now_ns(&m);
             runtime.poll(cfg, &state, now_ns, state.pin_levels(m.bus.gpio_input()));
+            // EN low: due SDIO-host commands answer
+            // responded=false (proto SdioHostResult).
+            runtime.fail_sdio_pending(&state, now_ns, false);
             if runtime.apply_due(&mut m, &state, now_ns) == Some(true) {
                 m.reboot();
                 state.tap.reset();
@@ -2019,7 +2193,7 @@ fn run_machine<S: esp_soc::Soc>(
                 stop
             }
             None => {
-                if runtime.twai_fast_chunks || runtime.spi_fast_chunks {
+                if runtime.twai_fast_chunks || runtime.spi_fast_chunks || runtime.sdio_fast_chunks {
                     m.run(10_000)
                 } else {
                     m.run(2_000_000)

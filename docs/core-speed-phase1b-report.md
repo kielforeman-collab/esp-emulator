@@ -1184,3 +1184,122 @@ labelled).
   side (~4–8 h).
 - P4 GPSPI3 (~2–4 h); S3 firmware-level proof once an
   Xtensa toolchain is available (~1–2 h).
+
+## SDIO slave controller (patch 0022)
+
+The `sdio-host` claim routes on the ESP32-S3; it is gated on
+the ESP32-P4. Premise correction, verified against IDF v5.5.5:
+neither chip has a stock SDIO slave driver — `SOC_SDIO_SLAVE_SUPPORTED`
+is set only for esp32/esp32c5/esp32c6/esp32c61, with no
+`hal/esp32s3` or `hal/esp32p4` `sdio_slave_ll.h`, and
+`esp_driver_sdio` builds `sdio_slave.c` only under that config.
+The P4 has no SDIO slave hardware at all (SDMMC host only,
+0x50083000; no HINF/SLC/SLCHOST in its reg_base list), so no P4
+live proof is possible and none is claimed. The S3 does carry
+the blocks (HINF 0x6000B000, SLCHOST 0x60015000, SLC
+0x60018000; reg_base.h:19,26,29; SLC0 source 11,
+interrupts.h:30), so the model mounts there, labelled as the
+shared HINF/SLC/SLCHOST layout rather than an S3-verified one.
+
+- Patch `0022-sdio-slave-controller.patch` (10 files,
+  +968/−711): the C6's SDIO slave model moves to shared
+  `esp-periph/src/sdio_slave.rs` (C6 keeps bus glue +
+  re-export; its tests move with it), mounts on the S3
+  (SLC delta 0x1000 with source 11, HINF/SLCHOST aliases),
+  SLC DMA kicked on link-start writes into SRAM. `esp-soc`
+  gains `SdioHostTransfer` + `SocBus::sdio_slave_transfer` /
+  `sdio_slave_interrupt` (default None = no controller, the
+  P4). The S3 hook identifies the card first when unselected
+  (CMD5 OCR, CMD3, CMD7; re-identifies after I/O reset), then
+  CMD52 (R5 low byte; error flags not carried — labelled
+  stub), or CMD53 chunked 512 B byte-mode / 511 blocks, FIFO
+  chunks at `FIFO_END - remaining`, register chunks advancing
+  when incrementing.
+- Bridge: gate table routes sdio-host on S3, gates P4 with the
+  reason named at board load. `SdioHostTransfer` poll messages
+  queue by stamped start and run in order in
+  `service_sdio_host` between chunks (fast chunks while the
+  claim is present); every command is answered
+  `SdioHostResult` — unclaimed, gated-chip, EN-low (due
+  commands) and chip-reset (whole queue) answer
+  `responded=false`, per proto. DAT1 goes to the claimant as
+  `SdioInterrupt`: the level as the claim is accepted, then
+  every change, re-told after reset. Proto unchanged: the
+  messages already existed exactly as needed.
+- esp-part SDK: `sdio_host()` claim, `sdio_host_transfer(t,
+  at_ns)`, `Device::on_sdio_host_result` /
+  `on_sdio_interrupt`. parts-host: `Router::sdio_host_claim()`
+  (exclusivity + `part_on_message` requirement already
+  enforced; second claimant refused, tested). New example
+  part `sdio_host` (169,593 B wasm) + `examples/boards/sdio-host`:
+  CCCR read, IOE1, IOR1 retry until IOREADY1, IENM+IEN1,
+  CONF_W0 scratch write/read, 32 B CMD53 FIFO packet, DAT1
+  wait, INT_RAW..PKT_LEN read, echo packet read, INT_CLR.
+- `test_apps/sdio_slave`: direct-register S3 firmware echo
+  (the `sdio_slave_hal` sequence), labelled unbuilt — no
+  Xtensa toolchain on the VM and no stock driver for the S3;
+  host syntax-checked only (64-bit pointer-cast warnings are
+  the host check, not the 32-bit target).
+- Recount: **33 wasm parts** (part_inventory: 33 distinct),
+  31 fully routed on both chips; the two partials are exact:
+  CSI gated on S3 (ov5647, routes on its P4 board) and
+  sdio-host gated on P4 (sdio_host, routes on its S3 board) —
+  both are chips without that hardware. Every claim kind now
+  routes on at least one chip; `TimeClaim` remains refused by
+  both hosts for parts (proto/PART_ABI, by design).
+
+### Proof (bus + part side; no S3 firmware run possible here)
+
+esp32s3 bus test `the_sdio_slave_answers_an_external_host`
+runs the firmware register sequence (IOREADY1, FUNC1_INT_ENA,
+SLC enables, receive descriptor) and the host side through
+`SocBus::sdio_slave_transfer`: CCCR 0x32, IOE/IOR/IEN, CONF_W0
+0x5a read-back, CMD53 FIFO packet `hello sdio slave` into the
+descriptor (TX_SUC_EOF, owner cleared, SLC0 source 11
+asserted), echo link + LEN_CONF + INTVEC_TOHOST raising DAT1,
+INT_RAW NEW_PACKET|1 with PKT_LEN 16, echo bytes equal,
+INT_CLR releasing DAT1. channel_proof drives the real
+sdio_host.wasm through the same sequence part-side:
+
+```
+SDIO host sdio_host (part side): 13 commands, DAT1 echo ok, state {"cccr": "50", "commands": "13", "dat1": "true", "echo": "hello from the sdio_host part!!!", "echo_ok": "true", "int_raw": "8388609", "pkt_len": "32", "ready": "2", "retries": "0", "scratch": "90", "stage": "Done"}
+channel_proof: all channels PASS
+```
+
+No bridge live run: the only firmware for this end is S3
+Xtensa, which this VM cannot build; the bridge service is
+covered by its gate-table test and the two proofs above
+meeting at the `SocBus` hook. Labelled, not overstated.
+
+### Tests (SDIO slave)
+
+- esp-periph 173/173, esp32c6 68/68, esp32s3 174/174,
+  esp32p4 71/71, esp-soc 625 pass (7 NAT sandbox failures,
+  known); clippy `-D warnings` clean
+  esp-periph/esp-soc/esp32c6/esp32s3/esp32p4.
+- Bridge 38/38 + 3 ignored (gate table: sdio-host routes S3,
+  gated P4; one pre-existing shim.rs clippy warning, labelled);
+  esp-parts-host 9/9; sdio_host part 2/2, wasm built;
+  channel_proof all PASS incl. SDIO host part side;
+  part_inventory 33 distinct parts. `cargo fmt --check` diffs
+  in bridge/parts-host/esp-part are pre-existing tree state;
+  the new part is fmt-clean.
+- Patch 0022 verified applying byte-for-byte onto the
+  pre-change tree (10 files cmp-identical, 1 deletion).
+  Pristine 09d6678 + 0001–0022 not re-verified from a fresh
+  clone (execution-risk approval needed), same caveat shape
+  as 0011/0013–0021.
+
+### Remainder after patch 0022, priced (AI hours)
+
+- No gated claim kinds remain. Depth: SDIO slave SLC1/second
+  link, CMD53 suspend/resume, R5 error flags in
+  `SdioHostResult` (proto extension), multi-function slave
+  (~2–4 h); SDIO function multi-function/CIS from the part,
+  high-speed timing (~2–4 h); spi_slave_hd half-duplex
+  (~3–5 h); TWAI arbitration/error generation (~4–8 h);
+  CAN FD (~6–10 h); CSI D-PHY/ECC-CRC/ISP (~4–8 h); USB P4
+  full-speed port (~3–5 h); LCD_CAM LCD side (~4–8 h).
+- P4 GPSPI3 (~2–4 h); S3 firmware-level proof (incl. the
+  sdio_slave test app live through the bridge) once an Xtensa
+  toolchain is available (~1–2 h).

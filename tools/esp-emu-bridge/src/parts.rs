@@ -724,7 +724,12 @@ pub mod channels {
             "csi" if chip != "esp32p4" => {
                 Some("this chip has no MIPI CSI host (the P4 host model is patch 0016)")
             }
-            "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
+            // The S3 carries HINF/SLCHOST/SLC (patch 0022); the
+            // P4 has no SDIO slave at all (SDMMC host only), so
+            // the claim is gated there as CSI is gated on the S3.
+            "sdio-host" if chip != "esp32s3" => Some(
+                "this chip has no SDIO slave controller (SDMMC host only; the S3 slave model is patch 0022)",
+            ),
             _ => None,
         }
     }
@@ -1071,9 +1076,9 @@ pub mod channels {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
-            // Gated on both, reason named: the SDIO slave
-            // controller has no model yet.
-            assert!(gate_reason("esp32s3", "sdio-host").is_some());
+            // SDIO host routes on the S3 (patch 0022 slave
+            // model), gated on the P4, which has no SDIO slave.
+            assert_eq!(gate_reason("esp32s3", "sdio-host"), None);
             assert!(gate_reason("esp32p4", "sdio-host").is_some());
             // CSI routes on the P4 (patch 0016 host model), gated on S3.
             assert_eq!(gate_reason("esp32p4", "csi"), None);

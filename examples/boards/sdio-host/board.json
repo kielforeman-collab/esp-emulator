@@ -1,0 +1,3 @@
+{ "parts": {
+    "host": { "module": "sdio_host.wasm" }
+} }
