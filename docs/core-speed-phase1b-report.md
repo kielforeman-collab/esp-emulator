@@ -655,6 +655,119 @@ probe id 0x5647 over the part's I2C claim. Log:
   fresh clone (execution-risk approval needed), same
   caveat shape as 0011/0013/0014/0015.
 
+
+## Slice 3 remainder — USB host async queue (patch 0017, 2026-12-14)
+
+The gated usb-host claim now routes on both chips. Recount
+exact: 30 wasm parts (panel_common is a library; usb_host is
+new with this slice), 29 fully routed on their board's chip;
+the remaining partials are P4-specific gates on boards whose
+chip is the S3 (analog, I2S RX, DVP), plus SPI-master/SDIO/
+SDIO-host claim kinds no example part claims. The part is
+the host, the chip the device: it enumerates the firmware's
+USB device itself and runs every transfer.
+
+### esp32sim patch 0017
+
+`0017-usb-host-async-queue.patch` (4 files, +843/−45). The
+cable (`esp-periph/src/usb_otg/link.rs`) carried one request
+at a time for the synchronous script host; it now also
+carries one tagged transfer per endpoint at once
+(`submit_tagged`; completions queued oldest-first with tag
+and bytes-sent; `cancel_tag`; partial IN data on
+Cancelled/Disconnected), transactions wire-serialized and
+frame-budgeted exactly as before, NAK retry at the next
+(micro)frame. The script host's one-at-a-time `submit` is
+unchanged. New `esp-soc/src/usb_host/queue.rs` is the async
+queue the proto describes: it powers the port, debounces a
+pull-up (100 ms), resets the bus and reports UsbLink
+attached at the reset's speed; transfers queue per endpoint
+in order, different endpoints side by side, up to 64
+waiting, timeout from submission (0 = until detach), every
+transfer answered exactly once (Ok/Stall/Timeout/NoDevice/
+Overflow/Refused — malformed, duplicate-id and over-cap
+refused, detached NoDevice). Endpoint packet sizes are
+snooped from the descriptors the part reads (EP0 from the
+device descriptor, bulk/interrupt from the configuration);
+its SET_CONFIGURATION and CLEAR_FEATURE(ENDPOINT_HALT)
+reset data toggles. Only port 0 is modelled (S3 full-speed,
+P4 high-speed DWC2; the P4 full-speed controller has no
+model), so a claim on another port gates at board load and
+its transfers are refused, said once. Honest stubs: no
+suspend/resume/remote-wakeup from the part, isochronous
+served like bulk with none of its timing, no hubs, cable
+never pulled except by the firmware detaching or a chip
+reset (which cycles VBUS and re-enumerates).
+
+### Bridge, SDK, example part
+
+- `gate_reason`: usb-host routes both chips; remaining
+  gates SPI-master/SDIO/SDIO-host both chips, CSI/DVP/analog
+  per chip as before. The bridge attaches the cable on first
+  service, submits due UsbTransfers, delivers UsbLink/
+  UsbResult to the claimant, answers unclaimed/unmodelled-
+  port transfers Refused, and resets the queue on chip reset
+  (transfers NoDevice, detached, VBUS cycle).
+- esp-part SDK gains the USB surface: `usb_host(port)`
+  claim, `Device::on_usb_link`/`on_usb_result`,
+  `usb_transfer(...)` from poll.
+- New example part `examples/parts/usb_host` (174,804 B
+  wasm) + `examples/boards/usb-host`: enumerates the device
+  (device descriptor, SET_ADDRESS, configuration,
+  SET_CONFIGURATION), then pings the first bulk OUT/IN pair;
+  state shows stage/speed/VID:PID/endpoints/received;
+  `part host input ping` repeats the exchange.
+
+### Live proof (VM, 2026-12-14)
+
+ESP-IDF v5.5.5 `tusb_serial_device` (TinyUSB CDC-ACM echo)
+built for ESP32-P4, bridge `--chip esp32p4 --unpaced
+--cosim-board examples/boards/usb-host/board.json`, real
+usb_host.wasm. Exact lines:
+
+```
+[parts-host] loaded part host (usb_host) ...: 1 claim(s), kinds: usb-host
+[bridge] usb-host claim by part host: cable attached on port 0, part enumerates the device
+I (42) TinyUSB: TinyUSB Driver installed on port 1
+[bridge] usb-host link attached (Some(High)) to part host
+[bridge] usb-host transfer 1 Ok: 18 bytes in, 0 sent
+[bridge] usb-host transfer 4 Ok: 75 bytes in, 0 sent
+[bridge] usb-host transfer 6 Ok: 0 bytes in, 28 sent
+[bridge] usb-host transfer 7 Ok: 28 bytes in, 0 sent
+part host state => ok config=1 endpoints=0x81/3:8 0x02/2:512 0x82/2:512
+  pid=0x4001 received=ping from the usb_host part sent=28
+  speed=2 stage=Done vid=0x303a
+```
+
+Enumeration exact: VID 0x303a PID 0x4001, configuration 1,
+interrupt IN 0x81 (8 B), bulk OUT 0x02 / IN 0x82 (512 B,
+high speed), 28-byte ping echoed by the CDC firmware.
+Log: `esp-live-runs/usb-host/bridge.log`. S3 has no Xtensa
+toolchain on this VM, so its proof is the queue's fake
+full-speed device tests plus the DWC2 register tests; the
+S3 cable is the same link code at full speed.
+
+### Tests (USB host)
+
+- esp-soc queue 2/2 new (fake full-speed device:
+  NoDevice/Refused before attach, debounce+reset attach,
+  descriptor enumeration with MPS snooping, SET_CONFIGURATION,
+  bulk OUT+IN side by side past NAKs; timeout, detach
+  answering every transfer with the link event first).
+  esp-periph 156/156, esp32p4 63/63, esp32s3 173/173.
+  Clippy `-D warnings` clean esp-periph + esp-soc.
+- Bridge 38/38 + 3 ignored (gate table: usb-host routed);
+  esp-parts-host 9/9; usb_host part 1/1 (enumeration state
+  machine against canned results); esp-part tests pass, its
+  one clippy error (`manual_is_multiple_of`, line 557) is
+  pre-existing on this toolchain and untouched.
+  channel_proof: all channels PASS, USB part-side line added.
+- Patch 0017 verified applying byte-for-byte onto the
+  pre-change tree (4 files cmp-identical). Pristine 09d6678
+  + 0001–0017 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat shape as
+  0011/0013/0014/0015/0016.
+
 ## Remainder after slice 3, priced (AI hours)
 
 - TWAI depth beyond patch 0015: bit-level arbitration and
@@ -666,8 +779,10 @@ probe id 0x5647 over the part's I2C claim. Log:
   packet ECC/CRC error injection, ISP colour management
   (~4–8 h together, gated on firmware need). P4 LCD_CAM
   DVP receiver remains the camera gap (~4–6 h, below).
-- USB host async transfer queue over esp-soc's script stack
-  (~4–8 h); SPI slave model (~3–5 h); SDIO function attach
+- USB depth beyond patch 0017: P4 full-speed controller
+  (port 1) model (~3–5 h), suspend/resume/remote-wakeup
+  from the part (~1–2 h), isochronous scheduling (~2–4 h);
+  SPI slave model (~3–5 h); SDIO function attach
   CMD52/53 (~3–5 h) and SDIO slave controller (~4–6 h). No
   example part needs these yet.
 - P4: ADC model (~3–5 h), I2S1 RX DMA pump + I2S0

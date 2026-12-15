@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -298,6 +298,40 @@ deliberately, re-apply, and re-run the firmware checks below.
   pristine + 0001–0016 not re-verified from a fresh clone
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015.
+
+- `0017-usb-host-async-queue.patch` (4 files, +843/−45): the
+  async transfer queue a part drives as the USB host
+  (proto UsbHostClaim; the chip is the device). The cable
+  (`esp-periph/src/usb_otg/link.rs`) now carries one tagged
+  transfer per endpoint at once (`submit_tagged`, completions
+  queued with tag + bytes-sent, `cancel_tag`, partial data on
+  Cancelled/Disconnected), wire-serialized, frame-budgeted as
+  before; the synchronous script host keeps its one-at-a-time
+  `submit`. New `esp-soc/src/usb_host/queue.rs`: port state
+  machine (VBUS, 100 ms debounce, bus reset, attach/detach
+  events), per-endpoint FIFO with different endpoints side by
+  side, 64 waiting, timeouts from submission, every transfer
+  answered exactly once (Ok/Stall/Timeout/NoDevice/Overflow/
+  Refused), endpoint packet sizes snooped from the descriptors
+  the part reads, data-toggle resets on its
+  SET_CONFIGURATION/CLEAR_FEATURE(ENDPOINT_HALT). Only port 0
+  exists in the model (S3 full-speed, P4 high-speed DWC2; the
+  P4 full-speed controller is unmodelled). Not modelled:
+  suspend/resume/remote-wakeup from the part, isochronous
+  timing (served like bulk), hubs. Tests: esp-periph 156/156,
+  esp32p4 63/63, esp32s3 173/173, queue 2 new (fake full-speed
+  device: enumeration + bulk both ways; timeout + detach
+  answering every transfer); clippy `-D warnings` clean
+  esp-periph + esp-soc. Live 2026-12-14: IDF v5.5.5
+  `tusb_serial_device` (TinyUSB CDC-ACM echo) on P4 through
+  the bridge with the new usb_host.wasm part on
+  examples/boards/usb-host: attached High, enumerated
+  303a:4001 config 1 (intr 0x81/8, bulk 0x02/0x82 512),
+  bulk ping 28 B echoed, part stage Done. Verified applying
+  byte-for-byte onto the pre-change tree; pristine +
+  0001–0017 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat as
+  0011/0013/0014/0015/0016.
 
 ## What is modelled, what is not
 

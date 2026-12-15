@@ -1,0 +1,3 @@
+{ "parts": {
+    "host": { "module": "usb_host.wasm" }
+} }

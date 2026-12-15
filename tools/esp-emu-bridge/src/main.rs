@@ -38,7 +38,12 @@
 //!   TWAI routes on both chips (patch 0015, the shared
 //!   esp-periph classic-CAN model): claims resolve by routed
 //!   pads, TwaiBus/TwaiTx go to the part, TwaiRx injects at
-//!   its scheduled start-of-frame plus the wire time.
+//!   its scheduled start-of-frame plus the wire time. USB host
+//!   routes on both chips (patch 0017, the async transfer queue
+//!   in esp-soc): the claiming part is the host, the chip the
+//!   device; UsbLink/UsbResult go to the part, its UsbTransfers
+//!   run on the DWC2 cable, one per endpoint, side by side.
+//!   Only port 0 is modelled (S3 full-speed, P4 high-speed).
 
 mod control;
 mod cosim;
@@ -496,6 +501,22 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
             for part in &r.parts {
                 for claim in &part.claims {
                     let kind = esp_parts_host::claim_kind(claim);
+                    if kind == "usb-host" {
+                        if let Some(esp_parts_host::proto::claim::What::UsbHost(u)) = &claim.what {
+                            if u.port != 0 {
+                                eprintln!(
+                                    "[bridge] part {} usb-host claim gated on {}: only USB port 0 is modelled ({}), port {} has no controller model",
+                                    part.board_name,
+                                    cfg.chip.name(),
+                                    match cfg.chip {
+                                        Chip::Esp32s3 => "full-speed",
+                                        Chip::Esp32p4 => "high-speed",
+                                    },
+                                    u.port
+                                );
+                            }
+                        }
+                    }
                     if let Some(why) = parts::channels::gate_reason(cfg.chip.name(), kind) {
                         eprintln!(
                             "[bridge] part {} {kind} claim gated on {}: {why}",
@@ -712,6 +733,12 @@ struct PartRuntime {
     /// transmits (a 2M-insn chunk can carry a whole transmit
     /// timeout of ACK-error retries past the service point).
     twai_fast_chunks: bool,
+    /// The USB-host queue and the part that holds the claim
+    /// (patch 0017), once the cable is attached.
+    usb: Option<(usize, esp_soc::usb_host::queue::UsbQueue)>,
+    /// UsbTransfers waiting for their stamped start:
+    /// (due part ns, part index, transfer).
+    usb_pending: Vec<(u64, usize, esp_parts_host::proto::UsbTransfer)>,
 }
 
 impl PartRuntime {
@@ -873,13 +900,17 @@ impl PartRuntime {
                     "spi-master-gated",
                     format!("SpiMasterTransfer from part {name} dropped: no SPI slave model"),
                 ),
-                Some(Payload::UsbTransfer(_)) => self.log_once(
-                    "usb-transfer-gated",
-                    format!("UsbTransfer from part {name} dropped: USB host gated (synchronous script stack)"),
-                ),
+                Some(Payload::UsbTransfer(t)) => {
+                    // Scheduled at its stamped start (proto
+                    // UsbTransfer); service_usb submits it to
+                    // the async queue and answers every one.
+                    self.usb_pending.push((due, idx, t));
+                }
                 Some(Payload::SdioHostTransfer(_)) => self.log_once(
                     "sdio-host-gated",
-                    format!("SdioHostTransfer from part {name} dropped: no SDIO slave controller model"),
+                    format!(
+                        "SdioHostTransfer from part {name} dropped: no SDIO slave controller model"
+                    ),
                 ),
                 Some(Payload::SdioInterrupt(_)) => self.log_once(
                     "sdio-int-gated",
@@ -970,6 +1001,7 @@ impl PartRuntime {
         use esp_parts_host::proto::*;
         use esp_soc::SocBus;
         let Some(router) = &state.parts else { return };
+        self.service_usb(m, state, now_ns);
         self.service_twai(m, state, now_ns);
         // I2S: format on change, then the raw frames clocked out.
         for port in m.bus.i2s_ports() {
@@ -1175,6 +1207,160 @@ impl PartRuntime {
                     });
                 }
             }
+        }
+    }
+
+    /// USB-host service between run chunks (patch 0017): attach
+    /// the cable on first use, submit due UsbTransfers to the
+    /// async queue, and deliver its UsbLink/UsbResult events to
+    /// the claiming part. A transfer from a part without the
+    /// claim, or on an unmodelled port, is answered Refused —
+    /// every transfer is answered, never dropped silently.
+    fn service_usb<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) {
+        use esp_parts_host::proto::*;
+        use esp_soc::usb_host::queue::{QueueEvent, QueueStatus, QueuedTransfer, UsbQueue};
+        use esp_soc::SocBus;
+        let Some(router) = &state.parts else { return };
+        let claim = router.lock().unwrap().usb_host_claim();
+        let Some((idx, port)) = claim else {
+            // No claim: refuse whatever arrived.
+            for (_, from, t) in std::mem::take(&mut self.usb_pending) {
+                router.lock().unwrap().parts[from].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::UsbResult(UsbResult {
+                        id: t.id,
+                        status: UsbStatus::Refused as i32,
+                        data: Vec::new(),
+                        sent: 0,
+                    })),
+                });
+            }
+            return;
+        };
+        if self.usb.is_none() {
+            if port != 0 {
+                self.log_once(
+                    "usb-port-gated",
+                    format!(
+                        "usb-host port {port} gated: only port 0 is modelled; transfers refused"
+                    ),
+                );
+                for (_, from, t) in std::mem::take(&mut self.usb_pending) {
+                    router.lock().unwrap().parts[from].on_message(&EmulatorMessage {
+                        sim_time_ns: now_ns,
+                        payload: Some(emulator_message::Payload::UsbResult(UsbResult {
+                            id: t.id,
+                            status: UsbStatus::Refused as i32,
+                            data: Vec::new(),
+                            sent: 0,
+                        })),
+                    });
+                }
+                return;
+            }
+            match m.bus.attach_usb_host(Default::default()) {
+                Ok(()) => {
+                    eprintln!(
+                        "[bridge] usb-host claim by part {}: cable attached on port 0, part enumerates the device",
+                        router.lock().unwrap().parts[idx].board_name
+                    );
+                    self.usb = Some((idx, UsbQueue::new()));
+                }
+                Err(e) => {
+                    self.log_once("usb-attach-failed", format!("usb-host attach failed: {e}"));
+                    return;
+                }
+            }
+        }
+        let guest_now_ns = (m.seconds() * 1e9) as u64;
+        let mut events: Vec<QueueEvent> = Vec::new();
+        // Due transfers from the claimant; others refused.
+        let mut i = 0;
+        while i < self.usb_pending.len() {
+            if self.usb_pending[i].0 > now_ns {
+                i += 1;
+                continue;
+            }
+            let (_, from, t) = self.usb_pending.remove(i);
+            if from != idx {
+                events.push(QueueEvent::Result {
+                    id: t.id,
+                    status: QueueStatus::Refused,
+                    data: Vec::new(),
+                    sent: 0,
+                });
+                continue;
+            }
+            let (_, queue) = self.usb.as_mut().unwrap();
+            if let Some(ev) = queue.submit(
+                QueuedTransfer {
+                    id: t.id,
+                    endpoint: t.endpoint,
+                    setup: t.setup,
+                    data: t.data,
+                    length: t.length,
+                    timeout_us: t.timeout_us,
+                },
+                guest_now_ns,
+            ) {
+                events.push(ev);
+            }
+        }
+        if let Some(link) = m.bus.usb_link() {
+            let (_, queue) = self.usb.as_mut().unwrap();
+            events.extend(queue.service(link));
+        }
+        for ev in events {
+            let payload = match ev {
+                QueueEvent::Link { attached, speed } => {
+                    eprintln!(
+                        "[bridge] usb-host link {} ({speed:?}) to part {}",
+                        if attached { "attached" } else { "detached" },
+                        router.lock().unwrap().parts[idx].board_name
+                    );
+                    emulator_message::Payload::UsbLink(UsbLink {
+                        attached,
+                        speed: match speed {
+                            Some(esp_periph::usb_otg::Speed::High) => UsbSpeed::High as i32,
+                            Some(esp_periph::usb_otg::Speed::Full) => UsbSpeed::Full as i32,
+                            None => UsbSpeed::Unspecified as i32,
+                        },
+                    })
+                }
+                QueueEvent::Result {
+                    id,
+                    status,
+                    data,
+                    sent,
+                } => {
+                    eprintln!(
+                        "[bridge] usb-host transfer {id} {status:?}: {} bytes in, {sent} sent",
+                        data.len()
+                    );
+                    emulator_message::Payload::UsbResult(UsbResult {
+                        id,
+                        status: match status {
+                            QueueStatus::Ok => UsbStatus::Ok as i32,
+                            QueueStatus::Stall => UsbStatus::Stall as i32,
+                            QueueStatus::Timeout => UsbStatus::Timeout as i32,
+                            QueueStatus::NoDevice => UsbStatus::NoDevice as i32,
+                            QueueStatus::Overflow => UsbStatus::Overflow as i32,
+                            QueueStatus::Refused => UsbStatus::Refused as i32,
+                        },
+                        data,
+                        sent,
+                    })
+                }
+            };
+            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                sim_time_ns: now_ns,
+                payload: Some(payload),
+            });
         }
     }
 
@@ -1436,6 +1622,52 @@ impl PartRuntime {
         // re-told from the fresh controllers.
         self.twai_rx.clear();
         self.twai_bus_sent.clear();
+        // USB: the device goes away with the chip; the queue
+        // answers its transfers NoDevice, cycles VBUS and
+        // re-enumerates when the firmware pulls D+ up again.
+        self.usb_pending.clear();
+        if let Some((idx, queue)) = &mut self.usb {
+            let idx = *idx;
+            if let Some(link) = m.bus.usb_link() {
+                let events = queue.reset(link);
+                if let Some(router) = &state.parts {
+                    use esp_parts_host::proto::*;
+                    use esp_soc::usb_host::queue::{QueueEvent, QueueStatus};
+                    for ev in events {
+                        let payload = match ev {
+                            QueueEvent::Link { attached, .. } => {
+                                emulator_message::Payload::UsbLink(UsbLink {
+                                    attached,
+                                    speed: UsbSpeed::Unspecified as i32,
+                                })
+                            }
+                            QueueEvent::Result {
+                                id,
+                                status,
+                                data,
+                                sent,
+                            } => emulator_message::Payload::UsbResult(UsbResult {
+                                id,
+                                status: match status {
+                                    QueueStatus::Ok => UsbStatus::Ok as i32,
+                                    QueueStatus::Stall => UsbStatus::Stall as i32,
+                                    QueueStatus::Timeout => UsbStatus::Timeout as i32,
+                                    QueueStatus::NoDevice => UsbStatus::NoDevice as i32,
+                                    QueueStatus::Overflow => UsbStatus::Overflow as i32,
+                                    QueueStatus::Refused => UsbStatus::Refused as i32,
+                                },
+                                data,
+                                sent,
+                            }),
+                        };
+                        router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                            sim_time_ns: 0,
+                            payload: Some(payload),
+                        });
+                    }
+                }
+            }
+        }
         self.twai_fast_chunks = state
             .parts
             .as_ref()

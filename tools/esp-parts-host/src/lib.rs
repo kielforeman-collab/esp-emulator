@@ -657,6 +657,18 @@ impl Router {
         })
     }
 
+    /// The USB-host claim, if one part holds it: (part index, port).
+    /// Exclusive per port (claim conflict), and a UsbTransfer names
+    /// no port, so the bridge takes it from here.
+    pub fn usb_host_claim(&self) -> Option<(usize, u32)> {
+        self.parts.iter().enumerate().find_map(|(i, p)| {
+            p.claims.iter().find_map(|c| match &c.what {
+                Some(claim::What::UsbHost(u)) => Some((i, u.port)),
+                _ => None,
+            })
+        })
+    }
+
     /// The DVP camera part, if one claimed (pclk exclusive).
     pub fn dvp_part(&self) -> Option<usize> {
         self.parts_with("dvp").into_iter().next()

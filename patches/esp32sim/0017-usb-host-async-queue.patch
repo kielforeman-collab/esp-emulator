@@ -1,0 +1,1085 @@
+--- a/esp-periph/src/usb_otg/link.rs
++++ b/esp-periph/src/usb_otg/link.rs
+@@ -1,6 +1,8 @@
+ //! The cable: a USB 2.0 host controller on the other end of a device controller's port, at the
+ //! transaction level. Host software (`esp_soc::usb_host`) hands it one request at a time (power,
+-//! a bus reset, suspend and resume, a control or bulk transfer); the link carries it out as the
++//! a bus reset, suspend and resume, a control or bulk transfer), or, through
++//! `submit_tagged`, one transfer per endpoint at once for the async queue a
++//! part drives (`esp_soc::usb_host::queue`); the link carries each out as the
+ //! packets and bus states a host controller would put on the wire, each at its own emulated
+ //! time, against the device side (`UsbFunction`), and keeps the result until the software
+ //! collects it.
+@@ -92,16 +94,22 @@
+     Stall(Vec<u8>),
+     /// the device more than the host asked for, or a packet over the packet size
+     Babble(Vec<u8>),
+-    /// no device on the port (no VBUS, no pull-up, or it went away)
+-    Disconnected,
++    /// no device on the port (no VBUS, no pull-up, or it went away), after
++    /// what had come in
++    Disconnected(Vec<u8>),
+     /// a transfer on a port that is not enabled (before a reset, while suspended)
+     NotRunning,
+-    /// host software gave up on it
+-    Cancelled,
++    /// host software gave up on it, after what had come in
++    Cancelled(Vec<u8>),
+ }
+ 
+ #[derive(Clone, PartialEq, Eq, Debug)]
+ pub struct Completion {
++    /// the tag `submit_tagged` was given (0 for `submit`)
++    pub tag: u64,
++    /// bytes of an OUT transfer (or a control write's data stage) the
++    /// device acknowledged before the transfer ended
++    pub sent: usize,
+     pub outcome: Outcome,
+     /// when the last packet or bus state ended
+     pub at_ns: u64,
+@@ -164,7 +172,18 @@
+ enum Stage { Setup, In, Out, StatusIn, StatusOut }
+ 
+ #[derive(Debug)]
+-struct Xfer { req: Request, stage: Stage, ep: u8, mps: usize, want: usize, data: Vec<u8>, pos: usize, toggle: bool, zlp: bool, naks: u32, packets: u32 }
++struct Xfer { tag: u64, req: Request, stage: Stage, ep: u8, mps: usize, want: usize, data: Vec<u8>, pos: usize, toggle: bool, zlp: bool, naks: u32, packets: u32, next: u64 }
++
++/// The endpoint a transfer occupies: control is endpoint 0 either way, a bulk
++/// endpoint is its number and direction. One transfer per endpoint at a time.
++fn endpoint_key(req: &Request) -> Option<u8> {
++    match req {
++        Request::Control { .. } => Some(0),
++        Request::BulkOut { ep, .. } => Some(ep & 15),
++        Request::BulkIn { ep, .. } => Some(0x80 | (ep & 15)),
++        _ => None,
++    }
++}
+ 
+ pub struct UsbLink {
+     pub timing: UsbTiming,
+@@ -178,9 +197,11 @@
+     port_op: Option<Request>,
+     /// a request in progress: the port state change it waits for, or a transfer
+     waiting: Option<Request>,
+-    xfer: Option<Xfer>,
+-    done: Option<Completion>,
+-    next_xact: Option<u64>,
++    /// transfers in flight, at most one per endpoint (`endpoint_key`)
++    xfers: Vec<Xfer>,
++    done: std::collections::VecDeque<Completion>,
++    /// when the wire is free for the next transaction
++    wire_free: u64,
+     timer: Option<u64>,
+     poke: bool,
+     /// (frame index, payload bytes moved in it)
+@@ -197,8 +218,8 @@
+ impl UsbLink {
+     /// A host on a device clock of `hz` ticks per second, the port unpowered, at time `now`.
+     pub fn new(timing: UsbTiming, hz: u64, now: u64) -> Self {
+-        UsbLink { timing, hz, now, power: false, pullup: false, change_at: now, port: Port::Off, port_op: None, waiting: None, xfer: None, done: None,
+-                  next_xact: None, timer: None, poke: false, budget: (u64::MAX, 0), toggles: [[false; 16]; 2], remote_wake: false, fault: None, stats: LinkStats::default(), log: false }
++        UsbLink { timing, hz, now, power: false, pullup: false, change_at: now, port: Port::Off, port_op: None, waiting: None, xfers: Vec::new(), done: std::collections::VecDeque::new(),
++                  wire_free: now, timer: None, poke: false, budget: (u64::MAX, 0), toggles: [[false; 16]; 2], remote_wake: false, fault: None, stats: LinkStats::default(), log: false }
+     }
+ 
+     pub fn ns_to_ticks(&self, ns: u64) -> u64 { (ns as u128 * self.hz as u128).div_ceil(1_000_000_000) as u64 }
+@@ -207,7 +228,7 @@
+ 
+     /// When the link next needs `service`, in ticks.
+     pub fn wake_at(&self) -> Option<u64> {
+-        let xact = self.next_xact.filter(|_| self.xfer.is_some());
++        let xact = self.xfers.iter().map(|x| x.next).min();
+         let soon = (self.poke || self.port_op.is_some()).then_some(self.now);
+         [xact, self.timer, soon, self.fault.map(|f| f.0)].into_iter().flatten().min()
+     }
+@@ -215,32 +236,71 @@
+     /// Advance to `now`; true when work is due.
+     pub fn tick_to(&mut self, now: u64) -> bool { self.now = now; self.wake_at().is_some_and(|t| t <= now) }
+ 
+-    pub fn busy(&self) -> bool { self.port_op.is_some() || self.waiting.is_some() || self.xfer.is_some() }
++    pub fn busy(&self) -> bool { self.port_op.is_some() || self.waiting.is_some() || !self.xfers.is_empty() }
++
++    /// Transfers in flight (tagged or not).
++    pub fn in_flight(&self) -> usize { self.xfers.len() }
+ 
+     /// Start `req`; one at a time.
+     pub fn submit(&mut self, req: Request) -> Result<(), &'static str> {
+         if self.busy() { return Err("the link is busy"); }
+-        if self.done.is_some() { return Err("a completion has not been collected"); }
+-        if self.log { eprintln!("[usb-link] t={} submit {}", self.now_ns(), describe(&req)); }
+-        match req {
+-            Request::Control { .. } | Request::BulkOut { .. } | Request::BulkIn { .. } => { self.xfer = Some(Xfer::new(req)); self.next_xact = Some(self.now); }
+-            r => self.port_op = Some(r),
++        if !self.done.is_empty() { return Err("a completion has not been collected"); }
++        self.submit_tagged(0, req)
++    }
++
++    /// Start a transfer under `tag`, beside transfers on other endpoints:
++    /// the async queue's way in. Port requests (power, reset, suspend,
++    /// resume) still go one at a time through `submit`, with nothing else
++    /// in flight. A tag already in flight, a second transfer on one
++    /// endpoint, and more than 64 in flight are refused.
++    pub fn submit_tagged(&mut self, tag: u64, req: Request) -> Result<(), &'static str> {
++        if self.log { eprintln!("[usb-link] t={} submit {} (tag {})", self.now_ns(), describe(&req), tag); }
++        match endpoint_key(&req) {
++            Some(key) => {
++                if self.port_op.is_some() || self.waiting.is_some() { return Err("a port request is in progress"); }
++                if tag != 0 && self.xfers.iter().any(|x| x.tag == tag) { return Err("that tag is already in flight"); }
++                if self.xfers.iter().any(|x| endpoint_key(&x.req) == Some(key)) { return Err("that endpoint already has a transfer"); }
++                if self.xfers.len() >= 64 { return Err("64 transfers already in flight"); }
++                let now = self.now;
++                self.xfers.push(Xfer::new(tag, req, now));
++            }
++            None => {
++                if self.busy() { return Err("the link is busy"); }
++                self.port_op = Some(req);
++            }
+         }
+         Ok(())
+     }
+ 
+-    /// The finished request's result, once.
+-    pub fn take_completion(&mut self) -> Option<Completion> { self.done.take() }
++    /// The oldest finished request's result, once.
++    pub fn take_completion(&mut self) -> Option<Completion> { self.done.pop_front() }
++
++    /// Every finished request's result, oldest first.
++    pub fn take_completions(&mut self) -> Vec<Completion> { self.done.drain(..).collect() }
+ 
+-    /// Abandon the request in progress.
++    /// Abandon everything in progress: each transfer completes Cancelled
++    /// with what had come in, a port request likewise.
+     pub fn cancel(&mut self) {
+-        if self.xfer.is_some() || self.waiting.is_some() || self.port_op.is_some() {
+-            let x = self.xfer.take();
+-            self.waiting = None; self.port_op = None; self.next_xact = None;
+-            self.finish_with(self.now, Outcome::Cancelled, x.as_ref());
++        if self.busy() {
++            let xfers = std::mem::take(&mut self.xfers);
++            let port_op = self.port_op.take().or_else(|| self.waiting.take());
++            self.waiting = None;
++            if xfers.is_empty() && port_op.is_some() {
++                self.finish_with(self.now, Outcome::Cancelled(Vec::new()), None);
++            }
++            for x in &xfers { self.finish_with(self.now, Outcome::Cancelled(partial(x)), Some(x)); }
+         }
+     }
+ 
++    /// Abandon the tagged transfer, if it is in flight; it completes
++    /// Cancelled with what had come in. True when there was one.
++    pub fn cancel_tag(&mut self, tag: u64) -> bool {
++        let Some(i) = self.xfers.iter().position(|x| x.tag == tag) else { return false };
++        let x = self.xfers.remove(i);
++        self.finish_with(self.now, Outcome::Cancelled(partial(&x)), Some(&x));
++        true
++    }
++
+     pub fn port(&self) -> PortStatus {
+         let (enabled, suspended, speed) = match self.port {
+             Port::Running { speed } => (true, false, Some(speed)),
+@@ -267,7 +327,7 @@
+                 self.port = Port::Off;
+                 self.timer = None;
+                 dev.vbus(t, false);
+-                if self.xfer.is_some() || self.waiting.is_some() { let x = self.xfer.take(); self.waiting = None; self.next_xact = None; self.finish_with(t, Outcome::Disconnected, x.as_ref()); }
++                self.disconnect_all(t);
+             }
+         }
+     }
+@@ -288,7 +348,6 @@
+             if self.poke { self.poke = false; self.connection(t, dev); continue; }
+             if self.timer.is_some_and(|x| x <= t) { self.timer = None; self.port_timer(t, dev); continue; }
+             if let Some(r) = self.port_op.take() { self.port_request(t, r, dev); continue; }
+-            self.next_xact = None;
+             self.transact(t, dev, mem);
+         }
+     }
+@@ -310,7 +369,15 @@
+             self.timer = None;
+             if self.log { eprintln!("[usb-link] t={} device disconnected", self.ticks_to_ns(t)); }
+         }
+-        if self.xfer.is_some() || self.waiting.is_some() { let x = self.xfer.take(); self.waiting = None; self.finish_with(t, Outcome::Disconnected, x.as_ref()); }
++        self.disconnect_all(t);
++    }
++
++    /// Every transfer in flight ends Disconnected, with what had come in.
++    fn disconnect_all(&mut self, t: u64) {
++        let xfers = std::mem::take(&mut self.xfers);
++        let waiting = self.waiting.take();
++        if xfers.is_empty() && waiting.is_some() { self.finish_with(t, Outcome::Disconnected(Vec::new()), None); }
++        for x in &xfers { self.finish_with(t, Outcome::Disconnected(partial(x)), Some(x)); }
+     }
+ 
+     fn port_request(&mut self, t: u64, r: Request, dev: &mut dyn UsbFunction) {
+@@ -330,7 +397,7 @@
+                 self.finish_with(t, Outcome::Done(Vec::new()), None);
+             }
+             Request::Reset => {
+-                if !(self.power && self.pullup) { self.finish_with(t, Outcome::Disconnected, None); return; }
++                if !(self.power && self.pullup) { self.finish_with(t, Outcome::Disconnected(Vec::new()), None); return; }
+                 if matches!(self.port, Port::Running { .. }) { dev.bus_event(t, BusEvent::SofStop); }
+                 let until = t + self.ns_to_ticks(self.timing.reset_ns);
+                 self.port = Port::Reset { until };
+@@ -390,17 +457,22 @@
+     }
+ 
+     fn finish_with(&mut self, t: u64, outcome: Outcome, x: Option<&Xfer>) {
+-        let (naks, packets) = x.map_or((0, 0), |x| (x.naks, x.packets));
++        let (tag, sent, naks, packets) = x.map_or((0, 0, 0, 0), |x| (x.tag, x.pos, x.naks, x.packets));
+         if x.is_some() { self.stats.transfers += 1; }
+-        if self.log { eprintln!("[usb-link] t={} done {:?} ({} packets, {} NAKs)", self.ticks_to_ns(t), short(&outcome), packets, naks); }
+-        self.done = Some(Completion { outcome, at_ns: self.ticks_to_ns(t), naks, packets });
++        if self.log { eprintln!("[usb-link] t={} done {:?} (tag {}, {} packets, {} NAKs)", self.ticks_to_ns(t), short(&outcome), tag, packets, naks); }
++        self.done.push_back(Completion { tag, sent, outcome, at_ns: self.ticks_to_ns(t), naks, packets });
+     }
+ 
+     fn transact(&mut self, t: u64, dev: &mut dyn UsbFunction, mem: &mut dyn DmaMemory) {
+-        let Some(mut x) = self.xfer.take() else { return };
++        // The transfer whose next transaction is due first; the wire carries
++        // one transaction at a time, so it starts when both are free.
++        let Some(i) = self.xfers.iter().enumerate().min_by_key(|(_, x)| x.next).map(|(i, _)| i) else { return };
++        let mut x = self.xfers.remove(i);
++        let t = t.max(self.wire_free);
++        if t > self.now { x.next = t; self.xfers.push(x); return; }
+         let speed = match self.port {
+             Port::Running { speed } => speed,
+-            _ => { let o = if self.power && self.pullup { Outcome::NotRunning } else { Outcome::Disconnected }; self.finish_with(t, o, Some(&x)); return; }
++            _ => { let o = if self.power && self.pullup { Outcome::NotRunning } else { Outcome::Disconnected(partial(&x)) }; self.finish_with(t, o, Some(&x)); return; }
+         };
+         let frame = self.frame_ticks(speed);
+         let k = t / frame;
+@@ -409,7 +481,7 @@
+         let payload = match x.stage { Stage::Setup => 8, Stage::Out => (x.data.len() - x.pos).min(x.mps), Stage::StatusOut => 0, _ => x.mps };
+         let dur = self.wire_ticks(speed, payload);
+         let over_budget = self.timing.frame_budget.is_some_and(|b| self.budget.1 > 0 && self.budget.1 + payload as u32 > b);
+-        if t + dur > next_frame || over_budget { self.next_xact = Some(next_frame); self.xfer = Some(x); return; }
++        if t + dur > next_frame || over_budget { x.next = next_frame; self.xfers.push(x); return; }
+         self.stats.transactions += 1;
+         let end = t + dur;
+         let outcome = match x.stage {
+@@ -427,7 +499,7 @@
+                 // a status stage is DATA1 whatever the data stage left (USB 2.0 §8.5.3)
+                 let expect = if x.stage == Stage::StatusIn { true } else if control { x.toggle } else { self.toggles[1][x.ep as usize & 15] };
+                 match dev.token_in(mem, x.ep, x.mps) {
+-                    InReply::Nak => { x.naks += 1; self.stats.naks += 1; self.next_xact = Some(next_frame); self.xfer = Some(x); return; }
++                    InReply::Nak => { x.naks += 1; self.stats.naks += 1; self.wire_free = end; x.next = next_frame; self.xfers.push(x); return; }
+                     InReply::Stall => { self.stats.stalls += 1; Some(Outcome::Stall(std::mem::take(&mut x.data))) }
+                     InReply::Data(d, pid) => {
+                         x.packets += 1;
+@@ -460,7 +532,7 @@
+                     (if control { x.toggle } else { self.toggles[0][x.ep as usize & 15] }, x.pos..x.pos + payload)
+                 };
+                 match dev.token_out(mem, x.ep, pid, &x.data[chunk]) {
+-                    Handshake::Nak => { x.naks += 1; self.stats.naks += 1; self.next_xact = Some(next_frame); self.xfer = Some(x); return; }
++                    Handshake::Nak => { x.naks += 1; self.stats.naks += 1; self.wire_free = end; x.next = next_frame; self.xfers.push(x); return; }
+                     Handshake::Stall => { self.stats.stalls += 1; Some(Outcome::Stall(Vec::new())) }
+                     Handshake::Ack => {
+                         x.packets += 1;
+@@ -478,15 +550,26 @@
+                 }
+             }
+         };
++        self.wire_free = end;
+         match outcome {
+             Some(o) => self.finish_with(end, o, Some(&x)),
+-            None => { self.next_xact = Some(end); self.xfer = Some(x); }
++            None => { x.next = end; self.xfers.push(x); }
+         }
+     }
+ }
+ 
++/// What an IN transfer had received (an OUT transfer's data is the host's
++/// own, counted in `Completion::sent` instead).
++fn partial(x: &Xfer) -> Vec<u8> {
++    match &x.req {
++        Request::BulkIn { .. } => x.data.clone(),
++        Request::Control { setup, .. } if setup[0] & 0x80 != 0 => x.data.clone(),
++        _ => Vec::new(),
++    }
++}
++
+ impl Xfer {
+-    fn new(req: Request) -> Self {
++    fn new(tag: u64, req: Request, now: u64) -> Self {
+         let (stage, ep, mps, want, data, zlp) = match &req {
+             Request::Control { setup, data, mps } => {
+                 let wlen = u16::from_le_bytes([setup[6], setup[7]]) as usize;
+@@ -497,7 +580,7 @@
+             Request::BulkIn { ep, len, mps } => (Stage::In, *ep & 15, *mps as usize, *len, Vec::new(), false),
+             _ => unreachable!(),
+         };
+-        Xfer { req, stage, ep, mps: mps.max(1), want, data, pos: 0, toggle: false, zlp, naks: 0, packets: 0 }
++        Xfer { tag, req, stage, ep, mps: mps.max(1), want, data, pos: 0, toggle: false, zlp, naks: 0, packets: 0, next: now }
+     }
+ }
+ 
+--- a/esp-periph/src/usb_otg/tests.rs
++++ b/esp-periph/src/usb_otg/tests.rs
+@@ -470,11 +470,11 @@
+     b.advance_us(300);
+     b.wr(reg::DCTL, dctl::SDIS);
+     let c = b.complete(10);
+-    assert_eq!(c.outcome, Outcome::Disconnected, "the port sees the pull-up go");
++    assert_eq!(c.outcome, Outcome::Disconnected(vec![]), "the port sees the pull-up go");
+     let p = b.link().port();
+     assert!(!p.connected && !p.enabled);
+     b.submit(Request::Reset);
+-    assert_eq!(b.complete(10).outcome, Outcome::Disconnected);
++    assert_eq!(b.complete(10).outcome, Outcome::Disconnected(vec![]));
+     b.wr(reg::DCTL, 0);
+     assert!(b.link().port().connected, "connected again");
+     b.submit(Request::Detach);
+@@ -618,7 +618,7 @@
+     let at = b.link().ticks_to_ns(now) + 300_000;
+     b.link().inject(at, LinkFault::VbusOff);
+     let c = b.complete(1000);
+-    assert_eq!(c.outcome, Outcome::Disconnected);
++    assert_eq!(c.outcome, Outcome::Disconnected(vec![]));
+     let now = b.d.now;
+     assert!(b.link().ticks_to_ns(now) >= at);
+     let p = b.link().port();
+--- a/esp-soc/src/usb_host.rs
++++ b/esp-soc/src/usb_host.rs
+@@ -6,12 +6,14 @@
+ //! enumerates it (USB 2.0 §9.1.2, chapter 9 requests), then moves control and bulk transfers.
+ //! `msc::Msc` runs SCSI over bulk-only transport on top, `fat32` writes and reads files on the
+ //! volume the device presents, `script` drives all of it from a command file (`--usb-host`).
++//! `queue` is the async alternative a part drives as the host itself, transfer by transfer.
+ //!
+ //! Time: the host learns that a request finished at the next microframe boundary after it did
+ //! (the one-microframe interrupt threshold Linux's EHCI driver programs, USBCMD.ITC) and submits
+ //! the next one there; host-side waits (debounce, reset recovery) are emulated time. The port
+ //! the host runs on (`UsbPort`) lets emulated time pass: a `Machine` runs its firmware meanwhile.
+ pub mod fat32;
++pub mod queue;
+ pub mod msc;
+ pub mod script;
+ #[cfg(test)]
+@@ -234,9 +236,9 @@
+             Outcome::Done(d) => Ok(d),
+             Outcome::Stall(d) => Err(UsbError::Stall(d)),
+             Outcome::Babble(_) => Err(UsbError::Babble),
+-            Outcome::Disconnected => Err(UsbError::Disconnected),
++            Outcome::Disconnected(_) => Err(UsbError::Disconnected),
+             Outcome::NotRunning => Err(UsbError::NotRunning),
+-            Outcome::Cancelled => Err(UsbError::Timeout),
++            Outcome::Cancelled(_) => Err(UsbError::Timeout),
+         }
+     }
+ 
+--- /dev/null
++++ b/esp-soc/src/usb_host/queue.rs
+@@ -0,0 +1,713 @@
++//! The async transfer queue a part drives as the USB host on a port
++//! (proto `UsbHostClaim`/`UsbTransfer`/`UsbResult`/`UsbLink` in
++//! esp-emulator): the part enumerates the chip-as-device itself, so
++//! nothing here knows a class or a descriptor's meaning beyond the
++//! endpoint packet sizes a host must use, which are snooped from the
++//! descriptors the part reads. The synchronous script host
++//! (`super::UsbHost`) is the other consumer of the same cable; a port
++//! has one or the other, never both.
++//!
++//! The queue owns the electrical end: it powers the port, debounces a
++//! pull-up, resets the bus and reports the link attached at the speed
++//! the reset ended in. Transfers then run through
++//! `UsbLink::submit_tagged`, one per endpoint at a time, different
++//! endpoints side by side, in the order sent on each endpoint. The
++//! caller (the bridge) services the queue between run chunks; it
++//! never blocks, and every transfer is answered exactly once.
++
++use esp_periph::usb_otg::{Outcome, Request, Speed, UsbLink};
++use std::collections::{HashMap, VecDeque};
++
++/// One transfer the consumer runs as the host (proto `UsbTransfer`).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct QueuedTransfer {
++    pub id: u64,
++    /// Endpoint address as in its descriptor: number in bits 0..3,
++    /// bit 7 for IN, 0 for a control transfer.
++    pub endpoint: u32,
++    /// A control transfer's SETUP packet (8 bytes); empty otherwise.
++    pub setup: Vec<u8>,
++    /// OUT data, or a control write's data stage (cut at wLength).
++    pub data: Vec<u8>,
++    /// An IN transfer's byte cap, cut at 128 KiB.
++    pub length: u32,
++    /// How long it may wait on an unarmed endpoint, from submission;
++    /// 0 waits until the device detaches.
++    pub timeout_us: u32,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum QueueStatus {
++    Ok,
++    Stall,
++    Timeout,
++    NoDevice,
++    Overflow,
++    Refused,
++}
++
++/// What the queue tells its consumer, in the order it happened.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum QueueEvent {
++    /// The device attached (after the bus reset) or went away.
++    Link { attached: bool, speed: Option<Speed> },
++    /// A transfer ended; `data` is what came in, `sent` how many
++    /// bytes of its data the device took.
++    Result { id: u64, status: QueueStatus, data: Vec<u8>, sent: u32 },
++}
++
++const MAX_WAITING: usize = 64;
++const MAX_LENGTH: u32 = 128 * 1024;
++/// Connect debounce TATTDB (USB 2.0 §7.1.7.3), as the script host.
++const DEBOUNCE_NS: u64 = 100_000_000;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum PortState {
++    Off,
++    Powering,
++    WaitConnect,
++    Debounce { until_ns: u64 },
++    Resetting,
++    Attached { speed: Speed },
++    Detaching,
++}
++
++struct Pending {
++    transfer: QueuedTransfer,
++    deadline_ns: Option<u64>,
++}
++
++struct Active {
++    id: u64,
++    endpoint: u32,
++    setup: Vec<u8>,
++    length: u32,
++    deadline_ns: Option<u64>,
++    timed_out: bool,
++}
++
++pub struct UsbQueue {
++    state: PortState,
++    pending: VecDeque<Pending>,
++    active: HashMap<u64, Active>,
++    next_tag: u64,
++    /// Endpoint 0's packet size: 64 until the device descriptor the
++    /// part reads says otherwise (a full-speed device may take less).
++    mps0: u16,
++    /// Bulk/interrupt packet sizes by endpoint address, from the
++    /// configuration descriptor the part reads.
++    ep_mps: HashMap<u8, u16>,
++    pub log: bool,
++}
++
++impl Default for UsbQueue {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl UsbQueue {
++    pub fn new() -> Self {
++        UsbQueue {
++            state: PortState::Off,
++            pending: VecDeque::new(),
++            active: HashMap::new(),
++            next_tag: 1,
++            mps0: 64,
++            ep_mps: HashMap::new(),
++            log: false,
++        }
++    }
++
++    pub fn attached(&self) -> bool {
++        matches!(self.state, PortState::Attached { .. })
++    }
++
++    pub fn waiting(&self) -> usize {
++        self.pending.len() + self.active.len()
++    }
++
++    fn result(id: u64, status: QueueStatus) -> QueueEvent {
++        QueueEvent::Result { id, status, data: Vec::new(), sent: 0 }
++    }
++
++    /// Queue a transfer. An immediately-refused or no-device transfer
++    /// comes back as its result at once; otherwise the result arrives
++    /// from `service`. Validation is the proto's: a malformed
++    /// endpoint or SETUP, a duplicate in-flight id, and more than 64
++    /// waiting are refused, never silently dropped.
++    pub fn submit(&mut self, mut t: QueuedTransfer, now_ns: u64) -> Option<QueueEvent> {
++        let malformed = t.endpoint & !0x8f != 0
++            || (t.endpoint == 0 && t.setup.len() != 8)
++            || (t.endpoint != 0 && !t.setup.is_empty());
++        if malformed {
++            return Some(Self::result(t.id, QueueStatus::Refused));
++        }
++        if self.pending.iter().any(|p| p.transfer.id == t.id)
++            || self.active.values().any(|a| a.id == t.id)
++        {
++            return Some(Self::result(t.id, QueueStatus::Refused));
++        }
++        if self.waiting() >= MAX_WAITING {
++            return Some(Self::result(t.id, QueueStatus::Refused));
++        }
++        if !self.attached() {
++            return Some(Self::result(t.id, QueueStatus::NoDevice));
++        }
++        t.length = t.length.min(MAX_LENGTH);
++        let deadline_ns = (t.timeout_us > 0).then(|| now_ns + t.timeout_us as u64 * 1000);
++        self.pending.push_back(Pending { transfer: t, deadline_ns });
++        None
++    }
++
++    /// The chip reset under the queue: every transfer ends NoDevice,
++    /// the link is reported detached, VBUS cycles, and the device is
++    /// enumerated afresh when its firmware pulls D+ up again.
++    pub fn reset(&mut self, link: &mut UsbLink) -> Vec<QueueEvent> {
++        let mut events = Vec::new();
++        if self.attached() {
++            events.push(QueueEvent::Link { attached: false, speed: None });
++        }
++        for p in self.pending.drain(..) {
++            events.push(Self::result(p.transfer.id, QueueStatus::NoDevice));
++        }
++        let active: Vec<Active> = self.active.drain().map(|(_, a)| a).collect();
++        for a in active {
++            events.push(Self::result(a.id, QueueStatus::NoDevice));
++        }
++        link.cancel();
++        link.take_completions();
++        self.mps0 = 64;
++        self.ep_mps.clear();
++        // Cycle VBUS so the device sees a fresh attach, as a cable
++        // replug; service() drives Detaching -> Off -> power on.
++        self.state = if link.submit(Request::Detach).is_ok() {
++            PortState::Detaching
++        } else {
++            PortState::Off
++        };
++        events
++    }
++
++    /// Drive the port state machine, start eligible transfers, end
++    /// timed-out ones, and collect what finished. Call between run
++    /// chunks; the link's own service runs inside the device tick.
++    pub fn service(&mut self, link: &mut UsbLink) -> Vec<QueueEvent> {
++        let mut events = Vec::new();
++        let now_ns = link.now_ns();
++        // A device that went away while attached: say so before the
++        // NoDevice results its transfers end with.
++        if self.attached() && !link.port().connected {
++            self.state = PortState::WaitConnect;
++            self.mps0 = 64;
++            self.ep_mps.clear();
++            events.push(QueueEvent::Link { attached: false, speed: None });
++            for p in self.pending.drain(..) {
++                events.push(Self::result(p.transfer.id, QueueStatus::NoDevice));
++            }
++        }
++        for c in link.take_completions() {
++            if c.tag == 0 {
++                self.port_completion(c.outcome, &mut events);
++            } else if let Some(a) = self.active.remove(&c.tag) {
++                events.push(self.transfer_result(link, a, c));
++            }
++        }
++        // Timeouts: pending ones end here; active ones are cancelled
++        // on the link and their Cancelled completion (with what had
++        // come in) is mapped to Timeout when it lands.
++        let mut i = 0;
++        while i < self.pending.len() {
++            if self.pending[i].deadline_ns.is_some_and(|d| now_ns >= d) {
++                let p = self.pending.remove(i).unwrap();
++                events.push(Self::result(p.transfer.id, QueueStatus::Timeout));
++            } else {
++                i += 1;
++            }
++        }
++        let expired: Vec<u64> = self
++            .active
++            .iter()
++            .filter(|(_, a)| !a.timed_out && a.deadline_ns.is_some_and(|d| now_ns >= d))
++            .map(|(tag, _)| *tag)
++            .collect();
++        for tag in &expired {
++            if let Some(a) = self.active.get_mut(tag) {
++                a.timed_out = true;
++            }
++            link.cancel_tag(*tag);
++        }
++        if !expired.is_empty() {
++            for c in link.take_completions() {
++                if let Some(a) = self.active.remove(&c.tag) {
++                    events.push(self.transfer_result(link, a, c));
++                }
++            }
++        }
++        self.drive_port(link, now_ns, &mut events);
++        self.start_eligible(link);
++        events
++    }
++
++    fn port_completion(&mut self, outcome: Outcome, events: &mut Vec<QueueEvent>) {
++        match (self.state, outcome) {
++            (PortState::Powering, Outcome::Done(_)) => self.state = PortState::WaitConnect,
++            (PortState::Resetting, Outcome::Done(d)) => {
++                let speed = if d.first() == Some(&(Speed::High as u8)) {
++                    Speed::High
++                } else {
++                    Speed::Full
++                };
++                self.state = PortState::Attached { speed };
++                self.mps0 = 64;
++                self.ep_mps.clear();
++                if self.log {
++                    eprintln!("[usb-queue] attached at {speed:?} speed");
++                }
++                events.push(QueueEvent::Link { attached: true, speed: Some(speed) });
++            }
++            (PortState::Resetting, _) => self.state = PortState::WaitConnect,
++            (PortState::Detaching, _) => self.state = PortState::Off,
++            _ => {}
++        }
++    }
++
++    fn drive_port(&mut self, link: &mut UsbLink, now_ns: u64, _events: &mut Vec<QueueEvent>) {
++        match self.state {
++            PortState::Off => {
++                if link.submit(Request::Attach).is_ok() {
++                    self.state = PortState::Powering;
++                }
++            }
++            PortState::WaitConnect => {
++                let port = link.port();
++                if port.connected {
++                    self.state = PortState::Debounce {
++                        until_ns: port.change_ns + DEBOUNCE_NS,
++                    };
++                }
++            }
++            PortState::Debounce { until_ns } => {
++                if !link.port().connected {
++                    self.state = PortState::WaitConnect;
++                } else if now_ns >= until_ns && link.submit(Request::Reset).is_ok() {
++                    self.state = PortState::Resetting;
++                }
++            }
++            _ => {}
++        }
++    }
++
++    fn start_eligible(&mut self, link: &mut UsbLink) {
++        if !self.attached() {
++            return;
++        }
++        let speed = match self.state {
++            PortState::Attached { speed } => speed,
++            _ => return,
++        };
++        let mut i = 0;
++        while i < self.pending.len() {
++            let endpoint = self.pending[i].transfer.endpoint;
++            if self.active.values().any(|a| a.endpoint == endpoint) {
++                i += 1;
++                continue;
++            }
++            let p = self.pending.remove(i).unwrap();
++            let t = p.transfer;
++            let req = if t.endpoint == 0 {
++                let setup: [u8; 8] = t.setup.clone().try_into().unwrap();
++                let wlen = u16::from_le_bytes([setup[6], setup[7]]) as usize;
++                let data = if setup[0] & 0x80 != 0 {
++                    Vec::new()
++                } else {
++                    t.data.iter().take(wlen).copied().collect()
++                };
++                Request::Control { setup, data, mps: self.mps0 }
++            } else if t.endpoint & 0x80 != 0 {
++                Request::BulkIn {
++                    ep: (t.endpoint & 15) as u8,
++                    len: t.length as usize,
++                    mps: self.ep_mps(t.endpoint, speed),
++                }
++            } else {
++                Request::BulkOut {
++                    ep: (t.endpoint & 15) as u8,
++                    data: t.data.clone(),
++                    mps: self.ep_mps(t.endpoint, speed),
++                    zlp: false,
++                }
++            };
++            let tag = self.next_tag;
++            self.next_tag += 1;
++            match link.submit_tagged(tag, req) {
++                Ok(()) => {
++                    self.active.insert(
++                        tag,
++                        Active {
++                            id: t.id,
++                            endpoint: t.endpoint,
++                            setup: t.setup,
++                            length: t.length,
++                            deadline_ns: p.deadline_ns,
++                            timed_out: false,
++                        },
++                    );
++                }
++                Err(_) => {
++                    // The link refused what the queue thought
++                    // eligible (a port request racing): put it back
++                    // at the head of its endpoint's order and stop.
++                    self.pending.insert(
++                        i,
++                        Pending { transfer: t, deadline_ns: p.deadline_ns },
++                    );
++                    return;
++                }
++            }
++        }
++    }
++
++    fn ep_mps(&self, endpoint: u32, speed: Speed) -> u16 {
++        self.ep_mps.get(&(endpoint as u8)).copied().unwrap_or(match speed {
++            Speed::High => 512,
++            Speed::Full => 64,
++        })
++    }
++
++    fn transfer_result(
++        &mut self,
++        link: &mut UsbLink,
++        a: Active,
++        c: esp_periph::usb_otg::Completion,
++    ) -> QueueEvent {
++        let (status, mut data) = match c.outcome {
++            Outcome::Done(d) => (QueueStatus::Ok, d),
++            Outcome::Stall(d) => (QueueStatus::Stall, d),
++            Outcome::Babble(d) => (QueueStatus::Overflow, d),
++            Outcome::Disconnected(d) => (QueueStatus::NoDevice, d),
++            Outcome::NotRunning => (QueueStatus::NoDevice, Vec::new()),
++            Outcome::Cancelled(d) => (
++                if a.timed_out { QueueStatus::Timeout } else { QueueStatus::NoDevice },
++                d,
++            ),
++        };
++        // An IN transfer that took more than it asked for (a packet
++        // that did not fit) is Overflow, cut at the length asked.
++        let want = if a.endpoint == 0 {
++            if a.setup.first().is_some_and(|b| b & 0x80 != 0) {
++                u16::from_le_bytes([a.setup[6], a.setup[7]]) as usize
++            } else {
++                0
++            }
++        } else if a.endpoint & 0x80 != 0 {
++            a.length as usize
++        } else {
++            0
++        };
++        let status = if status == QueueStatus::Ok && data.len() > want {
++            QueueStatus::Overflow
++        } else {
++            status
++        };
++        data.truncate(want.max(data.len().min(want)));
++        if status == QueueStatus::Ok {
++            self.snoop(link, &a, &data);
++        }
++        QueueEvent::Result {
++            id: a.id,
++            status,
++            data,
++            sent: c.sent as u32,
++        }
++    }
++
++    /// Learn what a host must know from the enumeration the part
++    /// itself runs: EP0's packet size and the endpoints' from the
++    /// descriptors it reads, and the data-toggle resets its
++    /// SET_CONFIGURATION / CLEAR_FEATURE(ENDPOINT_HALT) imply
++    /// (USB 2.0 §9.1.1.5, §9.4.5).
++    fn snoop(&mut self, link: &mut UsbLink, a: &Active, data: &[u8]) {
++        if a.endpoint != 0 || a.setup.len() != 8 {
++            return;
++        }
++        let (bm, req) = (a.setup[0], a.setup[1]);
++        let value = u16::from_le_bytes([a.setup[2], a.setup[3]]);
++        let index = u16::from_le_bytes([a.setup[4], a.setup[5]]);
++        match (bm, req) {
++            (0x80, super::req::GET_DESCRIPTOR) => match (value >> 8) as u8 {
++                super::req::DEVICE if data.len() >= 8 && [8, 16, 32, 64].contains(&data[7]) => {
++                    self.mps0 = data[7] as u16;
++                }
++                super::req::CONFIGURATION => {
++                    if let Ok(cfg) = super::ConfigInfo::parse(data) {
++                        for iface in cfg.interfaces {
++                            for ep in iface.endpoints {
++                                if ep.mps > 0 {
++                                    self.ep_mps.insert(ep.address, ep.mps);
++                                }
++                            }
++                        }
++                    }
++                }
++                _ => {}
++            },
++            (0x00, super::req::SET_CONFIGURATION) => link.reset_toggles(),
++            (0x02, super::req::CLEAR_FEATURE) if value == super::req::ENDPOINT_HALT => {
++                link.reset_toggle(index as u8)
++            }
++            _ => {}
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use esp_periph::usb_otg::{
++        BusEvent, DmaMemory, Handshake, InReply, UsbFunction, UsbTiming,
++    };
++
++    const HZ: u64 = 360_000_000;
++
++    struct Mem;
++    impl DmaMemory for Mem {
++        fn read(&mut self, _a: u32, _b: &mut [u8]) -> Result<(), emu_core::Fault> {
++            Ok(())
++        }
++        fn write(&mut self, _a: u32, _d: &[u8]) -> Result<(), emu_core::Fault> {
++            Ok(())
++        }
++    }
++
++    /// A full-speed device: EP0 answers the device descriptor (mps
++    /// 8) and a one-interface configuration (bulk IN 0x81 / OUT 0x01,
++    /// 64 bytes); bulk IN NAKs twice then sends, bulk OUT records.
++    #[derive(Default)]
++    struct Dev {
++        pullup: bool,
++        setup: [u8; 8],
++        ep0_in: Vec<u8>,
++        ep0_toggle: bool,
++        bulk_in_naks: u32,
++        bulk_out: Vec<u8>,
++        configured: bool,
++    }
++    impl UsbFunction for Dev {
++        fn vbus(&mut self, _now: u64, on: bool) {
++            self.pullup = on;
++        }
++        fn pullup(&self) -> bool {
++            self.pullup
++        }
++        fn speed_capability(&self) -> Speed {
++            Speed::Full
++        }
++        fn bus_reset(&mut self, _now: u64) {}
++        fn enumerated(&mut self, _now: u64, _speed: Speed) {}
++        fn bus_event(&mut self, _now: u64, _e: BusEvent) {}
++        fn setup(&mut self, _mem: &mut dyn DmaMemory, pkt: [u8; 8]) {
++            self.setup = pkt;
++            self.ep0_toggle = true;
++            self.ep0_in = match (pkt[0], pkt[1], pkt[3]) {
++                (0x80, 6, 1) => {
++                    let mut d = vec![18, 1, 0x00, 0x02, 2, 0, 0, 8];
++                    d.extend_from_slice(&[0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0, 0, 1]);
++                    d
++                }
++                (0x80, 6, 2) => vec![
++                    9, 2, 32, 0, 1, 1, 0, 0x80, 50, // configuration
++                    9, 4, 0, 0, 2, 0x0a, 0, 0, 0, // interface
++                    7, 5, 0x81, 2, 64, 0, 0, // bulk IN
++                    7, 5, 0x01, 2, 64, 0, 0, // bulk OUT
++                ],
++                _ => Vec::new(),
++            };
++            if (pkt[0], pkt[1]) == (0x00, 9) {
++                self.configured = true;
++            }
++        }
++        fn token_in(&mut self, _mem: &mut dyn DmaMemory, ep: u8, max: usize) -> InReply {
++            if ep == 0 {
++                if self.setup[0] & 0x80 == 0 {
++                    return InReply::Data(Vec::new(), true);
++                }
++                let n = max.min(self.ep0_in.len());
++                let d: Vec<u8> = self.ep0_in.drain(..n).collect();
++                let pid = self.ep0_toggle;
++                self.ep0_toggle = !self.ep0_toggle;
++                return InReply::Data(d, pid);
++            }
++            if self.bulk_in_naks > 0 {
++                self.bulk_in_naks -= 1;
++                return InReply::Nak;
++            }
++            InReply::Data(b"hello".to_vec(), false)
++        }
++        fn token_out(
++            &mut self,
++            _mem: &mut dyn DmaMemory,
++            ep: u8,
++            _data1: bool,
++            data: &[u8],
++        ) -> Handshake {
++            if ep != 0 {
++                self.bulk_out.extend_from_slice(data);
++            }
++            Handshake::Ack
++        }
++    }
++
++    struct Bench {
++        link: UsbLink,
++        dev: Dev,
++        queue: UsbQueue,
++        now: u64,
++        events: Vec<QueueEvent>,
++    }
++    impl Bench {
++        fn new() -> Self {
++            Bench {
++                link: UsbLink::new(UsbTiming::default(), HZ, 0),
++                dev: Dev::default(),
++                queue: UsbQueue::new(),
++                now: 0,
++                events: Vec::new(),
++            }
++        }
++        /// Run emulated time forward in 100 µs steps, servicing the
++        /// link (as the device tick does) and the queue (as the
++        /// bridge does between chunks).
++        fn run_ms(&mut self, ms: u64) {
++            for _ in 0..ms * 10 {
++                self.now += HZ / 10_000;
++                self.link.device_pullup(self.now, self.dev.pullup());
++                self.link.service(self.now, &mut self.dev, &mut Mem);
++                self.events.extend(self.queue.service(&mut self.link));
++            }
++        }
++        fn results(&self) -> Vec<&QueueEvent> {
++            self.events
++                .iter()
++                .filter(|e| matches!(e, QueueEvent::Result { .. }))
++                .collect()
++        }
++    }
++
++    fn control(id: u64, setup: [u8; 8]) -> QueuedTransfer {
++        QueuedTransfer {
++            id,
++            endpoint: 0,
++            setup: setup.to_vec(),
++            data: Vec::new(),
++            length: 0,
++            timeout_us: 0,
++        }
++    }
++
++    #[test]
++    fn queue_enumerates_and_moves_bulk_both_ways() {
++        let mut b = Bench::new();
++        // Before attach a transfer finds no device, malformed is refused.
++        assert_eq!(
++            b.queue.submit(control(90, [0x80, 6, 0, 1, 0, 0, 18, 0]), 0),
++            Some(UsbQueue::result(90, QueueStatus::NoDevice))
++        );
++        let mut bad = control(91, [0; 8]);
++        bad.setup = vec![1, 2];
++        assert_eq!(
++            b.queue.submit(bad, 0),
++            Some(UsbQueue::result(91, QueueStatus::Refused))
++        );
++        b.run_ms(300); // power, debounce, reset
++        assert!(b.queue.attached(), "events: {:?}", b.events);
++        assert!(b.events.contains(&QueueEvent::Link {
++            attached: true,
++            speed: Some(Speed::Full)
++        }));
++        // GET_DESCRIPTOR device (18) then configuration (32), queued
++        // together: same endpoint, so they run in order.
++        assert_eq!(b.queue.submit(control(1, [0x80, 6, 0, 1, 0, 0, 18, 0]), 0), None);
++        assert_eq!(b.queue.submit(control(2, [0x80, 6, 0, 2, 0, 0, 32, 0]), 0), None);
++        assert_eq!(b.queue.submit(control(3, [0x00, 9, 1, 0, 0, 0, 0, 0]), 0), None);
++        b.run_ms(50);
++        let r = b.results();
++        assert_eq!(r.len(), 3, "{:?}", b.events);
++        match r[0] {
++            QueueEvent::Result { id: 1, status: QueueStatus::Ok, data, .. } => {
++                assert_eq!(data.len(), 18);
++                assert_eq!(&data[8..12], &[0x34, 0x12, 0x78, 0x56], "VID:PID");
++            }
++            e => panic!("{e:?}"),
++        }
++        assert!(b.dev.configured);
++        // Bulk OUT and IN side by side; IN NAKs twice first.
++        b.dev.bulk_in_naks = 2;
++        let out = QueuedTransfer {
++            id: 4,
++            endpoint: 0x01,
++            setup: vec![],
++            data: b"ping".to_vec(),
++            length: 0,
++            timeout_us: 0,
++        };
++        let inp = QueuedTransfer {
++            id: 5,
++            endpoint: 0x81,
++            setup: vec![],
++            data: vec![],
++            length: 64,
++            timeout_us: 0,
++        };
++        assert_eq!(b.queue.submit(out, 0), None);
++        assert_eq!(b.queue.submit(inp, 0), None);
++        b.run_ms(50);
++        assert_eq!(b.dev.bulk_out, b"ping");
++        let r = b.results();
++        assert_eq!(r.len(), 5, "{:?}", b.events);
++        assert!(r.iter().any(|e| matches!(e,
++            QueueEvent::Result { id: 4, status: QueueStatus::Ok, sent: 4, .. })));
++        assert!(r.iter().any(|e| matches!(e,
++            QueueEvent::Result { id: 5, status: QueueStatus::Ok, data, .. } if data == b"hello")));
++    }
++
++    #[test]
++    fn queue_timeout_and_detach_answer_every_transfer() {
++        let mut b = Bench::new();
++        b.run_ms(300);
++        assert!(b.queue.attached());
++        // Bulk IN that NAKs forever, 5 ms timeout.
++        b.dev.bulk_in_naks = u32::MAX;
++        let inp = QueuedTransfer {
++            id: 1,
++            endpoint: 0x81,
++            setup: vec![],
++            data: vec![],
++            length: 64,
++            timeout_us: 5_000,
++        };
++        let now = b.link.now_ns();
++        assert_eq!(b.queue.submit(inp, now), None);
++        b.run_ms(50);
++        assert!(b.results().iter().any(|e| matches!(e,
++            QueueEvent::Result { id: 1, status: QueueStatus::Timeout, .. })),
++            "{:?}", b.events);
++        // A waiting transfer when the device detaches: NoDevice, and
++        // the link event precedes it.
++        b.events.clear();
++        let inp = QueuedTransfer { id: 2, timeout_us: 0, ..QueuedTransfer {
++            id: 2, endpoint: 0x81, setup: vec![], data: vec![], length: 64, timeout_us: 0,
++        } };
++        assert_eq!(b.queue.submit(inp, b.link.now_ns()), None);
++        b.run_ms(5);
++        b.dev.pullup = false;
++        b.run_ms(50);
++        let link_at = b.events.iter().position(|e| matches!(e,
++            QueueEvent::Link { attached: false, .. }));
++        let result_at = b.events.iter().position(|e| matches!(e,
++            QueueEvent::Result { id: 2, status: QueueStatus::NoDevice, .. }));
++        assert!(link_at.is_some() && result_at.is_some() && link_at < result_at,
++            "{:?}", b.events);
++        assert!(!b.queue.attached());
++    }
++}

@@ -53,6 +53,7 @@ pub use proto::{
     VideoFormat,
 };
 pub use proto::{CanFrame, TwaiBus, TwaiClaim, TwaiRx, TwaiTx};
+pub use proto::{UsbHostClaim, UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
 
 /// What a part's `lib.rs` needs.
 pub mod prelude {
@@ -63,7 +64,8 @@ pub mod prelude {
         SpiClaim, SpiTransfer, UartClaim, VideoFormat,
     };
     pub use crate::proto::{CanFrame, TwaiBus};
-    pub use crate::{can_bus, can_send};
+    pub use crate::proto::{UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
+    pub use crate::{can_bus, can_send, usb_host, usb_transfer, Payload};
     pub use crate::{
         analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, lcd, play, reads_edges,
         reads_pwm, samples, serial, set_value, transmit, watches, wave, Device, State,
@@ -117,6 +119,19 @@ pub fn serial(tx: Option<u32>, rx: Option<u32>) -> Claim {
 /// The part acknowledges the controller's frames.
 pub fn can_bus(txd: Option<u32>, rxd: Option<u32>) -> Claim {
     Claim { what: Some(claim::What::Twai(TwaiClaim { tx_pin: txd, rx_pin: rxd, silent: false })) }
+}
+
+/// The claim to be the USB host at the other end of port `port`'s cable:
+/// the chip is the device, and the part enumerates it and runs every
+/// transfer ([`usb_transfer`], answered at [`Device::on_usb_result`]).
+/// Ports count from 0 in the chip's USB-OTG controller order (ESP32-P4
+/// 0 high speed, 1 full speed; ESP32-S3 0 full speed); a port the
+/// emulator does not model is gated and said at board load. The link's
+/// coming and going arrives at [`Device::on_usb_link`], so the device
+/// sets `ON_MESSAGE`. Its buffer must hold the largest result it asks
+/// for (`export_part!(Device, buffer = 4096)`).
+pub fn usb_host(port: u32) -> Claim {
+    Claim { what: Some(claim::What::UsbHost(UsbHostClaim { port })) }
 }
 
 /// The claim to put a voltage on analog pad `pin`: the emulator refuses a pad
@@ -268,6 +283,17 @@ pub trait Device: Default {
     /// is on the bus, and its bit rates. Told at the claim and at every
     /// change. A frame sent while it is off the bus reaches nobody.
     fn on_can_bus(&mut self, _bus: &TwaiBus) {}
+
+    /// The USB device at the end of the cable the part claimed
+    /// ([`usb_host`]): attached once the bus reset that follows its
+    /// pull-up is over, at `link.speed`, and detached when it goes
+    /// away or the chip resets. Enumeration is the part's, from the
+    /// first control transfer it sends from [`poll`](Self::poll).
+    fn on_usb_link(&mut self, _link: &UsbLink, _at_ns: u64) {}
+
+    /// How a [`usb_transfer`] ended, quoting its id: the data that
+    /// came in and how much of the part's data the device took.
+    fn on_usb_result(&mut self, _result: &UsbResult, _at_ns: u64) {}
 
     /// A frame the chip's controller put on the CAN bus the part claimed,
     /// whole, at the end of its EOF (`at_ns`). The part answers, if it does,
@@ -484,6 +510,15 @@ pub fn wave(pin: u32, period_ns: u64, millivolts: Vec<u32>, at_ns: u64) -> Emula
 pub fn can_send(frame: CanFrame, at_ns: u64) -> EmulatorMessage {
     let rx = TwaiRx { frame: Some(frame), error: false, rx_pin: None };
     EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::TwaiRx(rx)) }
+}
+
+/// One USB transfer the part runs as the host, started at `at_ns`, as
+/// [`Device::poll`] returns it. Every one is answered at
+/// [`Device::on_usb_result`] quoting `transfer.id`; transfers on one
+/// endpoint run in the order sent, different endpoints side by side,
+/// up to 64 waiting. Needs the [`usb_host`] claim.
+pub fn usb_transfer(transfer: UsbTransfer, at_ns: u64) -> EmulatorMessage {
+    EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::UsbTransfer(transfer)) }
 }
 
 /// What the device transmits on its serial line, `data`, at `at_ns`, as
@@ -1115,6 +1150,8 @@ impl<D: Device, const N: usize> Part<D, N> {
             Some(Payload::CsiFormat(f)) => self.device.on_csi_format(&f, msg.sim_time_ns),
             Some(Payload::DsiEvent(e)) => self.device.on_dsi_event(&e, msg.sim_time_ns),
             Some(Payload::LcdEvent(e)) => self.device.on_lcd_event(&e, msg.sim_time_ns),
+            Some(Payload::UsbLink(link)) => self.device.on_usb_link(&link, msg.sim_time_ns),
+            Some(Payload::UsbResult(result)) => self.device.on_usb_result(&result, msg.sim_time_ns),
             Some(Payload::TwaiBus(bus)) => self.device.on_can_bus(&bus),
             Some(Payload::TwaiTx(tx)) => {
                 if let Some(frame) = tx.frame.as_ref() {
