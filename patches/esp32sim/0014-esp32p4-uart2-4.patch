@@ -1,0 +1,97 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index eafa06a..a33e611 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -94,8 +94,9 @@ fn bump_flash(ver: &mut [u32], mmu: &[u32; MMU_ENTRIES], off: usize, n: usize) {
+ /// their cached or uncached addresses. Caches are not modelled, so a DMA access sees what the
+ /// cores wrote. A write moves the code versions of what it wrote (`ver`).
+ struct DmaView<'a> { l2mem: &'a mut [u8], psram: &'a mut [u8], mmu: &'a [u32; MMU_ENTRIES], ver: &'a mut [u32] }
+-/// HP UART0/1 FIFO registers (IDF v5.5.4 components/soc/esp32p4/register/soc/reg_base.h).
+-const UART_FIFOS: [u32; 2] = [0x500c_a000, 0x500c_b000];
++/// HP UART0-4 FIFO registers (IDF v5.5.5 components/soc/esp32p4/register/hw_ver3/soc/reg_base.h:
++/// DR_REG_UART0_BASE..DR_REG_UART4_BASE, 0x1000 apart from 0x500CA000).
++const UART_FIFOS: [u32; 5] = [0x500c_a000, 0x500c_b000, 0x500c_c000, 0x500c_d000, 0x500c_e000];
+ 
+ impl DmaView<'_> {
+     /// The memory at `addr` and how many bytes of it are contiguous there, with where its code
+@@ -1019,7 +1020,7 @@ impl SocBus {
+         self.irq_dirty |= self.periph.tick(cycles as u64);
+         if self.uart_busy { self.pace_uart_input(cycles); }
+         if self.uart_pins {
+-            let routes = [self.periph.uart_route(0), self.periph.uart_route(1)];
++            let routes = [0, 1, 2, 3, 4].map(|port| self.periph.uart_route(port));
+             for input in self.board.uart_rx(self.cycles) {
+                 esp_soc::uart::uart_pin_input(&mut self.periph.uart, &input, &routes);
+                 self.irq_dirty = true;
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index eb09fff..9c1a00d 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -40,7 +40,7 @@ pub mod src {
+     pub const AXI_DMA_OUT_CH0: usize = 65;
+     /// ETS_SDIO_HOST_INTR_SOURCE: the SDMMC host
+     pub const SDIO_HOST: usize = 23;
+-    pub const UART0: usize = 31; pub const UART1: usize = 32;
++    pub const UART0: usize = 31; pub const UART1: usize = 32; pub const UART2: usize = 33; pub const UART3: usize = 34; pub const UART4: usize = 35;
+     pub const TG0_T0: usize = 46; pub const TG0_T1: usize = 47;
+     pub const TG1_T0: usize = 49; pub const TG1_T1: usize = 50;
+     pub const SYSTIMER_TARGET0: usize = 53;
+@@ -62,7 +62,7 @@ pub mod src {
+     pub fn name(s: usize) -> &'static str {
+         match s {
+             USB_SERIAL_JTAG => "USB_SERIAL_JTAG", SDIO_HOST => "SDIO_HOST", GPSPI2 => "SPI2", I2C0 => "I2C0", I2C1 => "I2C1", LEDC => "LEDC",
+-            I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
++            I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+             USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
+@@ -532,7 +532,7 @@ pub const SIG_SD_WRITE_PRT: [usize; SLOTS] = [130, 131];
+ fn pad_function(io_mux: &RegRam, pin: u8) -> u32 { io_mux.read(4 + 4 * pin as u32) >> 12 & 7 }
+ 
+ pub struct Peripherals {
+-    pub uart: [Uart; 2],
++    pub uart: [Uart; 5],
+     pub usb: UsbSerialJtag,
+     pub systimer: SystimerP4,
+     pub timg: [TimerGroup; 2],
+@@ -643,6 +643,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+     0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1];
+     0x500ca "UART0" (uart[0]) => [src::UART0];
+     0x500cb "UART1" (uart[1]) => [src::UART1];
++    0x500cc "UART2" (uart[2]) => [src::UART2];
++    0x500cd "UART3" (uart[3]) => [src::UART3];
++    0x500ce "UART4" (uart[4]) => [src::UART4];
+     0x500d0 "SPI2" (spi2) => [src::GPSPI2];
+     0x500d2 "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
+     0x500d3 "LEDC" (ledc) => [src::LEDC];
+@@ -699,7 +702,7 @@ impl Peripherals {
+     /// GPIO_STRAP_REG reads 0x30F, SPI fast flash boot (include/soc/boot_mode.h).
+     pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
+         Peripherals {
+-            uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
++            uart: [Uart::new(UartLayout::C6), Uart::new(UartLayout::C6), Uart::new(UartLayout::C6), Uart::new(UartLayout::C6), Uart::new(UartLayout::C6)], usb: UsbSerialJtag::new(CPU_HZ), systimer: SystimerP4::default(),
+             timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
+             sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
+             efuse: efuse_p4(mac, wafer, (0, 3)),
+@@ -971,6 +974,21 @@ mod tests {
+         assert_eq!(p.i2s1.sample_rate, 64000);
+     }
+ 
++    /// UART2-4 are mounted (IDF v5.5.5 reg_base.h: 0x500CC000/0x500CD000/0x500CE000;
++    /// interrupts.h ETS_UART2/3/4 = 33/34/35): `uart_hal_init` sets REG_UPDATE
++    /// (0x98 bit 0) and spins until hardware clears it, so an unmounted block
++    /// (generic register RAM storing the bit) hangs the driver forever — the
++    /// fresh AGC build's UART2 init stall.
++    #[test]
++    fn uart2_to_4_reg_update_self_clears() {
++        let mut p = Peripherals::new([0; 6], (3, 1));
++        for (port, base) in [(2usize, 0x500c_c000u32), (3, 0x500c_d000), (4, 0x500c_e000)] {
++            p.write32(base + 0x98, 1);
++            assert_eq!(p.read32(base + 0x98) & 1, 0, "UART{port} REG_UPDATE done");
++            assert_eq!(src::UART0 + port, 31 + port);
++        }
++    }
++
+     /// Board routes: UART1 TX on GPIO4 / RX from GPIO5 through the matrix
+     /// (signals 13), GPSPI2 CS0 on GPIO10 (signal 62) with MISC CS0 enabled,
+     /// I2S1 data out on GPIO52 (signal 34). UART0 keeps its IO_MUX pads.

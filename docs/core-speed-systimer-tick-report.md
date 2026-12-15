@@ -83,6 +83,8 @@ Patch `0013-esp32p4-tick-irq-dirty.patch` (2 files, +30/−3):
 
 ## Remainder
 
-- Fresh AGC busy-poll stall after modbus UART init (before Ethernet
-  bring-up): diagnose ~2–4 AI-hours; unblocks panel IP proof.
+- Fresh AGC busy-poll stall after modbus UART init: diagnosed and
+  fixed in patch 0014 (UART2-4 were unmodelled;
+  `docs/core-speed-agc-uart-stall-report.md`). Panel IP proof now
+  gated on the firmware's placeholder RMII pins (schematic).
 - Pristine-stack re-verification of 0013 on Kiel's clone approval.

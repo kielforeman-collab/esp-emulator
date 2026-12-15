@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -213,6 +213,22 @@ deliberately, re-apply, and re-run the firmware checks below.
   writes; esp32p4 57/57 lib tests, clippy `-D warnings` clean.
   Live: IDF `ethernet/basic` (esp_eth + LAN87xx) now completes PHY
   reset, link up, DHCP lease 10.0.2.15 (2026-12-14).
+
+- `0014-esp32p4-uart2-4.patch` (2 files, +26/-7): mount HP UART2-4
+  (`docs/core-speed-agc-uart-stall-report.md`). Only UART0/1 were
+  modelled, so UART2 (0x500CC000) fell through to generic register
+  RAM: `uart_hal_init` sets REG_UPDATE (0x98 bit 0) and spins until
+  hardware clears it, and the stored bit never cleared — the fresh
+  AGC build hung in its second Modbus UART init, before Ethernet
+  bring-up. UART2/3/4 now use the shared model at
+  0x500CC000/0x500CD000/0x500CE000 with interrupt sources 33/34/35
+  (IDF v5.5.5 reg_base.h / interrupts.h), FIFO/INT_ENA handling and
+  board routes cover all five ports. Regression test asserts
+  REG_UPDATE self-clears on UART2-4; esp32p4 58/58 lib tests.
+  Live: fresh AGC passes both Modbus UART inits, reaches Ethernet
+  bring-up (fails on its placeholder RMII pins, firmware-side),
+  modbus scan completes, DSI streaming at 4.8x through the bridge
+  (2026-12-14).
 
 ## What is modelled, what is not
 
