@@ -6,7 +6,11 @@
 //! (the part side, driving the messages a controller would;
 //! the firmware-level exchange through the modelled TWAI
 //! controller is the bridge run in the phase 1b report),
-//! CSI claim on the camera-p4 board.
+//! CSI claim on the camera-p4 board. USB host: the usb_host
+//! enumerator part driven with UsbLink/UsbResult as the bridge's
+//! async queue delivers them (patch 0017; the firmware-level
+//! enumeration through the DWC2 core is the bridge run in the
+//! phase 1b report).
 //! Firmware-level proof needs an S3 toolchain this VM lacks
 //! (no Xtensa GCC; IDF here is RISC-V only), so this is the
 //! real-part evidence beside the bridge unit tests, the P4
@@ -405,6 +409,67 @@ fn main() {
     assert!(router.csi_part().is_some());
     assert_ne!(router.dvp_part(), router.csi_part());
     println!("camera-p4: ov2640 dvp + ov5647 csi claims load (csi routed on P4, dvp gated)");
+
+    // USB host part side: usb_host enumerator on usb-host board.
+    // Drive UsbLink attached + descriptor results as the bridge
+    // queue does; the part must walk enumeration to bulk OUT/IN.
+    let mut router = load(&examples, "usb-host");
+    assert_eq!(router.usb_host_claim(), Some((0, 0)));
+    router.parts[0].on_message(&EmulatorMessage {
+        sim_time_ns: 0,
+        payload: Some(emulator_message::Payload::UsbLink(UsbLink {
+            attached: true,
+            speed: UsbSpeed::High as i32,
+        })),
+    });
+    let mut desc = vec![18, 1, 0, 2, 2, 0, 0, 64];
+    desc.extend_from_slice(&[0x34, 0x12, 0x78, 0x56, 0, 0, 0, 0, 0, 1]);
+    let cfg = vec![
+        9, 2, 32, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 2, 10, 0, 0, 0, 7, 5, 0x81, 2, 0, 2, 0, 7, 5,
+        0x01, 2, 0, 2, 0,
+    ];
+    let answers = [
+        desc,
+        vec![],
+        vec![9, 2, 32, 0, 1, 1, 0, 0x80, 50],
+        cfg,
+        vec![],
+        vec![],
+        b"ping from the usb_host part\n".to_vec(),
+    ];
+    let mut sent = Vec::new();
+    for (round, data) in answers.into_iter().enumerate() {
+        let transfers: Vec<UsbTransfer> = poll_payloads(&mut router, round as u64)
+            .into_iter()
+            .filter_map(|(_, p)| match p {
+                emulator_message::Payload::UsbTransfer(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(transfers.len(), 1, "one transfer at round {round}");
+        sent.push((transfers[0].endpoint, transfers[0].setup.clone()));
+        router.parts[0].on_message(&EmulatorMessage {
+            sim_time_ns: round as u64,
+            payload: Some(emulator_message::Payload::UsbResult(UsbResult {
+                id: transfers[0].id,
+                status: UsbStatus::Ok as i32,
+                sent: transfers[0].data.len() as u32,
+                data,
+            })),
+        });
+    }
+    assert_eq!(
+        sent[0].1[..4],
+        [0x80, 6, 0, 1],
+        "GET_DESCRIPTOR device first"
+    );
+    assert_eq!(sent[5].0, 0x01, "bulk OUT after SET_CONFIGURATION");
+    assert_eq!(sent[6].0, 0x81, "bulk IN last");
+    let state = router.parts[0].state().expect("usb_host state");
+    println!(
+        "USB host usb_host (part side): enumerated 1234:5678, bulk ping echoed, state {:?}",
+        state.values
+    );
 
     println!("channel_proof: all channels PASS");
 }

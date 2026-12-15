@@ -173,10 +173,14 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 ///   resolves to the controller whose RX pad the GPIO matrix
 ///   routes from the claim's rx_pin (and TX to its tx_pin when
 ///   named), TwaiBus/TwaiTx go to the part, TwaiRx injects.
+/// - USB host routes on both chips (patch 0017: the async
+///   transfer queue in esp-soc over the DWC2 device core; the
+///   part is the host, the chip the device). Only port 0 is
+///   modelled (S3 full-speed, P4 high-speed; the P4 full-speed
+///   controller has no model), so a claim on another port is
+///   gated at board load and its transfers refused, said once.
 /// - Both chips gated, with the evidence logged at board load
-///   (`gate_reason`): CSI (no CSI host model), USB host (the
-///   esp32sim host is a synchronous script stack with no async
-///   transfer queue a part could drive), SPI-master (no SPI
+///   (`gate_reason`): CSI on S3 (no CSI host there), SPI-master (no SPI
 ///   slave model), SDIO device (no SocBus attach for an SDIO
 ///   function; the SDMMC model answers SD cards, CMD52/53 are
 ///   not offered to a part), SDIO host (no SDIO slave
@@ -312,7 +316,6 @@ pub mod channels {
             "csi" if chip != "esp32p4" => {
                 Some("this chip has no MIPI CSI host (the P4 host model is patch 0016)")
             }
-            "usb-host" => Some("esp32sim's USB host is a synchronous script stack; no async transfer queue a part can drive"),
             "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
             "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
             "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
@@ -626,13 +629,16 @@ pub mod channels {
 
         #[test]
         fn gate_table_routes_and_gates_by_chip() {
-            // Routed on both chips after patches 0010 + 0015 (TWAI).
-            for kind in ["uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai"] {
+            // Routed on both chips after patches 0010 + 0015 (TWAI)
+            // + 0017 (USB host queue, port 0).
+            for kind in [
+                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host",
+            ] {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
             // Gated on both, reason named.
-            for kind in ["usb-host", "spi-master", "sdio", "sdio-host"] {
+            for kind in ["spi-master", "sdio", "sdio-host"] {
                 assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
                 assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
             }
