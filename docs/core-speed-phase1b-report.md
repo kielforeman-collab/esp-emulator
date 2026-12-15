@@ -890,3 +890,120 @@ while the stream filled). Logs:
   09d6678 + 0001–0018 not re-verified from a fresh clone
   (execution-risk approval needed), same caveat shape as
   0011/0013/0014/0015/0016/0017.
+
+## Slice 3 remainder — P4 LCD_CAM DVP receiver (patch 0019, 2026-12-14)
+
+The dvp claim now routes on the P4 too — the last
+P4-specific gate. Recount exact: 30 wasm parts, 29 fully
+routed on their board's chip (ov2640 and sc101iot dvp
+included on both chips now); the only remaining partial
+is CSI gated on S3 (no CSI host there), plus
+SPI-master/SDIO/SDIO-host claim kinds no example part
+claims. No P4-specific gate remains.
+
+### esp32sim patch 0019
+
+`0019-esp32p4-lcd-cam-dvp.patch` (5 files, +377/−2). New
+`esp32p4/src/lcd_cam.rs` models the camera side of LCD_CAM
+(0x500DC000, IRQ source 36; register layout from IDF
+v5.5.5 hw_ver3 lcd_cam_reg.h, matching the S3's):
+CAM_CTRL/CAM_CTRL1 with self-clearing CAM_UPDATE,
+CAM_RESET and CAM_AFIFO_RESET, LC_DMA interrupt
+raw/enable/status/clear, and frame delivery mirroring the
+S3's `dma_cam_step` — sensor VSYNC precedes capture,
+CAM_VSYNC_INT at each frame boundary, the frame scatters
+through the AXI-GDMA IN chain bound to trigger 0
+(SOC_GDMA_TRIG_PERIPH_CAM0 on SOC_GDMA_BUS_AXI,
+gdma_channel.h), GDMA EOF at the next VSYNC when
+CAM_VS_EOF_EN is set (cam_hal.c always sets it) or after
+CAM_REC_DATA_BYTELEN + 1 bytes, CAM_BIT_ORDER byte
+reversal. Capture gates on the module clock (HP_SYS_CLKRST
+PERI_CLK_CTRL119 REG_CAM_CLK_EN, cam_ll_enable_clk);
+`SocBus::camera_capturing`/`camera_frames` now answer on
+P4. Not modelled: the LCD side (RGB/I80 registers are
+register RAM), the RGB/YUV converter, 16-bit data width
+and VH/DE mode (frames dropped and counted, as on S3),
+PCLK/VSYNC/HREF pin signalling and inversion, the VSYNC
+filter, line interrupts, XCLK generation.
+
+### Bridge
+
+- `gate_reason`: dvp routes on both chips; remaining
+  gates are SPI-master/SDIO/SDIO-host both chips and CSI
+  on S3.
+- Bug found by the live proof: `DsiPanelBoard` (the P4
+  board model) never implemented `camera_frame`/
+  `camera_dvp_pins` — only the S3's CrowPanelBoard did —
+  so assembled DVP frames queued and were never pulled.
+  Both added, mirroring the S3 board.
+- `test_apps/camera_part`: dropped the
+  `output_data_color_type` config field the IDF v5.5.5
+  DVP header no longer has, so the full app (DVP + JPEG +
+  CSI phases) builds as-is; the CSI slice had built a
+  local CSI-only variant instead.
+
+### Live proof (VM, 2026-12-14)
+
+P4 firmware `test_apps/camera_part` built with ESP-IDF
+v5.5.5 (stock `esp_driver_cam` DVP + CSI controllers,
+320x240 RGB565 low-byte-first on DVP, RAW8 on CSI),
+bridge `--chip esp32p4 --unpaced
+--cosim-board examples/boards/camera-p4/board.json`, real
+ov2640.wasm + ov5647.wasm parts. Exact lines (console
+duplicated by the bridge's two drains; unique counts):
+
+```
+OV2640: pid=26 ver=42
+DVP frame 0: size=153600 bars ok
+DVP frame 1: size=153600 bars ok
+DVP frame 2: size=153600 bars ok
+OV2640: jpeg ok
+JPEG: no picture shown, skipped
+OV5647: id=5647
+CSI frame 0: size=76800 bars ok
+CSI frame 1: size=76800 bars ok
+CSI frame 2: size=76800 bars ok
+CAMERA_PART PASSED
+```
+
+Frame stats: DVP 3 frames, 153,600 B each (320x240
+RGB565), colour bars verified by the firmware at bar
+centres; JPEG phase skipped as designed (no picture
+shown); CSI unchanged. Log:
+`esp-live-runs/dvp-p4/bridge.log`.
+
+### Tests (P4 DVP)
+
+- esp32p4 71/71 (5 new: HAL bring-up capturing when
+  clocked and started, reset self-clears and drops the
+  frame, VSYNC interrupt raw/status/clear, frame cadence,
+  bus-level frame lands through AXI-GDMA with VSYNC EOF
+  and descriptor length/SUC_EOF writeback). Clippy
+  `-D warnings` clean esp32p4 (all targets).
+- Bridge 38/38 + 3 ignored (gate table: dvp routed on
+  both chips); esp-parts-host 9/9; channel_proof all
+  PASS (camera-p4: both routed on P4). Bridge clippy:
+  one pre-existing shim.rs warning untouched.
+- Patch 0019 verified applying byte-for-byte onto the
+  pre-change tree (5 files cmp-identical). Pristine
+  09d6678 + 0001–0019 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat shape as
+  0011/0013/0014/0015/0016/0017/0018.
+
+### Remainder after patch 0019, priced (AI hours)
+
+- SPI slave model (~3–5 h); SDIO function attach
+  CMD52/53 (~3–5 h) and SDIO slave controller (~4–6 h).
+  No example part claims these.
+- Depth beyond the routed models: TWAI arbitration/error
+  generation (~4–8 h), CAN FD (~6–10 h), CSI D-PHY/ECC-CRC
+  injection/ISP (~4–8 h), USB P4 full-speed port (~3–5 h),
+  suspend/resume (~1–2 h), isochronous (~2–4 h), LCD_CAM
+  LCD side + RGB/YUV converter + 16-bit/VH-DE DVP modes
+  (~4–8 h together).
+- P4: GPSPI3 + SPI DMA-to-board (~2–4 h), UART baud
+  source-clock decode (~1 h), HP continuous/DMA ADC
+  (~3–5 h), I2S2 (~1–2 h).
+- S3 firmware-level proof once an Xtensa toolchain is
+  available (~1–2 h); time-claim live proof (~1 h);
+  panel wasmtime fallback (~2–4 h) if ever needed.

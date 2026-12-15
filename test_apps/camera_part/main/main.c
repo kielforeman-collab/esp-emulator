@@ -168,7 +168,6 @@ static bool dvp_capture(bool jpeg)
         .h_res = H_RES,
         .v_res = V_RES,
         .input_data_color_type = CAM_CTLR_COLOR_RGB565,
-        .output_data_color_type = CAM_CTLR_COLOR_RGB565,
         .dma_burst_size = 64,
         .pin = &s_pins,
         .bk_buffer_dis = 1,

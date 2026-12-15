@@ -1,0 +1,481 @@
+--- a/esp32p4/src/lib.rs
++++ b/esp32p4/src/lib.rs
+@@ -17,6 +17,7 @@
+ pub mod csi;
+ pub mod dsi;
+ pub mod emac;
++pub mod lcd_cam;
+ pub mod periph;
+ pub mod soc;
+ 
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -64,6 +64,8 @@
+     pub const ETH_MAC: usize = 92;
+     /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
+     pub const TWAI0: usize = 40;
++    /// ETS_LCD_CAM_INTR_SOURCE (same header, after UART4 35, before ADC 37 / PWM0 38)
++    pub const LCD_CAM: usize = 36;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -72,7 +74,7 @@
+             I2S0 => "I2S0", I2S1 => "I2S1", LP_ADC => "LP_ADC", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", LCD_CAM => "LCD_CAM", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
+         }
+     }
+ }
+@@ -229,6 +231,10 @@
+     }
+     /// Core 1 runs once its clock is on and its global reset released (hal/esp32p4/include/hal/cpu_utility_ll.h).
+     pub fn core1_released(&self) -> bool { self.ram.read(Self::SOC_CLK_CTRL0) & (1 << 4) != 0 && self.ram.read(Self::HP_RST_EN0) & (1 << 8) == 0 }
++    /// The LCD_CAM module clock: PERI_CLK_CTRL119 (0x8c) REG_CAM_CLK_EN
++    /// bit 29 (register/hw_ver3/soc/hp_sys_clkrst_reg.h;
++    /// cam_ll_enable_clk in hal/esp32p4/include/hal/cam_ll.h).
++    pub fn cam_clk_en(&self) -> bool { self.ram.read(0x8c) & (1 << 29) != 0 }
+ }
+ impl Device for HpClkRst {
+     fn read(&mut self, off: u32) -> u32 {
+@@ -615,6 +621,10 @@
+     /// the shared classic-CAN model on the 40 MHz XTAL source
+     /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
+     pub twai: [esp_periph::Twai; 3],
++    /// LCD_CAM (0x500DC000, DR_REG_LCDCAM_BASE = HPPERIPH1 + 0x1C000;
++    /// IDF v5.5.5 register/hw_ver3/soc/reg_base.h): the DVP camera
++    /// receiver (`crate::lcd_cam`); the LCD side is register RAM.
++    pub lcd_cam: crate::lcd_cam::LcdCam,
+     pub assist_debug: AssistDebug,
+     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
+     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
+@@ -679,6 +689,7 @@
+     0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
+     0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
+     0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
++    0x500dc "LCD_CAM" (lcd_cam) => [src::LCD_CAM];
+     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
+     0x500e1 "IO_MUX" (io_mux) => [];
+     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
+@@ -713,6 +724,7 @@
+             self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
+         }
+         if block == 0x50127 { self.adc.now_cycles = self.cycle_base + self.clock.cycles(); }
++        if block == 0x500dc { let en = self.hp_clkrst.cam_clk_en(); self.lcd_cam.set_clock_enabled(en); }
+         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
+         // CDETECT and WRTPRT read the card-detect and write-protect signals of the GPIO matrix.
+         if block == 0x50083 && (off == 0x50 || off == 0x54) && !write {
+@@ -737,7 +749,7 @@
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+             twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
+-            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
++            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), lcd_cam: crate::lcd_cam::LcdCam::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+     }
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -688,6 +688,74 @@
+         if before != self.periph.pcnt.irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x500c9); self.irq_dirty = true; }
+     }
+ 
++    /// LCD_CAM DVP capture through the AXI-GDMA IN chain (trigger 0,
++    /// SOC_GDMA_TRIG_PERIPH_CAM0 on SOC_GDMA_BUS_AXI; IDF v5.5.5
++    /// soc/esp32p4/include/soc/gdma_channel.h), mirroring the S3's
++    /// `dma_cam_step`: sensor VSYNC precedes capture, so the driver
++    /// can arm the GDMA during blanking; CAM_VSYNC_INT (bit 2) raises
++    /// at each frame boundary, the frame lands over the first half
++    /// of the period after 5% blanking, and the GDMA EOF comes at
++    /// the next VSYNC when CAM_VS_EOF_EN (CAM_CTRL bit 8, always set
++    /// by cam_hal.c) is on, else after CAM_REC_DATA_BYTELEN + 1
++    /// bytes. CAM_BIT_ORDER (bit 6) reverses each byte; 16-bit data
++    /// width (CAM_CTRL1 bit 24) and VH/DE mode (bit 28) drop the
++    /// frame, counted. The module clock (HP_SYS_CLKRST
++    /// PERI_CLK_CTRL119 REG_CAM_CLK_EN) is sampled here so a clock
++    /// enable with no LCD_CAM register access still starts capture.
++    fn dvp_step(&mut self, cycles: u64) {
++        let en = self.periph.hp_clkrst.cam_clk_en();
++        self.periph.lcd_cam.set_clock_enabled(en);
++        if !self.periph.lcd_cam.cam_clock_active() { return; }
++        let before = self.periph.lcd_cam.acc;
++        if self.periph.lcd_cam.frame_due(cycles) {
++            if self.periph.lcd_cam.cam_ctrl() & crate::lcd_cam::CTRL_VS_EOF_EN != 0 {
++                if let Some(ch) = self.periph.axi_dma.gdma.in_channel_for(0) {
++                    self.camera_dma_in(ch, &[], None, true);
++                }
++            }
++            let frame = if self.periph.lcd_cam.cam_active() { self.board.camera_frame().map(|(_, _, frame)| frame) } else { None };
++            let cam = &mut self.periph.lcd_cam;
++            cam.set_cam_frame(frame);
++            cam.frame_dropped = false;
++            if cam.cam_frame().is_some() {
++                cam.int_raw |= crate::lcd_cam::INT_CAM_VSYNC;
++                cam.frames += 1;
++                self.irq_dirty = true;
++            }
++            return;
++        }
++        let cam = &mut self.periph.lcd_cam;
++        if !cam.running() { return; }
++        let Some(frame) = cam.cam_frame().cloned() else { return };
++        // Approximate DVP: 5% blanking, then half a period of active pixels.
++        let position = |phase: u64| ((phase.saturating_sub(cam.frame_start.saturating_add(cam.frame_cycles / 20)) as u128 * frame.len() as u128 * 2) / cam.frame_cycles.max(1) as u128).min(frame.len() as u128) as usize;
++        let end = position(cam.acc);
++        let start = position(before).min(end);
++        if start == end { return; }
++        let ch = self.periph.axi_dma.gdma.in_channel_for(0);
++        if cam.cam_ctrl1 & (crate::lcd_cam::CTRL1_2BYTE_EN | crate::lcd_cam::CTRL1_VH_DE_MODE) != 0 || ch.is_none() {
++            if !cam.frame_dropped { cam.dropped += 1; cam.frame_dropped = true; }
++            return;
++        }
++        let eof = (cam.cam_ctrl() & crate::lcd_cam::CTRL_VS_EOF_EN == 0).then_some((cam.cam_ctrl1 & 0xffff) + 1);
++        let reversed;
++        let bytes = if cam.cam_ctrl() & crate::lcd_cam::CTRL_BIT_ORDER != 0 {
++            reversed = frame[start..end].iter().map(|b| b.reverse_bits()).collect::<Vec<_>>();
++            &reversed[..]
++        } else { &frame[start..end] };
++        self.camera_dma_in(ch.unwrap(), bytes, eof, false);
++    }
++
++    fn camera_dma_in(&mut self, ch: usize, bytes: &[u8], eof: Option<u32>, finish: bool) {
++        let mut channel = self.periph.axi_dma.gdma.inp[ch];
++        let mut irq_changed = false;
++        if !channel.receive(self, bytes, eof, finish, Self::is_periph, &mut irq_changed) && channel.desc != 0 {
++            channel.running = false;
++        }
++        self.periph.axi_dma.gdma.inp[ch] = channel;
++        self.irq_dirty = true;
++    }
++
+     /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
+     /// period: a started channel completes when its due cycle arrives, following its
+     /// LLI chain (each item's `llp` field, until `ctl1` shadowreg_or_lli_last or a
+@@ -1042,6 +1110,7 @@
+             || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
+             || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
+             || p.emac.net.is_some() || p.emac.tx_wake || p.emac.rx_wake
++            || p.lcd_cam.cam_clock_active()
+             || self.board.uses_gpio_edges()
+     }
+ 
+@@ -1131,6 +1200,7 @@
+             }
+         }
+         self.dw_gdma_pump();
++        self.dvp_step(cycles as u64);
+         self.emac_pump();
+         if self.periph.usb_otg.pending() { self.run_usb(); }
+         if self.periph.sdmmc.timed { self.sd_time(); }
+@@ -1949,6 +2019,47 @@
+         assert_eq!(b.periph.csi.frames_total, 1);
+     }
+ 
++    /// DVP: a sensor frame pulled at VSYNC lands through the AXI-GDMA
++    /// IN chain (trigger 0) and the EOF comes at the next VSYNC
++    /// (CAM_VS_EOF_EN, as cam_hal.c programs it), the descriptor
++    /// handed back with its length and SUC_EOF.
++    #[test]
++    fn dvp_frame_lands_through_axi_gdma_with_vsync_eof() {
++        struct Sensor;
++        impl esp_soc::BoardModel for Sensor {
++            fn name(&self) -> &'static str { "dvp-sensor" }
++            fn camera_frame(&mut self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
++                Some((4, 1, std::sync::Arc::new(vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])))
++            }
++        }
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.board = Box::new(Sensor);
++        // Module clock on (PERI_CLK_CTRL119 REG_CAM_CLK_EN), then the
++        // HAL sequence: VS_EOF generation, CAM_START.
++        b.periph.write32(0x500e_608c, 1 << 29);
++        b.periph.write32(0x500d_c004, crate::lcd_cam::CTRL_VS_EOF_EN);
++        b.periph.write32(0x500d_c008, 1 << 29);
++        b.periph.write32(0x500d_c064, crate::lcd_cam::INT_CAM_VSYNC);
++        let (d, buf) = (0x4ff4_0000u32, 0x4ff4_0100u32);
++        for (o, v) in [(0, 1u32 << 31 | 64), (4, buf), (8, d)] { b.write32(d + o, v).unwrap(); }
++        let ch = &mut b.periph.axi_dma.gdma.inp[0];
++        (ch.peri_sel, ch.running, ch.desc) = (0, true, d);
++        let period = b.periph.lcd_cam.frame_cycles;
++        b.dvp_step(period); // VSYNC: frame pulled, interrupt raised
++        assert_eq!(b.periph.lcd_cam.frames, 1);
++        assert!(b.periph.lcd_cam.int_raw & crate::lcd_cam::INT_CAM_VSYNC != 0);
++        b.dvp_step(period / 2 + period / 10); // active pixels land, no EOF yet
++        assert_eq!(b.read32(buf).unwrap(), 0x4433_2211);
++        assert_eq!(b.read32(buf + 4).unwrap(), 0x8877_6655);
++        assert_eq!(b.periph.axi_dma.gdma.inp[0].int_raw & 1 << 1, 0, "no IN_SUC_EOF before VSYNC");
++        b.dvp_step(period - period / 2 - period / 10); // next VSYNC: EOF, descriptor handed back
++        let ch = b.periph.axi_dma.gdma.inp[0];
++        assert!(ch.int_raw & 1 << 1 != 0, "IN_SUC_EOF: {:#x}", ch.int_raw);
++        let dw0 = b.read32(d).unwrap();
++        assert_eq!(dw0 >> 12 & 0xfff, 8, "descriptor length written back");
++        assert!(dw0 & 1 << 30 != 0, "SUC_EOF in the descriptor");
++    }
++
+     #[test]
+     fn byte_writes_merge_into_clic_control_words() {
+         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -338,6 +338,8 @@
+         }
+     }
+     fn csi_capturing(&self) -> Option<(bool, u32)> { Some((self.periph.csi.capturing(), self.periph.csi.lanes())) }
++    fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
++    fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }
+     fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
+     fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
+         self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
+--- a/esp32p4/src/lcd_cam.rs
++++ b/esp32p4/src/lcd_cam.rs
+@@ -0,0 +1,249 @@
++//! ESP32-P4 LCD_CAM camera receiver (0x500DC000): the DVP side.
++//!
++//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! components/soc/esp32p4/register/hw_ver3/soc/lcd_cam_reg.h (the CAM
++//! offsets and bits match the ESP32-S3's lcd_cam_reg.h) and
++//! components/hal/esp32p4/include/hal/cam_ll.h; the driver flow
++//! (clock enable in HP_SYS_CLKRST, VS_EOF generation, AXI-GDMA trigger
++//! 0, frame-done on GDMA EOF) is components/hal/cam_hal.c and
++//! components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_{cam,gdma}.c.
++//!
++//! Modelled: CAM_CTRL/CAM_CTRL1 with self-clearing CAM_UPDATE,
++//! CAM_RESET and CAM_AFIFO_RESET, the LC_DMA interrupt raw/enable/
++//! status/clear registers, and frame delivery: while CAM_START is set
++//! and the module clock is on, the bus pulls whole frames from the
++//! board (`BoardModel::camera_frame`) at the sensor frame cadence and
++//! scatters them through the AXI-GDMA IN chain bound to trigger 0,
++//! raising CAM_VSYNC_INT at each frame boundary and the GDMA EOF at
++//! VSYNC when CAM_VS_EOF_EN is set (the HAL always sets it), or after
++//! CAM_REC_DATA_BYTELEN + 1 bytes when it is not. CAM_BIT_ORDER
++//! reverses each byte, as on the S3.
++//! Not modelled: the LCD side (RGB/I80 output registers are register
++//! RAM; no panel is fed), the RGB/YUV converter (CAM_RGB_YUV is
++//! register RAM, frames land in the sensor's wire format), 16-bit
++//! data width (CAM_2BYTE_EN) and VH/DE mode (CAM_VH_DE_MODE_EN) —
++//! frames in those modes are dropped and counted, as on the S3 —
++//! PCLK/VSYNC/HREF pin signalling and inversion, the VSYNC filter,
++//! line interrupts, and XCLK generation (the divider fields read
++//! back; no clock reaches the sensor part).
++
++use esp_periph::{Device, RegRam, WriteEffect};
++
++use crate::periph::CPU_HZ;
++
++// CAM register offsets (lcd_cam_reg.h).
++const CAM_CTRL: u32 = 0x04;
++const CAM_CTRL1: u32 = 0x08;
++const INT_ENA: u32 = 0x64;
++const INT_RAW: u32 = 0x68;
++const INT_ST: u32 = 0x6c;
++const INT_CLR: u32 = 0x70;
++
++/// CAM_CTRL bits (lcd_cam_reg.h).
++pub const CTRL_BIT_ORDER: u32 = 1 << 6;
++pub const CTRL_VS_EOF_EN: u32 = 1 << 8;
++const CTRL_UPDATE: u32 = 1 << 4;
++const CTRL_CLK_SEL: u32 = 3 << 29;
++/// CAM_CTRL1 bits (lcd_cam_reg.h).
++pub const CTRL1_2BYTE_EN: u32 = 1 << 24;
++pub const CTRL1_VH_DE_MODE: u32 = 1 << 28;
++const CTRL1_START: u32 = 1 << 29;
++const CTRL1_RESET: u32 = 1 << 30;
++const CTRL1_AFIFO_RESET: u32 = 1 << 31;
++/// LC_DMA interrupt bits (lcd_cam_reg.h): LCD_VSYNC 0,
++/// LCD_TRANS_DONE 1, CAM_VSYNC 2, CAM_LINE_INT 3. Only CAM_VSYNC is
++/// raised; the LCD side and line interrupts are not modelled.
++pub const INT_CAM_VSYNC: u32 = 1 << 2;
++
++/// The LCD_CAM block, camera side only. The sensor frame clock and
++/// VSYNC continue while capture is stopped, as on the S3 model.
++pub struct LcdCam {
++    ram: RegRam,
++    pub log: bool,
++    cam_ctrl: u32,
++    pub cam_ctrl1: u32,
++    pub int_raw: u32,
++    int_ena: u32,
++    running: bool,
++    /// Module clock on: HP_SYS_CLKRST PERI_CLK_CTRL119 REG_CAM_CLK_EN
++    /// (cam_ll_enable_clk), sampled by the bus. The APB bus clock
++    /// (SOC_CLK_CTRL3 REG_LCDCAM_APB_CLK_EN) gates register access on
++    /// silicon; the model answers regardless, as the other P4 blocks
++    /// do, so only the module clock gates capture.
++    clock_enabled: bool,
++    cam_active: bool,
++    cam_clock_active: bool,
++    cam_frame: Option<std::sync::Arc<Vec<u8>>>,
++    /// Sensor frame period in CPU cycles (10 fps, as the S3 model).
++    pub frame_cycles: u64,
++    pub acc: u64,
++    pub frame_start: u64,
++    pub frames: u64,
++    pub dropped: u64,
++    pub frame_dropped: bool,
++}
++
++impl Default for LcdCam {
++    fn default() -> Self { Self::new() }
++}
++
++impl LcdCam {
++    pub fn new() -> Self {
++        LcdCam {
++            ram: RegRam::new(), log: false, cam_ctrl: 0, cam_ctrl1: 0,
++            int_raw: 0, int_ena: 0, running: false, clock_enabled: false,
++            cam_active: false, cam_clock_active: false, cam_frame: None,
++            frame_cycles: CPU_HZ / 10, acc: 0, frame_start: 0,
++            frames: 0, dropped: 0, frame_dropped: false,
++        }
++    }
++
++    pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
++    pub fn cam_ctrl(&self) -> u32 { self.cam_ctrl }
++    pub fn running(&self) -> bool { self.running }
++    /// Capturing now: clocked and CAM_START set (or the VSYNC
++    /// interrupt armed, which is how a driver waits for blanking
++    /// before arming the DMA). This is what a board sensor is told.
++    pub fn cam_active(&self) -> bool { self.cam_active }
++    /// The sensor clock runs: XCLK selected and the module clock on,
++    /// while capturing or while a frame is still landing.
++    pub fn cam_clock_active(&self) -> bool { self.cam_clock_active }
++    pub fn cam_frame(&self) -> Option<&std::sync::Arc<Vec<u8>>> { self.cam_frame.as_ref() }
++    pub fn set_cam_frame(&mut self, frame: Option<std::sync::Arc<Vec<u8>>>) {
++        self.cam_frame = frame;
++        self.frame_start = self.acc;
++        self.refresh_cam_active();
++    }
++    pub fn set_clock_enabled(&mut self, enabled: bool) {
++        if self.clock_enabled != enabled {
++            self.clock_enabled = enabled;
++            self.refresh_cam_active();
++        }
++    }
++
++    /// Cache activity at register/frame changes so idle ticks only
++    /// read a flag (the S3 model's shape).
++    fn refresh_cam_active(&mut self) {
++        // cam_ll_select_clk_src writes HP_SYS_CLKRST, not CAM_CLK_SEL;
++        // the divider/source fields in CAM_CTRL are the S3-style
++        // group clock the P4 HAL does not program, so XCLK selection
++        // is not required here — the module clock enable is.
++        let _ = CTRL_CLK_SEL;
++        self.cam_active = self.clock_enabled && (self.running || self.int_ena & INT_CAM_VSYNC != 0);
++        self.cam_clock_active = self.clock_enabled && (self.cam_active || self.cam_frame.is_some());
++    }
++
++    /// Advance the sensor clock independently of CAM_START and
++    /// CAM_RESET; true at a frame boundary (VSYNC).
++    pub fn frame_due(&mut self, cycles: u64) -> bool {
++        self.acc = self.acc.saturating_add(cycles);
++        if self.acc >= self.frame_cycles.max(1) {
++            self.acc %= self.frame_cycles.max(1);
++            true
++        } else {
++            false
++        }
++    }
++}
++
++impl Device for LcdCam {
++    fn read(&mut self, off: u32) -> u32 {
++        let v = match off {
++            CAM_CTRL => self.cam_ctrl,
++            CAM_CTRL1 => self.cam_ctrl1,
++            INT_ENA => self.int_ena,
++            INT_RAW => self.int_raw,
++            INT_ST => self.int_raw & self.int_ena,
++            _ => self.ram.read(off),
++        };
++        if self.log { eprintln!("[lcd_cam] R +{off:#05x} -> {v:#010x}"); }
++        v
++    }
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        if self.log { eprintln!("[lcd_cam] W +{off:#05x} <- {v:#010x}"); }
++        match off {
++            // CAM_UPDATE self-clears (cam_ll_start/cam_ll_stop).
++            CAM_CTRL => { self.cam_ctrl = v & !CTRL_UPDATE; self.refresh_cam_active(); }
++            CAM_CTRL1 => {
++                self.cam_ctrl1 = v & !(CTRL1_RESET | CTRL1_AFIFO_RESET);
++                self.running = v & CTRL1_START != 0;
++                if v & CTRL1_RESET != 0 {
++                    self.running = false;
++                    self.cam_ctrl1 &= !CTRL1_START;
++                    self.cam_frame = None;
++                }
++                self.refresh_cam_active();
++            }
++            INT_ENA => { self.int_ena = v; self.refresh_cam_active(); }
++            INT_CLR => self.int_raw &= !v,
++            _ => self.ram.write(off, v),
++        }
++        WriteEffect::NONE
++    }
++    fn irq_sources(&self) -> u64 { self.irq() as u64 }
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The IDF bring-up sequence (cam_hal.c + esp_cam_ctlr_dvp_cam.c):
++    /// module clock on, VS_EOF enabled, CAM_START set; stop clears it.
++    #[test]
++    fn hal_bringup_captures_when_clocked_and_started() {
++        let mut c = LcdCam::new();
++        assert!(!c.cam_active());
++        c.write(CAM_CTRL, CTRL_VS_EOF_EN | CTRL_UPDATE);
++        assert_eq!(c.read(CAM_CTRL), CTRL_VS_EOF_EN, "CAM_UPDATE self-clears");
++        c.write(CAM_CTRL1, CTRL1_START);
++        assert!(!c.cam_active(), "module clock still off");
++        c.set_clock_enabled(true);
++        assert!(c.cam_active() && c.cam_clock_active() && c.running());
++        c.write(CAM_CTRL1, 0);
++        assert!(!c.cam_active() && !c.running(), "stop clears CAM_START");
++        // Arming the VSYNC interrupt alone also counts as capturing:
++        // the driver waits for blanking before arming the DMA.
++        c.write(INT_ENA, INT_CAM_VSYNC);
++        assert!(c.cam_active());
++        c.set_clock_enabled(false);
++        assert!(!c.cam_active() && !c.cam_clock_active());
++    }
++
++    #[test]
++    fn reset_self_clears_and_drops_the_frame() {
++        let mut c = LcdCam::new();
++        c.set_clock_enabled(true);
++        c.write(CAM_CTRL1, CTRL1_START | 0x1234);
++        c.set_cam_frame(Some(std::sync::Arc::new(vec![1, 2, 3])));
++        assert!(c.cam_frame().is_some());
++        c.write(CAM_CTRL1, CTRL1_START | CTRL1_RESET | CTRL1_AFIFO_RESET | 0x1234);
++        assert_eq!(c.read(CAM_CTRL1), 0x1234, "reset bits and CAM_START clear");
++        assert!(!c.running() && c.cam_frame().is_none());
++    }
++
++    #[test]
++    fn vsync_interrupt_raw_status_clear() {
++        let mut c = LcdCam::new();
++        c.write(INT_ENA, INT_CAM_VSYNC);
++        assert_eq!(c.irq_sources(), 0);
++        c.int_raw |= INT_CAM_VSYNC;
++        assert_eq!(c.read(INT_RAW), INT_CAM_VSYNC);
++        assert_eq!(c.read(INT_ST), INT_CAM_VSYNC, "int_st is raw & ena");
++        assert_eq!(c.irq_sources(), 1);
++        c.write(INT_CLR, INT_CAM_VSYNC);
++        assert_eq!(c.read(INT_RAW), 0);
++        assert_eq!(c.irq_sources(), 0);
++    }
++
++    #[test]
++    fn frame_cadence_wraps_at_the_period() {
++        let mut c = LcdCam::new();
++        c.frame_cycles = 100;
++        assert!(!c.frame_due(60));
++        assert!(c.frame_due(60), "boundary crossed");
++        assert_eq!(c.acc, 20);
++        assert!(!c.frame_due(79));
++        assert!(c.frame_due(1));
++    }
++}
