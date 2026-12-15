@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -229,6 +229,40 @@ deliberately, re-apply, and re-run the firmware checks below.
   bring-up (fails on its placeholder RMII pins, firmware-side),
   modbus scan completes, DSI streaming at 4.8x through the bridge
   (2026-12-14).
+
+- `0015-twai-controller.patch` (8 files, +924/−3): classic-CAN
+  TWAI controller model (`esp-periph/src/twai.rs`, new;
+  SJA1000-style PeliCAN register file — MOD/CMR/SR/IR/IER/
+  BTR0/BTR1/ALC/ECC/EWL/RXERR/TXERR/RMC/RBSA/CDR, ACR/AMR
+  acceptance filter single + dual, TX/RX buffer window;
+  offsets/bits from IDF v5.5.5 twai_reg.h/twai_ll.h),
+  board hooks in esp-soc (`TwaiPortState`,
+  `SocBus::twai_ports/twai_tx_take/twai_receive/
+  twai_receive_error/twai_set_bus_ack`, defaulted), mounts
+  S3 0x6002B000 IRQ 37 signal 116 (APB 80 MHz source) and
+  P4 TWAI0/1/2 0x500D7000/8000/9000 IRQ 40/41/42 signals
+  80/83/86 (XTAL 40 MHz). Wire-time TX completion, ACK-error
+  retry/TEC/bus-off/128x11-bit recovery, 64-frame RX FIFO
+  behind the acceptance filter, listen-only counter freeze,
+  self-test/abort. Not modelled, labelled in the header:
+  arbitration between simultaneous transmitters, bit
+  stuffing/CRC/form error generation, sample points,
+  SR.RS, CAN FD; P4 standby/timestamp/idle registers are
+  register RAM. Zero idle cost (no clock domain/deadline
+  while idle). Tests: esp-periph 156/156 (7 new), esp32p4
+  59/59, esp32s3 173/173 (1 new bus-level test each);
+  clippy `-D warnings` clean on the four crates. Live
+  2026-12-14: P4 `test_apps/twai_obd2` firmware (IDF
+  v5.5.5, stock esp_driver_twai, 500 kbit/s) against the
+  real obd2.wasm part through the bridge — 3 reads
+  `from=7e8 rpm=850`, `tec=0 rec=0`, done, then control
+  `set:rpm=3000` and `RPM: 3000` (4 TX / 4 RX frames);
+  S3 proof is the bus-level test (no Xtensa toolchain on
+  the VM). Verified applying byte-for-byte onto the
+  pre-change tree; pristine + 0001–0015 not re-verified
+  from a fresh clone (a new clone tripped the
+  execution-risk check and was abandoned untouched), same
+  caveat as 0011/0013/0014.
 
 ## What is modelled, what is not
 

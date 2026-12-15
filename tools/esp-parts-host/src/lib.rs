@@ -677,6 +677,38 @@ impl Router {
         })
     }
 
+    /// Every TWAI claim on the board: (part index, claim). A part
+    /// may hold several, one per bus (proto TwaiClaim).
+    pub fn twai_claims(&self) -> Vec<(usize, TwaiClaim)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.claims.iter().filter_map(move |c| match &c.what {
+                    Some(claim::What::Twai(t)) => Some((i, *t)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    /// The TwaiClaim of `part` a TwaiRx names: by its rx_pin when
+    /// the message carries one, else the part's only claim (with
+    /// several, a frame that names none is dropped, per proto).
+    pub fn twai_claim(&self, part: usize, rx_pin: Option<u32>) -> Option<TwaiClaim> {
+        let claims: Vec<TwaiClaim> = self
+            .twai_claims()
+            .into_iter()
+            .filter(|(i, _)| *i == part)
+            .map(|(_, t)| t)
+            .collect();
+        match rx_pin {
+            Some(pin) => claims.into_iter().find(|t| t.rx_pin == Some(pin)),
+            None if claims.len() == 1 => claims.into_iter().next(),
+            None => None,
+        }
+    }
+
     /// Index of the part answering I2C `addr` on pads (scl, sda).
     /// Pads must match when the caller knows them; `None` pads
     /// match any claim for the address (bridge bus attach, where
@@ -1299,6 +1331,20 @@ mod tests {
             .add(Part::load("ecu", &twai(Some(4), Some(5)), &PartConfig::default()).unwrap())
             .unwrap();
         assert_eq!(router.twai_part(5), Some(0));
+        assert_eq!(router.twai_claims().len(), 1);
+        assert_eq!(
+            router.twai_claim(0, None).map(|t| (t.tx_pin, t.rx_pin)),
+            Some((Some(4), Some(5))),
+            "the only claim needs no rx_pin named"
+        );
+        assert_eq!(
+            router.twai_claim(0, Some(5)).map(|t| t.tx_pin),
+            Some(Some(4))
+        );
+        assert!(
+            router.twai_claim(0, Some(9)).is_none(),
+            "a bus it did not claim"
+        );
         let err = router
             .add(Part::load("ecu2", &twai(Some(6), Some(4)), &PartConfig::default()).unwrap())
             .unwrap_err();

@@ -1,0 +1,1081 @@
+--- a/esp-periph/src/lib.rs
++++ b/esp-periph/src/lib.rs
+@@ -38,6 +38,7 @@
+ pub mod clic;
+ pub mod sdmmc;
+ pub mod usb_otg;
++pub mod twai;
+ 
+ pub use device::{Device, WriteEffect};
+ pub use mmio::{DeviceSet, Dispatch, Misc, NO_SOURCE};
+@@ -63,6 +64,7 @@
+ pub use rmt::{Rmt, RmtTxCh, RMT_MEM_WORDS};
+ pub use gpspi::{GpSpi, GpSpiTransfer};
+ pub use rng::Rng;
++pub use twai::{CanFrame, Twai};
+ 
+ /// Clocks the shared IP is specified against; the CPU clock differs per chip and is a parameter.
+ pub const APB_HZ: u64 = 80_000_000;
+--- a/esp-soc/src/lib.rs
++++ b/esp-soc/src/lib.rs
+@@ -38,4 +38,4 @@
+ pub use load::LoadKind;
+ pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
+ pub use observe::{Ctx, Observer, Wants};
+-pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop};
++pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop, TwaiPortState};
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -136,6 +136,22 @@
+     pub din_pin: Option<u8>,
+ }
+ 
++/// One TWAI controller as a board CAN device sees it (see
++/// `SocBus::twai_ports`). Pads are decoded from the GPIO matrix at query
++/// time: `tx_pins` every enabled pad the transmit signal is routed to,
++/// `rx_pin` the pad the receive input is routed from. `online` is out of
++/// reset mode and not bus-off; `bitrate` is what the timing registers
++/// give at the chip's TWAI source clock.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct TwaiPortState {
++    pub port: usize,
++    pub online: bool,
++    pub listen_only: bool,
++    pub bitrate: u32,
++    pub tx_pins: u64,
++    pub rx_pin: Option<u8>,
++}
++
+ pub trait SocBus: Bus {
+     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
+     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
+@@ -302,6 +318,25 @@
+     /// clocked), or None on a chip with no camera receiver model. A board sensor
+     /// is told this and supplies frames through `BoardModel::camera_frame`.
+     fn camera_capturing(&self) -> Option<bool> { None }
++    /// Every modelled TWAI controller's state and pad routing, for a
++    /// board that carries the rest of the CAN bus on those pads. Empty
++    /// on a chip whose TWAI state is not exposed.
++    fn twai_ports(&self) -> Vec<TwaiPortState> { Vec::new() }
++    /// Completed TWAI transmissions of controller `port` since the last
++    /// take: (frame, acknowledged). Acknowledged is false only for a
++    /// self-test transmission with no acknowledging consumer.
++    fn twai_tx_take(&mut self, _port: usize) -> Vec<(esp_periph::CanFrame, bool)> { Vec::new() }
++    /// Inject a frame from the bus into controller `port`; true when it
++    /// reached the RX FIFO (false: off the bus, filtered, or overrun).
++    fn twai_receive(&mut self, _port: usize, _frame: &esp_periph::CanFrame) -> bool { false }
++    /// Inject a destroyed frame: the controller sees a bus error in it
++    /// and receives nothing.
++    fn twai_receive_error(&mut self, _port: usize) {}
++    /// Whether the board's bus acknowledges controller `port`'s frames
++    /// (a consumer is attached and not silent). Without it a normal
++    /// transmission ACK-errors and retries to bus-off, as on a board
++    /// whose bus connector is open; self-test mode still completes.
++    fn twai_set_bus_ack(&mut self, _port: usize, _ack: bool) {}
+     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
+     /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
+     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -57,6 +57,8 @@
+     /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
+     /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
+     pub const ETH_MAC: usize = 92;
++    /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
++    pub const TWAI0: usize = 40;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -65,7 +67,7 @@
+             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
+         }
+     }
+ }
+@@ -595,6 +597,11 @@
+     /// hw_ver1 soc/mcpwm_reg.h have the S3's offsets), output signals PWM0_CH0_A_PAD_OUT_IDX 89 and
+     /// PWM1_CH0_A_PAD_OUT_IDX 95 (gpio_sig_map.h); their clock is PERI_CLK_CTRL20's (`mcpwm_clock`).
+     pub mcpwm: [esp_periph::Mcpwm; 2],
++    /// TWAI0/1/2 (0x500D7000/8000/9000, DR_REG_TWAI0_BASE =
++    /// HPPERIPH1 + 0x17000; IDF v5.5.5 register/hw_ver3/soc/reg_base.h):
++    /// the shared classic-CAN model on the 40 MHz XTAL source
++    /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
++    pub twai: [esp_periph::Twai; 3],
+     pub assist_debug: AssistDebug,
+     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
+     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
+@@ -653,6 +660,9 @@
+     0x500c0 "MCPWM0" optional (mcpwm[0]) => [src::PWM0];
+     0x500c1 "MCPWM1" optional (mcpwm[1]) => [src::PWM0 + 1];
+     0x500d6 "INTMTX" (intmtx) => [];
++    0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
++    0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
++    0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
+     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
+     0x500e1 "IO_MUX" (io_mux) => [];
+     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
+@@ -709,6 +719,7 @@
+             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
++            twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
+             dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+@@ -890,6 +901,21 @@
+         }
+     }
+ 
++    /// TWAI controller `port` as a board CAN device sees it. TX/RX share
++    /// one matrix signal per controller (TWAI0 80, TWAI1 83, TWAI2 86;
++    /// IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h).
++    pub fn twai_state(&self, port: usize) -> esp_soc::TwaiPortState {
++        let signal = [80u32, 83, 86][port];
++        esp_soc::TwaiPortState {
++            port,
++            online: self.twai[port].online(),
++            listen_only: self.twai[port].listen_only(),
++            bitrate: self.twai[port].bitrate(),
++            tx_pins: self.output_pads(signal),
++            rx_pin: self.input_pad(signal as usize),
++        }
++    }
++
+     /// Put a device on the SD bus at `pins`, in place of one already there.
+     pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
+         dev.set_log(self.sdmmc.logging());
+@@ -1291,6 +1317,39 @@
+         assert_eq!(p.read32(0x5000_0008), 1, "the PHY clock bit is not a reset");
+     }
+ 
++    /// TWAI0/1/2 mounted at 0x500D7000/8000/9000 (IDF v5.5.5
++    /// twai_reg.h DR_REG_TWAI0/1/2_BASE, interrupts.h
++    /// ETS_TWAI0/1/2 = 40/41/42): TWAI1 programmed at
++    /// 500 kbit/s from XTAL 40 MHz (brp 4, tseg 15+4+1)
++    /// transmits and receives; the other two stay in reset.
++    #[test]
++    fn twai1_transmits_and_receives_at_its_base() {
++        let mut p = Peripherals::new([0; 6], (3, 1));
++        let twai = 0x500d_8000;
++        assert_eq!(p.read32(0x500d_7000), 1, "TWAI0 MOD reset mode");
++        assert_eq!(p.read32(twai), 1, "TWAI1 MOD reset mode");
++        assert_eq!(p.read32(0x500d_9000), 1, "TWAI2 MOD reset mode");
++        p.write32(twai + 0x18, 1); // BTR0: brp field 1 -> brp 4
++        p.write32(twai + 0x1c, 14 | (3 << 4)); // BTR1: tseg1 15, tseg2 4
++        p.write32(twai + 0x10, 0xff); // IER
++        p.write32(twai, 0); // MOD: leave reset mode
++        assert_eq!(p.twai[1].bitrate(), 500_000);
++        p.twai[1].bus_ack = true;
++        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
++            p.write32(twai + 0x40 + 4 * i as u32, *b);
++        }
++        p.write32(twai + 0x04, 1); // CMR.TR
++        p.tick(200_000);
++        let sent = p.twai[1].take_tx();
++        assert_eq!(sent.len(), 1);
++        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
++        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
++        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
++        assert!(p.twai[1].receive(&answer));
++        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
++        assert!(!p.twai[0].online() && !p.twai[2].online(), "TWAI0/2 untouched");
++    }
++
+     #[test]
+     fn lp_reset_cause_and_software_reset() {
+         let mut p = Peripherals::new([0; 6], (1, 0));
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -311,6 +311,24 @@
+     fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
+         if port == 1 { self.periph.i2s1.take_tx_bytes() } else { Vec::new() }
+     }
++    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
++    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
++        self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
++    }
++    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
++        self.flush_ticks();
++        let got = self.periph.twai.get_mut(port).is_some_and(|t| t.receive(frame));
++        if got { self.irq_dirty = true; }
++        got
++    }
++    fn twai_receive_error(&mut self, port: usize) {
++        self.flush_ticks();
++        if let Some(t) = self.periph.twai.get_mut(port) { t.receive_error(); }
++        self.irq_dirty = true;
++    }
++    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
++        if let Some(t) = self.periph.twai.get_mut(port) { t.bus_ack = ack; }
++    }
+     /// `line` is the CPU interrupt line, CLIC ID - 16.
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
+     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
+--- a/esp32s3/src/periph.rs
++++ b/esp32s3/src/periph.rs
+@@ -49,6 +49,8 @@
+ pub const SRC_USB_SERIAL_JTAG: usize = 96;
+ /// ETS_SDIO_HOST_INTR_SOURCE and ETS_USB_INTR_SOURCE, the USB-OTG core's (IDF v5.5.4
+ /// components/soc/esp32s3/include/soc/interrupts.h:48, :54).
++/// ETS_TWAI_INTR_SOURCE (IDF v5.5.5 soc/esp32s3/include/soc/interrupts.h:53)
++pub const SRC_TWAI: usize = 37;
+ pub const SRC_SDIO_HOST: usize = 30;
+ pub const SRC_USB_OTG: usize = 38;
+ pub const NUM_SOURCES: usize = 99;
+@@ -279,6 +281,11 @@
+     pub gdma: Gdma,
+     pub i2s0: I2s,
+     pub i2s1: I2s,
++    /// TWAI (DR_REG_TWAI_BASE 0x6002B000, IDF v5.5.5
++    /// components/soc/esp32s3/register/soc/reg_base.h:45): the shared
++    /// classic-CAN model on the 80 MHz APB source
++    /// (SOC_TWAI_CLK_SUPPORT_APB, soc_caps.h).
++    pub twai: esp_periph::Twai,
+     pub rmt: Rmt,
+     pub io_mux: RegRam,
+     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
+@@ -359,6 +366,7 @@
+     0x06 "FE" (fe) @ 0x174..=0x177 => [];
+     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
+     0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
++    0x2b "TWAI" (twai) => [SRC_TWAI];
+ }
+ 
+ impl DeviceSet for Peripherals {
+@@ -407,7 +415,7 @@
+             timg: [TimerGroup::with_use_xtal(), TimerGroup::with_use_xtal()], intmatrix: IntMatrix::new(), gpio: Gpio::new().with_reset_pads(&IO_MUX_RESET), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
+             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
+-            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
++            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), twai: esp_periph::Twai::new(CPU_HZ, APB_HZ), rmt: Rmt::new(CPU_HZ),
+             io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
+             clock: Self::new_clock(),
+             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+@@ -496,6 +504,22 @@
+             self.uart[port].baud(clock, 17_500_000))
+     }
+ 
++    /// The TWAI controller as a board CAN device sees it. TX/RX share
++    /// matrix signal 116 (TWAI_TX_IDX/TWAI_RX_IDX, IDF v5.5.5
++    /// soc/esp32s3/include/soc/gpio_sig_map.h:210-211); pads decode as
++    /// the I2S ports' do, through the chip pin routes.
++    pub fn twai_state(&self) -> esp_soc::TwaiPortState {
++        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
++        esp_soc::TwaiPortState {
++            port: 0,
++            online: self.twai.online(),
++            listen_only: self.twai.listen_only(),
++            bitrate: self.twai.bitrate(),
++            tx_pins: routes.output_pins(116).fold(0, |m, pin| m | 1u64 << pin),
++            rx_pin: routes.input_pin(116),
++        }
++    }
++
+     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
+         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
+         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
+@@ -630,6 +654,43 @@
+     use super::*;
+     use esp_periph::ClockRatio;
+ 
++    /// TWAI mounted at 0x6002B000 (IDF v5.5.5 twai_reg.h
++    /// DR_REG_TWAI_BASE, interrupts.h ETS_TWAI = 37): the IDF
++    /// driver's register sequence at 500 kbit/s from APB 80 MHz
++    /// (brp 10, tseg 12+3+1) transmits, raises TI, and an
++    /// injected answer raises RI. S3 firmware proof is
++    /// toolchain-gated on this VM (no Xtensa GCC); this is the
++    /// bus-level proof beside the P4 firmware run.
++    #[test]
++    fn twai_transmits_and_receives_at_its_base() {
++        use esp_periph::Device;
++        let mut p = Peripherals::new([0; 6]);
++        let twai = 0x6002_b000;
++        assert_eq!(p.read32(twai), 1, "MOD reset mode at reset");
++        p.write32(twai + 0x18, 4); // BTR0: brp field 4 -> brp 10
++        p.write32(twai + 0x1c, 11 | (2 << 4)); // BTR1: tseg1 12, tseg2 3
++        p.write32(twai + 0x10, 0xff); // IER
++        p.write32(twai, 0); // MOD: leave reset mode
++        assert_eq!(p.twai.bitrate(), 500_000);
++        assert!(p.twai.online());
++        p.twai.bus_ack = true;
++        // TX buffer: dlc 8, id 0x7DF, PID 0x0C request.
++        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
++            p.write32(twai + 0x40 + 4 * i as u32, *b);
++        }
++        p.write32(twai + 0x04, 1); // CMR.TR
++        p.tick(200_000);
++        let sent = p.twai.take_tx();
++        assert_eq!(sent.len(), 1);
++        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
++        assert_eq!(p.twai.irq_sources(), 1, "IRQ source 37's device line");
++        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
++        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
++        assert!(p.twai.receive(&answer));
++        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
++        assert_eq!(p.read32(twai + 0x40 + 4), 0xfd, "RX id high byte");
++    }
++
+     /// esp-hal 1.2.3 sets TnCONFIG.USE_XTAL (bit 9) on T0 and T1 of both groups: each timer then counts XTAL_CLK.
+     #[test]
+     fn use_xtal_selects_each_timers_clock() {
+--- a/esp32s3/src/soc.rs
++++ b/esp32s3/src/soc.rs
+@@ -369,6 +369,24 @@
+         match port { 0 => self.periph.i2s0.take_tx_bytes(), 1 => self.periph.i2s1.take_tx_bytes(), _ => Vec::new() }
+     }
+     fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
++    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { vec![self.periph.twai_state()] }
++    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
++        if port == 0 { self.periph.twai.take_tx() } else { Vec::new() }
++    }
++    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
++        self.flush_ticks();
++        let got = port == 0 && self.periph.twai.receive(frame);
++        if got { self.irq_dirty = true; }
++        got
++    }
++    fn twai_receive_error(&mut self, port: usize) {
++        self.flush_ticks();
++        if port == 0 { self.periph.twai.receive_error(); }
++        self.irq_dirty = true;
++    }
++    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
++        if port == 0 { self.periph.twai.bus_ack = ack; }
++    }
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
+     /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
+     /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.
+--- a/esp-periph/src/twai.rs
++++ b/esp-periph/src/twai.rs
+@@ -0,0 +1,728 @@
++//! TWAI (classic CAN) controller: the SJA1000-style PeliCAN block every ESP
++//! TWAI peripheral is (ESP32-S3 one controller, ESP32-P4 three). Register
++//! offsets and bit positions are IDF v5.5.5
++//! components/soc/esp32s3/register/soc/twai_struct.h and
++//! components/soc/esp32p4/register/hw_ver3/soc/twai_reg.h — the two agree on
++//! the core block: each 8-bit SJA1000 register is the low byte of a 32-bit
++//! word, BTR0's prescaler is 14 bits on the P4 (13 on the S3; the model
++//! stores the wider field, which only differs for prescalers no IDF timing
++//! calculation produces), and the P4's extra words from 0x80 (standby,
++//! timestamp, idle-interrupt count) are register RAM here. Frame buffer
++//! layout, command bits and interrupt semantics follow IDF v5.5.5
++//! components/hal/esp32p4/include/hal/twai_ll.h and twai_hal_v1.c, the code
++//! the esp_twai driver runs.
++//!
++//! The bus is frame-at-a-time, not bit-at-a-time. A transmission completes
++//! after the frame's bits at the programmed bit rate; whether it is
++//! acknowledged is the board's fact (`bus_ack`: a consumer on the bus that
++//! is not silent), or self-test mode. With no acknowledgement a normal
++//! transmission ACK-errors and retries, TEC += 8 an attempt, until bus-off
++//! (TEC > 255: reset mode forced, SR.BS, EI) — as on a board whose bus
++//! connector is open. Received frames are injected whole
++//! (`receive`/`receive_error`) and pass the acceptance filter before they
++//! reach the RX FIFO. Error counters, error-passive/warning transitions
++//! (EPI/EI), data overrun (DOI, SR.DOS/MS) and bus-off recovery (128 x 11
++//! recessive bits at the bit rate once reset mode is left, TEC counting
++//! down) are modelled; arbitration loss is reported only when the board
++//! says a frame lost (`arbitration_lost`) — simultaneous frames are not
++//! arbitrated here, and neither are bit stuffing, CRC, sample points or
++//! error frames on the wire; SR.RS never reads 1, reception being
++//! whole-frame. Those are the honest stubs.
++
++use crate::device::{Device, WriteEffect};
++use crate::regram::RegRam;
++use emu_core::ClockDomain;
++use std::collections::VecDeque;
++
++/// One classic CAN frame as the board sees it. `dlc` is the data length
++/// code, which may exceed 8 (the data is then the 8 bytes carried);
++/// `data` holds at most 8 bytes, fewer for a remote frame.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct CanFrame {
++    pub id: u32,
++    pub extended: bool,
++    pub remote: bool,
++    pub dlc: u8,
++    pub data: Vec<u8>,
++}
++
++impl CanFrame {
++    /// Bits on the wire, SOF to EOF plus intermission, without stuff bits:
++    /// standard 47 + 8*dlc, extended 67 + 8*dlc (dlc capped at 8).
++    pub fn wire_bits(&self) -> u64 {
++        let base = if self.extended { 67 } else { 47 };
++        base + 8 * u64::from(self.dlc.min(8))
++    }
++}
++
++// MOD bits (twai_struct.h mode_reg)
++const MOD_RM: u32 = 1 << 0;
++const MOD_LOM: u32 = 1 << 1;
++const MOD_STM: u32 = 1 << 2;
++const MOD_AFM: u32 = 1 << 3;
++// SR bits
++const SR_RBS: u32 = 1 << 0;
++const SR_DOS: u32 = 1 << 1;
++const SR_TBS: u32 = 1 << 2;
++const SR_TCS: u32 = 1 << 3;
++const SR_TS: u32 = 1 << 5;
++const SR_ES: u32 = 1 << 6;
++const SR_BS: u32 = 1 << 7;
++const SR_MS: u32 = 1 << 8;
++// IR/IER bits
++const IR_RI: u32 = 1 << 0;
++const IR_TI: u32 = 1 << 1;
++const IR_EI: u32 = 1 << 2;
++const IR_DOI: u32 = 1 << 3;
++const IR_EPI: u32 = 1 << 5;
++const IR_ALI: u32 = 1 << 6;
++const IR_BEI: u32 = 1 << 7;
++
++/// RX FIFO depth in frames. Silicon holds 64 messages before the counter
++/// saturates (the ESP32 errata threshold in twai_hal_v1.c is 62 of 64).
++const RX_FIFO_FRAMES: usize = 64;
++
++struct TxPending {
++    frame: CanFrame,
++    self_rx: bool,
++    single_shot: bool,
++    cycles_left: u64,
++}
++
++pub struct Twai {
++    cpu_hz: u64,
++    /// The TWAI source clock the bit timing divides: XTAL on the P4
++    /// (SOC_TWAI_CLK_SUPPORT_XTAL), APB on the S3 (SOC_TWAI_CLK_SUPPORT_APB),
++    /// IDF v5.5.5 soc_caps.h of each chip.
++    source_hz: u64,
++    mode: u32,
++    ier: u32,
++    btr0: u32,
++    btr1: u32,
++    alc: u32,
++    ecc: u32,
++    ewl: u32,
++    rxerr: u32,
++    txerr: u32,
++    acr: [u8; 4],
++    amr: [u8; 4],
++    cdr: u32,
++    /// P4 words from 0x80 and the reserved words: read back what was written.
++    ram: RegRam,
++    tx_buf: [u8; 13],
++    rx_fifo: VecDeque<[u8; 13]>,
++    overrun: bool,
++    miss: bool,
++    /// Latched interrupt bits other than RI, which is the FIFO's state.
++    ir: u32,
++    tx: Option<TxPending>,
++    tx_complete: bool,
++    bus_off: bool,
++    /// CPU cycles of bus-off recovery left (128 groups of 11 recessive
++    /// bits); TEC counts down over it. 0 when not recovering.
++    recovery_left: u64,
++    recovery_total: u64,
++    /// The board's bus acknowledges this controller's frames (a consumer
++    /// is attached and not silent). Set by the chip's board glue.
++    pub bus_ack: bool,
++    /// Completed transmissions the board has not taken yet, with whether
++    /// they were acknowledged (false only in self-test with no consumer).
++    tx_done: VecDeque<(CanFrame, bool)>,
++    pub tx_frames: u64,
++    pub rx_frames: u64,
++    pub rx_dropped_filter: u64,
++    pub bus_errors: u64,
++    log: bool,
++}
++
++impl Twai {
++    pub fn new(cpu_hz: u64, source_hz: u64) -> Self {
++        Twai {
++            cpu_hz, source_hz,
++            mode: MOD_RM, ier: 0, btr0: 0, btr1: 0, alc: 0, ecc: 0,
++            ewl: 96, rxerr: 0, txerr: 0, acr: [0; 4], amr: [0xff; 4], cdr: 0,
++            ram: RegRam::new(), tx_buf: [0; 13], rx_fifo: VecDeque::new(),
++            overrun: false, miss: false, ir: 0, tx: None, tx_complete: true,
++            bus_off: false, recovery_left: 0, recovery_total: 0,
++            bus_ack: false, tx_done: VecDeque::new(),
++            tx_frames: 0, rx_frames: 0, rx_dropped_filter: 0, bus_errors: 0,
++            log: false,
++        }
++    }
++
++    pub fn in_reset(&self) -> bool { self.mode & MOD_RM != 0 }
++    pub fn listen_only(&self) -> bool { self.mode & MOD_LOM != 0 }
++    pub fn self_test(&self) -> bool { self.mode & MOD_STM != 0 }
++    /// On the bus: out of reset mode and not bus-off (the proto's
++    /// TwaiBus.online).
++    pub fn online(&self) -> bool { !self.in_reset() && !self.bus_off }
++
++    /// Nominal bit rate from BTR0/BTR1: source / (brp * (1 + tseg1 + tseg2))
++    /// with brp = 2 * (field + 1) (twai_ll_set_bus_timing writes
++    /// brp / 2 - 1; esp_twai.c twai_node_timing_calc_param is the inverse).
++    pub fn bitrate(&self) -> u32 {
++        let brp = 2 * ((self.btr0 & 0x3fff) + 1);
++        let tq = 1 + ((self.btr1 & 0xf) + 1) + (((self.btr1 >> 4) & 0x7) + 1);
++        (self.source_hz / u64::from(brp * tq)) as u32
++    }
++
++    fn frame_cycles(&self, frame: &CanFrame) -> u64 {
++        let rate = u64::from(self.bitrate()).max(1);
++        (frame.wire_bits() * self.cpu_hz).div_ceil(rate).max(1)
++    }
++
++    fn error_passive(&self) -> bool { self.txerr >= 128 || self.rxerr >= 128 }
++    fn error_warning(&self) -> bool { self.txerr >= self.ewl || self.rxerr >= self.ewl }
++
++    /// Raise EI/EPI when the warning/passive state the counters imply has
++    /// changed since `was` (the SJA1000 fires both on transitions).
++    fn error_transitions(&mut self, was: (bool, bool)) {
++        let now = (self.error_warning(), self.error_passive());
++        if now.0 != was.0 { self.ir |= IR_EI; }
++        if now.1 != was.1 { self.ir |= IR_EPI; }
++    }
++    fn error_state(&self) -> (bool, bool) { (self.error_warning(), self.error_passive()) }
++
++    fn status(&self) -> u32 {
++        let mut sr = 0;
++        if !self.rx_fifo.is_empty() { sr |= SR_RBS; }
++        if self.overrun { sr |= SR_DOS; }
++        if self.tx.is_none() { sr |= SR_TBS; }
++        if self.tx_complete { sr |= SR_TCS; }
++        if self.tx.is_some() { sr |= SR_TS; }
++        if self.error_warning() { sr |= SR_ES; }
++        if self.bus_off { sr |= SR_BS; }
++        if self.miss { sr |= SR_MS; }
++        sr
++    }
++
++    fn interrupts(&self) -> u32 {
++        let mut ir = self.ir;
++        if !self.rx_fifo.is_empty() { ir |= IR_RI; }
++        ir
++    }
++
++    /// The acceptance filter (SJA1000 PeliCAN): the comparison string is
++    /// the four buffer bytes after the frame-info byte — identifier, RTR
++    /// and, for standard frames, the first data bytes — which is how the
++    /// IDF programs it (twai_hal_configure_filter shifts a standard ID
++    /// left 21, an extended ID left 3, into the 32-bit code). Single
++    /// mode (AFM) compares all 32 bits; dual mode compares two 16-bit
++    /// filters (ACR0/1 and ACR2/3) against the first two of those bytes
++    /// and accepts if either matches. A mask bit of 1 means don't care.
++    /// Bytes past a short frame's data read as the buffer's zeros.
++    fn accepts(&self, buf: &[u8; 13]) -> bool {
++        if self.mode & MOD_AFM != 0 {
++            (0..4).all(|i| (buf[1 + i] ^ self.acr[i]) & !self.amr[i] == 0)
++        } else {
++            [0usize, 2].iter().any(|&base| {
++                (0..2).all(|i| (buf[1 + i] ^ self.acr[base + i]) & !self.amr[base + i] == 0)
++            })
++        }
++    }
++
++    /// A frame from the bus. Returns true when it reached the RX FIFO
++    /// (false: off the bus, filtered out, or overrun — the caller logs
++    /// what it needs; the counters say which).
++    pub fn receive(&mut self, frame: &CanFrame) -> bool {
++        if !self.online() { return false; }
++        let buf = frame_to_buffer(frame);
++        if !self.accepts(&buf) {
++            self.rx_dropped_filter += 1;
++            return false;
++        }
++        if self.rx_fifo.len() >= RX_FIFO_FRAMES {
++            // Data overrun: the frame is lost, DOS/MS set, DOI raised.
++            if !self.overrun { self.ir |= IR_DOI; }
++            self.overrun = true;
++            self.miss = true;
++            return false;
++        }
++        self.rx_fifo.push_back(buf);
++        self.rx_frames += 1;
++        if !self.listen_only() && self.rxerr > 0 {
++            // A successful reception decrements REC (frozen in listen-only).
++            let was = self.error_state();
++            self.rxerr = if self.rxerr > 127 { 127 } else { self.rxerr - 1 };
++            self.error_transitions(was);
++        }
++        if self.log { eprintln!("[twai] rx id={:#x} ext={} rtr={} dlc={} data={:02x?}", frame.id, frame.extended, frame.remote, frame.dlc, frame.data); }
++        true
++    }
++
++    /// A frame destroyed on the bus (the proto's TwaiRx.error, and an FD
++    /// frame to a classic controller): bus error interrupt, ECC says a
++    /// stuff error in the data field received, REC += 8 unless listen-only
++    /// freezes it. Nothing is received.
++    pub fn receive_error(&mut self) {
++        if !self.online() { return; }
++        self.bus_errors += 1;
++        // ECC: errc 10 = stuff error, dir 1 = RX, seg 10 = data field
++        // (twai_ll.h TWAI_LL_ERR_STUFF / _DIR_RX / _SEG_DATA).
++        self.ecc = (2 << 6) | (1 << 5) | 10;
++        self.ir |= IR_BEI;
++        if !self.listen_only() {
++            let was = self.error_state();
++            self.rxerr = (self.rxerr + 8).min(255);
++            self.error_transitions(was);
++        }
++    }
++
++    /// The board says a transmission lost arbitration at bit `bit` of the
++    /// identifier: ALI, ALC capture, and the frame retries (the pending
++    /// transmission restarts its wire time). The model does not arbitrate
++    /// simultaneous frames itself; this is the board's report.
++    pub fn arbitration_lost(&mut self, bit: u32) {
++        self.alc = bit & 0x1f;
++        self.ir |= IR_ALI;
++        if let Some(frame) = self.tx.as_ref().map(|tx| tx.frame.clone()) {
++            let cycles = self.frame_cycles(&frame);
++            if let Some(tx) = &mut self.tx { tx.cycles_left = cycles; }
++        }
++    }
++
++    /// Completed transmissions for the board: (frame, acknowledged).
++    pub fn take_tx(&mut self) -> Vec<(CanFrame, bool)> { self.tx_done.drain(..).collect() }
++
++    fn start_tx(&mut self, self_rx: bool, single_shot: bool) {
++        if self.in_reset() || self.listen_only() || self.bus_off || self.tx.is_some() { return; }
++        let frame = buffer_to_frame(&self.tx_buf);
++        let cycles = self.frame_cycles(&frame);
++        self.tx = Some(TxPending { frame, self_rx, single_shot, cycles_left: cycles });
++        self.tx_complete = false;
++    }
++
++    fn finish_tx(&mut self) {
++        let Some(tx) = self.tx.take() else { return };
++        let acked = self.bus_ack || self.self_test();
++        if acked {
++            self.tx_complete = true;
++            self.ir |= IR_TI;
++            self.tx_frames += 1;
++            let was = self.error_state();
++            if self.txerr > 0 { self.txerr -= 1; }
++            self.error_transitions(was);
++            if self.log { eprintln!("[twai] tx id={:#x} ext={} rtr={} dlc={} data={:02x?} acked={}", tx.frame.id, tx.frame.extended, tx.frame.remote, tx.frame.dlc, tx.frame.data, self.bus_ack); }
++            self.tx_done.push_back((tx.frame.clone(), self.bus_ack));
++            if tx.self_rx {
++                // Self reception: the frame also lands in the RX FIFO,
++                // through the acceptance filter as a received frame does.
++                let frame = tx.frame.clone();
++                self.receive(&frame);
++            }
++        } else {
++            // ACK error: ECC other/ack-slot/TX, BEI, TEC += 8, retry
++            // unless single-shot (then the buffer frees with TCS clear,
++            // which is how the driver tells success from failure).
++            self.bus_errors += 1;
++            self.ecc = (3 << 6) | 25;
++            self.ir |= IR_BEI;
++            let was = self.error_state();
++            self.txerr += 8;
++            if self.txerr > 255 {
++                self.enter_bus_off();
++            } else {
++                self.error_transitions(was);
++                if tx.single_shot {
++                    self.tx_complete = false;
++                    self.ir |= IR_TI;
++                } else {
++                    let cycles = self.frame_cycles(&tx.frame);
++                    self.tx = Some(TxPending { cycles_left: cycles, ..tx });
++                }
++            }
++        }
++    }
++
++    fn enter_bus_off(&mut self) {
++        // Bus-off forces reset mode; REC resets to 0 and TEC reads 128
++        // counting down over recovery (twai_ll.h get_tec/get_rec notes).
++        self.bus_off = true;
++        self.mode |= MOD_RM;
++        self.tx = None;
++        self.tx_complete = false;
++        self.rxerr = 0;
++        self.txerr = 128;
++        self.ir |= IR_EI | IR_TI;
++        if self.log { eprintln!("[twai] bus-off"); }
++    }
++
++    fn command(&mut self, v: u32) {
++        // CMR bits (twai_struct.h command_reg). Single-shot is TR+AT (or
++        // SRR+AT) written together (twai_ll_set_cmd_tx_single_shot).
++        let (tr, at, rrb, cdo, srr) = (v & 1 != 0, v & 2 != 0, v & 4 != 0, v & 8 != 0, v & 16 != 0);
++        if rrb {
++            self.rx_fifo.pop_front();
++            self.miss = false;
++        }
++        if cdo { self.overrun = false; }
++        if tr || srr {
++            self.start_tx(srr, at);
++        } else if at && self.tx.is_some() {
++            // Abort: the pending frame is dropped, TCS set (the abort
++            // completes the buffer), TI raised.
++            self.tx = None;
++            self.tx_complete = true;
++            self.ir |= IR_TI;
++        }
++    }
++
++    fn set_mode(&mut self, v: u32) {
++        let was_reset = self.in_reset();
++        self.mode = v & 0xf;
++        if self.mode & MOD_RM != 0 {
++            // Entering reset mode aborts any transmission (MOD_RM note in
++            // twai_reg.h) and stops recovery counting.
++            self.tx = None;
++            self.recovery_left = 0;
++        } else if was_reset && self.bus_off {
++            // Leaving reset mode starts bus-off recovery: 128 x 11
++            // recessive bits, TEC counting 128 down to 0 over it.
++            let rate = u64::from(self.bitrate()).max(1);
++            self.recovery_total = (128 * 11 * self.cpu_hz).div_ceil(rate).max(1);
++            self.recovery_left = self.recovery_total;
++        }
++    }
++}
++
++/// Frame to the 13-byte TX/RX buffer layout (twai_ll_format_frame_buffer):
++/// byte 0 frame info (dlc, RTR, FF), then the ID big-endian left-aligned
++/// (2 bytes standard, 4 extended), then data.
++fn frame_to_buffer(frame: &CanFrame) -> [u8; 13] {
++    let mut buf = [0u8; 13];
++    buf[0] = (frame.dlc & 0xf) | ((frame.remote as u8) << 6) | ((frame.extended as u8) << 7);
++    let data_at = if frame.extended {
++        buf[1..5].copy_from_slice(&((frame.id & 0x1fff_ffff) << 3).to_be_bytes());
++        5
++    } else {
++        buf[1..3].copy_from_slice(&(((frame.id & 0x7ff) << 5) as u16).to_be_bytes());
++        3
++    };
++    if !frame.remote {
++        let n = frame.data.len().min(8).min(13 - data_at);
++        buf[data_at..data_at + n].copy_from_slice(&frame.data[..n]);
++    }
++    buf
++}
++
++fn buffer_to_frame(buf: &[u8; 13]) -> CanFrame {
++    let extended = buf[0] & 0x80 != 0;
++    let remote = buf[0] & 0x40 != 0;
++    let dlc = buf[0] & 0xf;
++    let (id, data_at) = if extended {
++        (u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) >> 3 & 0x1fff_ffff, 5)
++    } else {
++        (u32::from(u16::from_be_bytes([buf[1], buf[2]])) >> 5 & 0x7ff, 3)
++    };
++    let data = if remote { Vec::new() } else { buf[data_at..data_at + usize::from(dlc.min(8))].to_vec() };
++    CanFrame { id, extended, remote, dlc, data }
++}
++
++impl Device for Twai {
++    fn read(&mut self, off: u32) -> u32 {
++        match off {
++            0x00 => self.mode,
++            0x04 => 0,   // CMR is write-only
++            0x08 => self.status(),
++            0x0c => {
++                // Reading IR clears every latched bit except RI
++                // (twai_ll_get_and_clear_intrs).
++                let ir = self.interrupts();
++                self.ir = 0;
++                ir
++            }
++            0x10 => self.ier,
++            0x18 => self.btr0,
++            0x1c => self.btr1,
++            0x2c => self.alc,
++            0x30 => self.ecc,
++            0x34 => self.ewl,
++            0x38 => self.rxerr,
++            0x3c => self.txerr,
++            // The shared window: acceptance filter in reset mode, the
++            // TX/RX buffer otherwise (SJA1000 PeliCAN). Reading it in
++            // operating mode shows the RX FIFO head (zeros when empty).
++            0x40..=0x70 => {
++                let i = ((off - 0x40) / 4) as usize;
++                if self.in_reset() {
++                    match i {
++                        0..=3 => u32::from(self.acr[i]),
++                        4..=7 => u32::from(self.amr[i - 4]),
++                        _ => 0,
++                    }
++                } else {
++                    u32::from(self.rx_fifo.front().map_or(0, |b| b[i]))
++                }
++            }
++            0x74 => self.rx_fifo.len() as u32,   // RMC
++            0x78 => 0,                            // RBSA: not supported (twai_struct.h)
++            0x7c => self.cdr,
++            _ => self.ram.read(off),
++        }
++    }
++
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        match off {
++            0x00 => self.set_mode(v),
++            0x04 => self.command(v),
++            0x08 | 0x0c => {}   // SR/IR are read-only
++            // Configuration registers take writes in reset mode only
++            // (twai_ll.h: IER, BTR, EWL, TEC/REC, acceptance filter).
++            0x10 if self.in_reset() => self.ier = v & 0x1ff,
++            0x18 if self.in_reset() => self.btr0 = v & 0xffff,
++            0x1c if self.in_reset() => self.btr1 = v & 0xff,
++            0x34 if self.in_reset() => self.ewl = v & 0xff,
++            0x38 if self.in_reset() => self.rxerr = v & 0xff,
++            0x3c if self.in_reset() => {
++                self.txerr = v & 0xff;
++                // The bus-off REC workaround writes TEC 0 then 255 to
++                // re-trigger bus-off (twai_hal_v1.c, ESP32 only, but the
++                // register behaviour is the same block's).
++                if self.txerr == 255 && !self.bus_off {
++                    self.enter_bus_off();
++                }
++            }
++            0x40..=0x70 => {
++                let i = ((off - 0x40) / 4) as usize;
++                if self.in_reset() {
++                    match i {
++                        0..=3 => self.acr[i] = v as u8,
++                        4..=7 => self.amr[i - 4] = v as u8,
++                        _ => {}
++                    }
++                } else if self.tx.is_none() {
++                    // The TX buffer is locked while a transmission pends.
++                    self.tx_buf[i] = v as u8;
++                }
++            }
++            0x7c => self.cdr = v & 0x1ff,
++            0x10 | 0x18 | 0x1c | 0x34 | 0x38 | 0x3c => {}
++            _ => self.ram.write(off, v),
++        }
++        WriteEffect::NONE
++    }
++
++    fn irq_sources(&self) -> u64 { u64::from(self.interrupts() & self.ier != 0) }
++
++    fn clock(&self) -> Option<ClockDomain> {
++        (self.tx.is_some() || self.recovery_left > 0).then_some(ClockDomain::Cpu)
++    }
++    fn tick(&mut self, cycles: u64) {
++        if self.recovery_left > 0 {
++            self.recovery_left = self.recovery_left.saturating_sub(cycles);
++            // TEC counts 128 down to 0 across the recovery.
++            self.txerr = if self.recovery_total > 0 {
++                (128 * self.recovery_left).div_ceil(self.recovery_total) as u32
++            } else { 0 };
++            if self.recovery_left == 0 {
++                self.bus_off = false;
++                self.txerr = 0;
++                self.ir |= IR_EI;
++                if self.log { eprintln!("[twai] bus-off recovery complete"); }
++            }
++            return;
++        }
++        if let Some(tx) = &mut self.tx {
++            tx.cycles_left = tx.cycles_left.saturating_sub(cycles);
++            if tx.cycles_left == 0 {
++                self.finish_tx();
++            }
++        }
++    }
++    fn has_deadline(&self) -> bool { self.tx.is_some() || self.recovery_left > 0 }
++    fn next_deadline(&self) -> Option<u64> {
++        if self.recovery_left > 0 { Some(self.recovery_left) }
++        else { self.tx.as_ref().map(|tx| tx.cycles_left) }
++    }
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// A controller as the IDF driver leaves it for 500 kbit/s on a 40 MHz
++    /// source (P4 XTAL): brp 4, tseg1 15, tseg2 4 (40/4/20 = 500k),
++    /// acceptance filter open, interrupts on, out of reset mode.
++    fn running() -> Twai {
++        let mut t = Twai::new(360_000_000, 40_000_000);
++        assert!(t.in_reset());
++        t.write(0x18, (4 / 2 - 1) | (2 << 14));   // BTR0: brp 4, sjw 3
++        t.write(0x1c, (15 - 1) | ((4 - 1) << 4)); // BTR1: tseg1 15, tseg2 4
++        for i in 0..4 { t.write(0x40 + 4 * i, 0); t.write(0x50 + 4 * i, 0xff); }
++        t.write(0x10, 0xef);                      // IER: RI|TI|EI|DOI|EPI|ALI|BEI
++        t.write(0x00, MOD_AFM);                   // out of reset, single filter
++        assert_eq!(t.bitrate(), 500_000);
++        t
++    }
++
++    fn send(t: &mut Twai, frame: &CanFrame, cmd: u32) {
++        let buf = frame_to_buffer(frame);
++        for (i, b) in buf.iter().enumerate() { t.write(0x40 + 4 * i as u32, u32::from(*b)); }
++        t.write(0x04, cmd);
++    }
++
++    #[test]
++    fn tx_completes_after_the_wire_time_and_reports_the_frame() {
++        let mut t = running();
++        t.bus_ack = true;
++        let frame = CanFrame { id: 0x7df, dlc: 8, data: vec![2, 1, 0x0c, 0, 0, 0, 0, 0], ..Default::default() };
++        send(&mut t, &frame, 1);
++        assert_eq!(t.read(0x08) & SR_TBS, 0, "buffer locked while sending");
++        assert_eq!(t.read(0x08) & SR_TS, SR_TS);
++        // 111 bits at 500 kbit/s = 222 us = 79920 cycles at 360 MHz.
++        t.tick(79_919);
++        assert!(t.take_tx().is_empty(), "not done a cycle early");
++        t.tick(1);
++        assert_eq!(t.take_tx(), [(frame, true)]);
++        assert_eq!(t.read(0x08) & (SR_TBS | SR_TCS), SR_TBS | SR_TCS);
++        assert_eq!(t.read(0x0c), IR_TI, "transmit interrupt, cleared by the read");
++        assert_eq!(t.read(0x0c), 0);
++        assert_eq!(t.tx_frames, 1);
++    }
++
++    #[test]
++    fn rx_passes_the_filter_into_the_fifo_and_releases() {
++        let mut t = running();
++        let frame = CanFrame { id: 0x7e8, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0], ..Default::default() };
++        assert!(t.receive(&frame));
++        assert_eq!(t.read(0x74), 1, "RMC");
++        assert_eq!(t.read(0x08) & SR_RBS, SR_RBS);
++        assert_eq!(t.irq_sources(), 1, "RI enabled raises the source");
++        assert_eq!(t.read(0x0c), IR_RI);
++        assert_eq!(t.read(0x0c), IR_RI, "RI is not cleared by reading IR");
++        let got: Vec<u8> = (0..13).map(|i| t.read(0x40 + 4 * i) as u8).collect();
++        assert_eq!(got, frame_to_buffer(&frame));
++        t.write(0x04, 4);   // release receive buffer
++        assert_eq!(t.read(0x74), 0);
++        assert_eq!(t.read(0x0c), 0);
++    }
++
++    #[test]
++    fn single_and_dual_filters_compare_code_and_mask() {
++        // Single filter accepting only standard ID 0x7e8: ACR/AMR as
++        // twai_ll_set_acc_filter writes them for code 0x7e8 << 21.
++        let mut t = Twai::new(360_000_000, 40_000_000);
++        let code = 0x7e8u32 << 21;
++        for i in 0..4 {
++            t.write(0x40 + 4 * i, code >> (24 - 8 * i) & 0xff);
++            t.write(0x50 + 4 * i, [0x00, 0x1f, 0xff, 0xff][i as usize]);
++        }
++        t.write(0x00, MOD_AFM);
++        let yes = CanFrame { id: 0x7e8, dlc: 1, data: vec![0xaa], ..Default::default() };
++        let no = CanFrame { id: 0x7e9, dlc: 1, data: vec![0xaa], ..Default::default() };
++        assert!(t.receive(&yes));
++        assert!(!t.receive(&no));
++        assert_eq!(t.rx_dropped_filter, 1);
++        // Dual filter: either 16-bit half may match. Reset mode to
++        // reprogram, AFM off, filter 0 = ID 0x100, filter 1 = ID 0x200.
++        t.write(0x00, MOD_RM);
++        for (i, b) in [0x20u8, 0x00, 0x40, 0x00].iter().enumerate() { t.write(0x40 + 4 * i as u32, u32::from(*b)); }
++        for (i, b) in [0x00u8, 0x1f, 0x00, 0x1f].iter().enumerate() { t.write(0x50 + 4 * i as u32, u32::from(*b)); }
++        t.write(0x00, 0);
++        for id in [0x100, 0x200] {
++            assert!(t.receive(&CanFrame { id, dlc: 0, ..Default::default() }), "dual filter {id:#x}");
++        }
++        assert!(!t.receive(&CanFrame { id: 0x300, dlc: 0, ..Default::default() }));
++    }
++
++    #[test]
++    fn no_ack_retries_counts_tec_and_bus_off_recovers() {
++        let mut t = running();   // bus_ack false: alone on the bus
++        let frame = CanFrame { id: 0x123, dlc: 1, data: vec![0x55], ..Default::default() };
++        send(&mut t, &frame, 1);
++        // Each attempt is 55 bits = 39600 cycles; TEC += 8 an attempt,
++        // bus-off on the 32nd (TEC 256).
++        for attempt in 1..=32 {
++            t.tick(39_600);
++            if attempt < 32 {
++                assert_eq!(t.read(0x3c), attempt * 8, "TEC after attempt {attempt}");
++                assert_eq!(t.read(0x0c) & IR_BEI, IR_BEI, "ACK error interrupt");
++                assert_eq!(t.read(0x30), (3 << 6) | 25, "ECC: other, ACK slot");
++            }
++        }
++        assert!(t.bus_off && t.in_reset(), "bus-off forces reset mode");
++        assert_eq!(t.read(0x08) & SR_BS, SR_BS);
++        assert_eq!(t.read(0x3c), 128, "TEC reads 128 in bus-off");
++        assert_eq!(t.read(0x38), 0, "REC reset");
++        // Recovery: leave reset mode, 128 x 11 bits at 500k = 2.816 ms.
++        t.write(0x00, MOD_AFM);
++        assert!(!t.online(), "still bus-off while recovering");
++        t.tick(360_000_000 / 1000 * 2);
++        assert!(t.bus_off);
++        t.tick(360_000_000 / 1000);
++        assert!(!t.bus_off && t.online());
++        assert_eq!(t.read(0x3c), 0);
++    }
++
++    #[test]
++    fn single_shot_and_self_test_and_abort() {
++        let mut t = running();
++        let frame = CanFrame { id: 0x123, dlc: 0, ..Default::default() };
++        // Single-shot with no ack: one attempt, buffer frees, TCS clear.
++        send(&mut t, &frame, 0x03);
++        t.tick(100_000);
++        assert_eq!(t.read(0x3c), 8);
++        assert_eq!(t.read(0x08) & (SR_TBS | SR_TCS), SR_TBS, "free but not complete");
++        assert!(t.take_tx().is_empty());
++        // Self-test + self-reception: completes unacked, frame in RX FIFO.
++        t.write(0x00, MOD_RM | MOD_AFM);
++        t.write(0x00, MOD_STM | MOD_AFM);
++        send(&mut t, &frame, 0x10);
++        t.tick(100_000);
++        assert_eq!(t.take_tx(), [(frame.clone(), false)]);
++        assert_eq!(t.read(0x74), 1, "self-received");
++        t.write(0x04, 4);
++        // Abort a pending normal transmission.
++        t.write(0x00, MOD_RM | MOD_AFM);
++        t.write(0x00, MOD_AFM);
++        t.bus_ack = true;
++        send(&mut t, &frame, 1);
++        t.write(0x04, 2);
++        assert_eq!(t.read(0x08) & (SR_TBS | SR_TCS), SR_TBS | SR_TCS);
++        t.tick(100_000);
++        assert!(t.take_tx().is_empty(), "aborted frame never sent");
++    }
++
++    #[test]
++    fn overrun_error_frame_and_extended_remote_frames() {
++        let mut t = running();
++        let frame = CanFrame { id: 0x1abcde, extended: true, dlc: 8, data: vec![1, 2, 3, 4, 5, 6, 7, 8], ..Default::default() };
++        for _ in 0..RX_FIFO_FRAMES { assert!(t.receive(&frame)); }
++        assert!(!t.receive(&frame), "65th frame overruns");
++        assert_eq!(t.read(0x08) & (SR_DOS | SR_MS), SR_DOS | SR_MS);
++        assert_eq!(t.read(0x0c) & IR_DOI, IR_DOI);
++        t.write(0x04, 8);   // clear data overrun
++        assert_eq!(t.read(0x08) & SR_DOS, 0);
++        let got: Vec<u8> = (0..13).map(|i| t.read(0x40 + 4 * i) as u8).collect();
++        assert_eq!(buffer_to_frame(&got.try_into().unwrap()), frame);
++        // A destroyed frame: BEI, REC += 8, nothing received.
++        t.receive_error();
++        assert_eq!(t.read(0x38), 8);
++        assert_eq!(t.read(0x30), (2 << 6) | (1 << 5) | 10);
++        // Remote frame round-trips through the buffer layout.
++        let remote = CanFrame { id: 0x7df, remote: true, dlc: 8, ..Default::default() };
++        assert_eq!(buffer_to_frame(&frame_to_buffer(&remote)), remote);
++    }
++
++    #[test]
++    fn config_registers_only_take_writes_in_reset_mode() {
++        let mut t = running();
++        t.write(0x18, 0x1234);
++        assert_ne!(t.read(0x18), 0x1234, "BTR0 write outside reset mode ignored");
++        t.write(0x00, MOD_RM | MOD_AFM);
++        t.write(0x18, 0x1234);
++        assert_eq!(t.read(0x18), 0x1234);
++        // The shared window shows the filter in reset mode.
++        t.write(0x40, 0xab);
++        assert_eq!(t.read(0x40), 0xab);
++        // Listen-only: no transmission, error counters frozen.
++        t.write(0x00, MOD_LOM | MOD_AFM);
++        let frame = CanFrame { id: 0x123, dlc: 0, ..Default::default() };
++        send(&mut t, &frame, 1);
++        assert_eq!(t.read(0x08) & SR_TS, 0, "listen-only sends nothing");
++        t.receive_error();
++        assert_eq!(t.read(0x38), 0, "REC frozen in listen-only");
++        assert!(t.receive(&frame), "but it still receives");
++    }
++}

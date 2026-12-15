@@ -358,7 +358,7 @@ parts load unchanged. panel_common is a library, no wasm.
 | mhz19b | uart | co2 | routed S3 + P4 (patch 0010) |
 | mosaico_interact | i2c, gpio, analog | mosaico | analog gated P4 |
 | ntc_thermistor | analog | analog/thermistor | routed S3; gated P4 |
-| obd2 | twai | obd2 | gated both chips (no TWAI model) |
+| obd2 | twai | obd2 | routed both chips (patch 0015) |
 | ov2640 | i2c, dvp | camera, camera-p4 | dvp routed S3; gated P4 |
 | ov5647 | i2c, csi | camera-p4 | csi gated (no CSI host model) |
 | potentiometer | analog | analog | routed S3; gated P4 |
@@ -373,10 +373,11 @@ parts load unchanged. panel_common is a library, no wasm.
 | watchdog | gpio, en | watchdog | routed |
 | ws2812 | gpio | ws2812 | routed |
 
-26 of 29 parts run fully routed on their board's chip; obd2
-and ov5647 load with their bus claim gated (their I2C side
-still routes for ov5647), and the P4 gates above apply when
-those boards are run on the P4.
+27 of 29 parts run fully routed on their board's chip (26 of
+29 after slice 3; obd2 un-gated by patch 0015 below);
+ov5647 loads with its CSI claim gated (its I2C side still
+routes), and the P4 gates above apply when those boards are
+run on the P4.
 
 ### Live proof (VM; esp-live-runs/phase1b-slice3/)
 
@@ -425,10 +426,151 @@ those boards are run on the P4.
 - esp32sim patch 0010 stack: esp-periph 149/149, esp32p4
   50/50; clippy clean on the four touched crates.
 
+## Slice 3 remainder — TWAI controller (patch 0015, 2026-12-14)
+
+The gated TWAI claim now routes on both chips; obd2 is the
+27th fully routed part, ov5647 (CSI) the only gated one left.
+
+### esp32sim patch 0015
+
+`0015-twai-controller.patch` (8 files, +924/−3): shared
+classic-CAN model `esp-periph/src/twai.rs` (SJA1000-style
+PeliCAN register file as the ESP TWAI is: MOD/CMR/SR/IR/IER/
+BTR0/BTR1/ALC/ECC/EWL/RXERR/TXERR/RMC/RBSA/CDR, ACR/AMR
+acceptance filter single + dual, TX/RX buffer window;
+offsets and bits from IDF v5.5.5 twai_reg.h / twai_ll.h,
+cited in the code), `TwaiPortState` + defaulted
+`SocBus::twai_ports/twai_tx_take/twai_receive/
+twai_receive_error/twai_set_bus_ack` in esp-soc, mounts:
+S3 one controller at 0x6002B000 IRQ source 37, signal 116,
+APB 80 MHz source; P4 TWAI0/1/2 at
+0x500D7000/8000/9000 IRQ sources 40/41/42, signals
+80/83/86, XTAL 40 MHz source (IDF v5.5.5 reg_base.h /
+interrupts.h / gpio_sig_map.h). Bitrate decodes as
+source / (brp x (1+tseg1+tseg2)), brp = 2x(field+1).
+Transmission completes after the frame's wire time
+(47+8·dlc bits standard, 67+8·dlc extended, no stuff
+bits); no acknowledgement in normal mode is an ACK error
+(ECC other/ACK-slot, BEI, TEC += 8, automatic retry),
+single-shot frees the buffer with TCS clear, TEC > 255 is
+bus-off (forced reset mode, TEC reads 128) with the
+128x11-bit recovery sequence on leaving reset; receive
+runs the acceptance filter into a 64-frame FIFO (overrun
+sets DOS/MS/DOI), listen-only freezes the error counters,
+self-test/self-reception and abort are modelled, config
+registers write only in reset mode. Idle cost is zero: the
+device reports no clock domain and no deadline until a
+transmission or recovery is pending.
+
+Honest stubs, labelled in the model header: no arbitration
+between simultaneous transmitters (a board-reported loss
+via `arbitration_lost` restarts the frame; nothing
+generates one), no bit stuffing/CRC/form error generation
+(error frames arrive only when a part injects one or an FD
+frame reaches the classic controller), no sample-point or
+synchronisation modelling, SR.RS never set, RBSA reads 0
+(the IDF HAL does not support it either), P4
+standby/timestamp/idle registers from 0x80 are register
+RAM, CAN FD is not modelled (the S3/P4 controllers are
+classic-only in hardware too).
+
+### Bridge + parts host
+
+- `gate_reason` no longer gates `twai` on either chip; the
+  remaining gates are CSI/USB-host/SPI-master/SDIO/SDIO-host
+  both chips and P4 analog/I2S-RX/DVP.
+- A claim resolves to the controller whose RX pad the GPIO
+  matrix routes from the claim's rx_pin (TX pad checked when
+  named). `TwaiBus` goes to the part on resolve and on every
+  online/listen-only/bitrate change; completed transmissions
+  go as `TwaiTx` with the acknowledgement the bus gave;
+  `TwaiRx` injects at its scheduled start-of-frame plus the
+  wire time, through the acceptance filter; an FD frame or
+  the error flag injects a bus error. A non-silent claim
+  acknowledges its controller; silent or unresolved leaves
+  it alone on the bus (ACK errors, TEC climb, bus-off).
+  Scheduled TwaiRx drop on chip reset, per proto.
+- While a claim is unresolved or its controller off the
+  bus the bridge runs 10k-insn chunks instead of 2M, so
+  resolution and acknowledgement land between chunks
+  before the guest transmits — at 2M a sleeping guest's
+  whole 200 ms transmit timeout of ACK-error retries
+  elapsed inside one chunk (first read timed out, TEC 6).
+- Parts host: `twai_claims()` / `twai_claim(part, rx_pin)`
+  lookups beside `twai_part`; load validation and TWAI pad
+  conflict checks unchanged. channel_proof wording updated
+  (part side; firmware exchange is the bridge run below).
+
+### Live proof (VM, 2026-12-14)
+
+P4 firmware `test_apps/twai_obd2` built with ESP-IDF
+v5.5.5 for esp32p4 (stock `esp_driver_twai`, TX GPIO4 /
+RX GPIO5, 500 kbit/s), bridge `--chip esp32p4
+--cosim-board examples/boards/obd2/board.json`, real
+obd2.wasm part. Exact lines (guest console is duplicated
+by the bridge's two console drains; counts below are
+unique):
+
+```
+[parts-host] loaded part ecu (obd2) ...: 1 claim(s), kinds: twai
+[bridge] TWAI bus to part ecu: controller 0 online=true listen_only=false bitrate=500000
+[bridge] TWAI0 TX id=0x7df ... data=[02, 01, 0c, 00, 00, 00, 00, 00] acked=true -> part ecu
+[bridge] TWAI0 RX id=0x7e8 ... data=[04, 41, 0c, 0d, 48, 00, 00, 00] -> FIFO
+OBD2: read=0 from=7e8 rpm=850
+OBD2: read=1 from=7e8 rpm=850
+OBD2: read=2 from=7e8 rpm=850
+OBD2: tec=0 rec=0
+TWAI_OBD2: done
+```
+
+Then `part ecu input set:rpm=3000` on control-tcp answered
+`ok` and the next exchange was TX 0x7df / RX 0x7e8
+`[04, 41, 0c, 2e, e0, 00, 00, 00]`, firmware `RPM: 3000`:
+4 TX and 4 RX frames total, 3 reads at the part's 850 rpm
+default, 1 at 3000 after the control input, error counters
+0/0. S3 has no Xtensa toolchain on this VM, so its proof is
+bus-level: a unit test programs the IDF register sequence
+at 0x6002B000 (500 kbit/s from APB), transmits 0x7DF,
+checks TI + the IRQ line, injects 0x7E8 and checks RMC and
+the RX buffer; the P4 has the same test on TWAI1.
+
+### Tests (TWAI)
+
+- esp-periph 156/156 (7 new TWAI model tests: wire-time
+  completion exact at 111 bits/500 kbit/s, filter/FIFO/
+  release, single+dual filters, no-ack retry to bus-off to
+  recovery, single-shot/self-test/abort, overrun/error/
+  extended/remote, config-only-in-reset + listen-only).
+- esp32p4 59/59, esp32s3 173/173 (1 new bus-level TWAI
+  test each). esp-soc 623/630: the 7 failures are
+  `nat::tests` UDP tests failing `PermissionDenied` binding
+  sockets in this sandbox, unrelated to TWAI.
+- esp-parts-host 9/9, bridge 38/38 + 3 ignored (2 new:
+  claim resolution by routed pads, frame conversion/FD
+  refusal; gate table updated). channel_proof: all
+  channels PASS, TWAI part-side line now un-gated wording.
+- Clippy `-D warnings` clean on esp-periph/esp-soc/
+  esp32p4/esp32s3 and esp-parts-host; bridge keeps the one
+  pre-existing shim.rs clippy warning, untouched. fmt clean
+  on bridge + parts-host (2 pre-existing EMAC hunks in
+  main.rs reformatted by the current rustfmt).
+- Patch 0015 verified applying byte-for-byte onto the
+  pre-change esp32sim tree (all 8 files cmp-identical to
+  the build tree). Pristine 09d6678 + 0001–0015 was not
+  re-verified from a fresh clone: a new clone this session
+  tripped the execution-risk check and was abandoned
+  untouched, so the stack claim rests on the local tree
+  carrying 0013/0014 (lacking 0006 SMP lines and 0009/0011
+  x64 files, which do not touch the TWAI files), same
+  caveat shape as 0011/0013/0014.
+
 ## Remainder after slice 3, priced (AI hours)
 
-- TWAI controller model in esp32sim + bridge routing
-  (~4–6 h): un-gates obd2.
+- TWAI depth beyond patch 0015: bit-level arbitration and
+  stuff/CRC/form error generation between simultaneous
+  transmitters (~4–8 h), CAN FD controller for parts that
+  claim it (~6–10 h; no example part does), TWAI on
+  ESP32-C3/C6 mounts (~1–2 h; the bridge runs S3/P4 only).
 - MIPI CSI host model (~6–10 h): un-gates ov5647.
 - USB host async transfer queue over esp-soc's script stack
   (~4–8 h); SPI slave model (~3–5 h); SDIO function attach

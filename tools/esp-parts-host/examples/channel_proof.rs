@@ -3,9 +3,10 @@
 //! channels the way the bridge does, asserting the part's
 //! answers. Slice 2: UART / SPI / analog / EN / panel.
 //! Slice 3: I2S (audio + mosaico codec), DVP camera, TWAI
-//! (the part side; the bridge gates TWAI — esp32sim has no
-//! controller model — so this drives the messages a
-//! controller would), CSI claim on the camera-p4 board.
+//! (the part side, driving the messages a controller would;
+//! the firmware-level exchange through the modelled TWAI
+//! controller is the bridge run in the phase 1b report),
+//! CSI claim on the camera-p4 board.
 //! Firmware-level proof needs an S3 toolchain this VM lacks
 //! (no Xtensa GCC; IDF here is RISC-V only), so this is the
 //! real-part evidence beside the bridge unit tests, the P4
@@ -338,9 +339,8 @@ fn main() {
     );
 
     // TWAI part side: OBD2 ECU on obd2 board (TXD=4, RXD=5).
-    // The bridge gates TWAI (no esp32sim controller), so this
-    // drives TwaiBus/TwaiTx as a controller would and checks
-    // the TwaiRx answer the bridge would drop-and-say.
+    // This drives TwaiBus/TwaiTx as the bridge's modelled
+    // controller does and checks the TwaiRx answer it injects.
     let mut router = load(&examples, "obd2");
     assert_eq!(router.twai_part(5), Some(0));
     router.parts[0].on_input("set:rpm=3000");
@@ -379,7 +379,7 @@ fn main() {
     assert_eq!(answers[0].id, 0x7E8);
     assert_eq!(answers[0].data, [4, 0x41, 0x0C, 0x2E, 0xE0, 0, 0, 0]);
     println!(
-        "TWAI obd2 (part side, bridge-gated): PID 0x0C request -> TwaiRx id {:#x} data {:02x?} (3000 rpm)",
+        "TWAI obd2 (part side): PID 0x0C request -> TwaiRx id {:#x} data {:02x?} (3000 rpm)",
         answers[0].id, answers[0].data
     );
 
