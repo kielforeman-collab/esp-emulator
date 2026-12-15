@@ -168,9 +168,13 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 ///   pin decode for GPSPI2 (CS signals 62..67), and I2S1 state
 ///   plus raw TX capture. Still gated there: analog (no ADC
 ///   model), I2S receive (no RX DMA pump), and DVP camera.
+/// - TWAI routes on both chips (patch 0015: S3 one controller,
+///   P4 three, the shared esp-periph classic-CAN model): a claim
+///   resolves to the controller whose RX pad the GPIO matrix
+///   routes from the claim's rx_pin (and TX to its tx_pin when
+///   named), TwaiBus/TwaiTx go to the part, TwaiRx injects.
 /// - Both chips gated, with the evidence logged at board load
-///   (`gate_reason`): CSI (no CSI host model), TWAI (no
-///   controller model, clock-gate names only), USB host (the
+///   (`gate_reason`): CSI (no CSI host model), USB host (the
 ///   esp32sim host is a synchronous script stack with no async
 ///   transfer queue a part could drive), SPI-master (no SPI
 ///   slave model), SDIO device (no SocBus attach for an SDIO
@@ -235,6 +239,69 @@ pub mod channels {
         millivolts.min(3300) as f32 / 1000.0
     }
 
+    /// Which controller a TwaiClaim resolves to, by the pads the
+    /// firmware routed (proto TwaiClaim: the claim names pads
+    /// from the chip's end, the firmware decides the controller).
+    /// The RX pad must match; a named TX pad must be one the
+    /// controller transmits on. None until the driver has run
+    /// and routed the pads.
+    pub fn twai_route(ports: &[esp_soc::TwaiPortState], claim: &TwaiClaim) -> Option<usize> {
+        ports
+            .iter()
+            .find(|p| {
+                p.rx_pin.map(u32::from) == claim.rx_pin
+                    && claim
+                        .tx_pin
+                        .is_none_or(|tx| tx < 64 && p.tx_pins & (1u64 << tx) != 0)
+            })
+            .map(|p| p.port)
+    }
+
+    /// A modelled frame as the proto carries it.
+    pub fn can_frame_to_proto(frame: &esp_periph::CanFrame) -> CanFrame {
+        CanFrame {
+            id: frame.id,
+            extended: frame.extended,
+            remote: frame.remote,
+            fd: false,
+            brs: false,
+            esi: false,
+            data: frame.data.clone(),
+            dlc: u32::from(frame.dlc),
+        }
+    }
+
+    /// A proto frame for the classic controller. An FD frame is
+    /// a bus error to it (proto TwaiRx), reported as Err so the
+    /// caller injects the error, not the frame. Data past 8
+    /// bytes truncates to the classic buffer; dlc 0 means the
+    /// data length (proto CanFrame).
+    pub fn proto_to_can_frame(frame: &CanFrame) -> Result<esp_periph::CanFrame, &'static str> {
+        if frame.fd {
+            return Err("FD frame to a classic TWAI controller");
+        }
+        let dlc = if frame.dlc == 0 {
+            frame.data.len().min(15) as u8
+        } else {
+            frame.dlc.min(15) as u8
+        };
+        Ok(esp_periph::CanFrame {
+            id: if frame.extended {
+                frame.id & 0x1fff_ffff
+            } else {
+                frame.id & 0x7ff
+            },
+            extended: frame.extended,
+            remote: frame.remote,
+            dlc,
+            data: if frame.remote {
+                Vec::new()
+            } else {
+                frame.data.iter().take(8).copied().collect()
+            },
+        })
+    }
+
     /// Why a claim kind cannot route on this chip, or None when
     /// it routes. Logged at board load for every gated claim —
     /// a part whose channel is gated still loads and its other
@@ -243,7 +310,6 @@ pub mod channels {
     pub fn gate_reason(chip: &str, kind: &str) -> Option<&'static str> {
         match kind {
             "csi" => Some("esp32sim has no MIPI CSI host model (the P4 block is a clock-gate name only)"),
-            "twai" => Some("esp32sim has no TWAI controller model (clock-gate names only)"),
             "usb-host" => Some("esp32sim's USB host is a synchronous script stack; no async transfer queue a part can drive"),
             "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
             "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
@@ -544,13 +610,13 @@ pub mod channels {
 
         #[test]
         fn gate_table_routes_and_gates_by_chip() {
-            // Routed on both chips after patch 0010.
-            for kind in ["uart", "spi", "i2s", "time", "en", "i2c", "gpio"] {
+            // Routed on both chips after patches 0010 + 0015 (TWAI).
+            for kind in ["uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai"] {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
             // Gated on both, reason named.
-            for kind in ["csi", "twai", "usb-host", "spi-master", "sdio", "sdio-host"] {
+            for kind in ["csi", "usb-host", "spi-master", "sdio", "sdio-host"] {
                 assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
                 assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
             }
@@ -559,6 +625,99 @@ pub mod channels {
             assert!(gate_reason("esp32p4", "dvp").is_some());
             assert_eq!(gate_reason("esp32s3", "analog"), None);
             assert!(gate_reason("esp32p4", "analog").is_some());
+        }
+
+        #[test]
+        fn twai_claim_resolves_by_routed_pads() {
+            let ports = [
+                esp_soc::TwaiPortState {
+                    port: 0,
+                    online: true,
+                    listen_only: false,
+                    bitrate: 500_000,
+                    tx_pins: 1 << 4,
+                    rx_pin: Some(5),
+                },
+                esp_soc::TwaiPortState {
+                    port: 1,
+                    online: false,
+                    listen_only: false,
+                    bitrate: 0,
+                    tx_pins: 0,
+                    rx_pin: None,
+                },
+            ];
+            let claim = TwaiClaim {
+                tx_pin: Some(4),
+                rx_pin: Some(5),
+                silent: false,
+            };
+            assert_eq!(twai_route(&ports, &claim), Some(0));
+            // Listen-only claim (no TX pad) resolves on RX alone.
+            assert_eq!(
+                twai_route(
+                    &ports,
+                    &TwaiClaim {
+                        tx_pin: None,
+                        ..claim
+                    }
+                ),
+                Some(0)
+            );
+            // Pads the firmware has not routed select nothing.
+            assert_eq!(
+                twai_route(
+                    &ports,
+                    &TwaiClaim {
+                        tx_pin: Some(6),
+                        rx_pin: Some(5),
+                        silent: false,
+                    }
+                ),
+                None,
+                "TX pad not routed from this controller"
+            );
+            assert_eq!(
+                twai_route(
+                    &ports,
+                    &TwaiClaim {
+                        tx_pin: Some(4),
+                        rx_pin: Some(7),
+                        silent: false,
+                    }
+                ),
+                None
+            );
+        }
+
+        #[test]
+        fn can_frame_conversion_round_trips_and_refuses_fd() {
+            let frame = esp_periph::CanFrame {
+                id: 0x7e8,
+                extended: false,
+                remote: false,
+                dlc: 8,
+                data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0],
+            };
+            assert_eq!(
+                proto_to_can_frame(&can_frame_to_proto(&frame)).unwrap(),
+                frame
+            );
+            let fd = CanFrame {
+                fd: true,
+                data: vec![0; 12],
+                ..can_frame_to_proto(&frame)
+            };
+            assert!(proto_to_can_frame(&fd).is_err(), "FD is a bus error here");
+            // dlc 0 takes the data length; remote carries no data.
+            let remote = CanFrame {
+                remote: true,
+                dlc: 0,
+                data: vec![1, 2],
+                ..can_frame_to_proto(&frame)
+            };
+            let got = proto_to_can_frame(&remote).unwrap();
+            assert_eq!((got.dlc, got.data.len()), (2, 0));
         }
 
         #[test]

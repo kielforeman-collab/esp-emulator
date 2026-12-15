@@ -33,8 +33,12 @@
 //!   panel-part render path; slice 3 routes I2S, DVP camera
 //!   (S3) and Time, and patch 0010 un-gates P4 UART/SPI/I2S-TX
 //!   (parts.rs channels module states which chips expose which
-//!   esp32sim callback; CSI/TWAI/USB-host/SPI-master/SDIO and
+//!   esp32sim callback; CSI/USB-host/SPI-master/SDIO and
 //!   P4 analog/I2S-RX/DVP are gated there, reason logged).
+//!   TWAI routes on both chips (patch 0015, the shared
+//!   esp-periph classic-CAN model): claims resolve by routed
+//!   pads, TwaiBus/TwaiTx go to the part, TwaiRx injects at
+//!   its scheduled start-of-frame plus the wire time.
 
 mod control;
 mod cosim;
@@ -555,7 +559,9 @@ fn run_s3(
 /// answering MDIO with TX dropped. The stub PHY always reports
 /// link up 100 Mb/s full-duplex — no RMII signalling is modelled.
 fn attach_emac_net(bus: &mut esp32p4::bus::SocBus, cfg: &ShimArgs) {
-    let Some(mode) = cfg.net.as_deref() else { return };
+    let Some(mode) = cfg.net.as_deref() else {
+        return;
+    };
     let mode = mode.split(',').next().unwrap_or("");
     match mode {
         "user" | "nat" => {
@@ -567,7 +573,9 @@ fn attach_emac_net(bus: &mut esp32p4::bus::SocBus, cfg: &ShimArgs) {
             bus.attach_ethernet(net);
         }
         "none" => eprintln!("[bridge] --net none: EMAC present, no network attached"),
-        other => eprintln!("[bridge] --net {other}: unknown mode, EMAC left without a network (user|nat|none)"),
+        other => eprintln!(
+            "[bridge] --net {other}: unknown mode, EMAC left without a network (user|nat|none)"
+        ),
     }
 }
 
@@ -681,6 +689,17 @@ struct PartRuntime {
     time_grants: std::collections::HashMap<usize, u64>,
     /// Holders already told TimeWaiting for this stop.
     time_waiting_sent: std::collections::HashSet<usize>,
+    /// TwaiRx frames waiting for their start-of-frame:
+    /// (due ns, part index, message).
+    twai_rx: Vec<(u64, usize, esp_parts_host::proto::TwaiRx)>,
+    /// Last TwaiBus sent per (part, claim rx_pin), sent on change.
+    twai_bus_sent: std::collections::HashMap<(usize, u32), esp_parts_host::proto::TwaiBus>,
+    /// A TWAI claim is unresolved or its controller off the
+    /// bus: run small chunks so claim resolution and the bus
+    /// acknowledgement land between chunks before the guest
+    /// transmits (a 2M-insn chunk can carry a whole transmit
+    /// timeout of ACK-error retries past the service point).
+    twai_fast_chunks: bool,
 }
 
 impl PartRuntime {
@@ -830,12 +849,14 @@ impl PartRuntime {
                         );
                     }
                 }
+                Some(Payload::TwaiRx(rx)) => {
+                    // Scheduled at its start-of-frame (proto
+                    // TwaiRx); service_channels injects it
+                    // into the resolved controller.
+                    self.twai_rx.push((due, idx, rx));
+                }
                 // Gated kinds (parts.rs gate_reason): dropped,
                 // said once per kind, never silently.
-                Some(Payload::TwaiRx(_)) => self.log_once(
-                    "twai-rx-gated",
-                    format!("TwaiRx from part {name} dropped: TWAI gated on this chip (no controller model)"),
-                ),
                 Some(Payload::SpiMasterTransfer(_)) => self.log_once(
                     "spi-master-gated",
                     format!("SpiMasterTransfer from part {name} dropped: no SPI slave model"),
@@ -937,6 +958,7 @@ impl PartRuntime {
         use esp_parts_host::proto::*;
         use esp_soc::SocBus;
         let Some(router) = &state.parts else { return };
+        self.service_twai(m, state, now_ns);
         // I2S: format on change, then the raw frames clocked out.
         for port in m.bus.i2s_ports() {
             let tx_part = (0..64u32).find_map(|pin| {
@@ -1113,6 +1135,201 @@ impl PartRuntime {
         }
     }
 
+    /// TWAI service between run chunks (patch 0015): resolve
+    /// each claim to a controller by its routed pads, tell the
+    /// part the bus state on change (TwaiBus), hand completed
+    /// transmissions to the claiming part (TwaiTx), set each
+    /// controller's acknowledgement from its consumer (a claim
+    /// that is not silent acknowledges; none or silent leaves
+    /// the controller alone on the bus), and inject due TwaiRx
+    /// frames at start-of-frame plus their wire time. A frame
+    /// for a claim that resolves to no controller, or while
+    /// the controller is off the bus, is dropped and said once
+    /// (proto TwaiRx). Arbitration between simultaneous frames
+    /// is not modelled: frames inject in scheduled order.
+    fn service_twai<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) {
+        use esp_parts_host::proto::*;
+        use esp_soc::SocBus;
+        let Some(router) = &state.parts else { return };
+        let claims = router.lock().unwrap().twai_claims();
+        if claims.is_empty() {
+            return;
+        }
+        let ports = m.bus.twai_ports();
+        // (part, claim, resolved port)
+        let resolved: Vec<(usize, TwaiClaim, Option<usize>)> = claims
+            .iter()
+            .map(|(idx, claim)| (*idx, *claim, parts::channels::twai_route(&ports, claim)))
+            .collect();
+        for port in &ports {
+            let ack = resolved
+                .iter()
+                .any(|(_, claim, p)| *p == Some(port.port) && !claim.silent);
+            m.bus.twai_set_bus_ack(port.port, ack);
+        }
+        // Bus state to each claimant, on change.
+        for (idx, claim, port) in &resolved {
+            let Some(rx_pin) = claim.rx_pin else { continue };
+            let bus = match port.and_then(|p| ports.iter().find(|s| s.port == p)) {
+                Some(s) => TwaiBus {
+                    rx_pin,
+                    controller: s.port as u32,
+                    online: s.online,
+                    listen_only: s.listen_only,
+                    bitrate: s.bitrate,
+                    data_bitrate: s.bitrate,
+                    fd: false,
+                },
+                None => TwaiBus {
+                    rx_pin,
+                    controller: 0,
+                    online: false,
+                    listen_only: false,
+                    bitrate: 0,
+                    data_bitrate: 0,
+                    fd: false,
+                },
+            };
+            if self.twai_bus_sent.get(&(*idx, rx_pin)) != Some(&bus) {
+                self.twai_bus_sent.insert((*idx, rx_pin), bus);
+                eprintln!(
+                    "[bridge] TWAI bus to part {}: controller {} online={} listen_only={} bitrate={}",
+                    router.lock().unwrap().parts[*idx].board_name,
+                    bus.controller,
+                    bus.online,
+                    bus.listen_only,
+                    bus.bitrate
+                );
+                router.lock().unwrap().parts[*idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::TwaiBus(bus)),
+                });
+            }
+        }
+        // Completed transmissions to the claiming part.
+        for port in &ports {
+            for (frame, acked) in m.bus.twai_tx_take(port.port) {
+                let Some((idx, claim, _)) = resolved.iter().find(|(_, _, p)| *p == Some(port.port))
+                else {
+                    self.log_once(
+                        "twai-tx-unclaimed",
+                        format!(
+                            "TWAI{} TX id {:#x} reached no part: no claim resolves to it",
+                            port.port, frame.id
+                        ),
+                    );
+                    continue;
+                };
+                eprintln!(
+                    "[bridge] TWAI{} TX id={:#x} ext={} rtr={} dlc={} data={:02x?} acked={} -> part {}",
+                    port.port,
+                    frame.id,
+                    frame.extended,
+                    frame.remote,
+                    frame.dlc,
+                    frame.data,
+                    acked,
+                    router.lock().unwrap().parts[*idx].board_name
+                );
+                router.lock().unwrap().parts[*idx].on_message(&EmulatorMessage {
+                    sim_time_ns: now_ns,
+                    payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
+                        frame: Some(parts::channels::can_frame_to_proto(&frame)),
+                        acked,
+                        rx_pin: claim.rx_pin.unwrap_or(0),
+                    })),
+                });
+            }
+        }
+        // Due received frames into their controllers.
+        self.twai_rx.sort_by_key(|(due, _, _)| *due);
+        let mut waiting = Vec::new();
+        for (due, idx, rx) in std::mem::take(&mut self.twai_rx) {
+            let claim = router.lock().unwrap().twai_claim(idx, rx.rx_pin);
+            let Some(claim) = claim else {
+                self.log_once(
+                    "twai-rx-unclaimed",
+                    "TwaiRx from a part with no matching TwaiClaim dropped".into(),
+                );
+                continue;
+            };
+            let Some(port) = parts::channels::twai_route(&ports, &claim) else {
+                if due <= now_ns {
+                    self.log_once(
+                        "twai-rx-unresolved",
+                        "TwaiRx dropped: its claim resolves to no controller (pads unrouted)"
+                            .into(),
+                    );
+                } else {
+                    waiting.push((due, idx, rx));
+                }
+                continue;
+            };
+            let state = ports.iter().find(|s| s.port == port).copied();
+            let Some(state) = state else { continue };
+            if !state.online {
+                if due <= now_ns {
+                    self.log_once(
+                        "twai-rx-offline",
+                        "TwaiRx dropped: controller off the bus (reset mode or bus-off)".into(),
+                    );
+                } else {
+                    waiting.push((due, idx, rx));
+                }
+                continue;
+            }
+            // Inject at the end of the frame's wire time.
+            let frame = rx.frame.clone().unwrap_or_default();
+            let wire_ns = match parts::channels::proto_to_can_frame(&frame) {
+                Ok(f) if state.bitrate > 0 => {
+                    f.wire_bits() * 1_000_000_000 / u64::from(state.bitrate)
+                }
+                _ => 0,
+            };
+            if due + wire_ns > now_ns {
+                waiting.push((due, idx, rx));
+                continue;
+            }
+            if rx.error {
+                m.bus.twai_receive_error(port);
+                eprintln!("[bridge] TWAI{port} RX error frame injected (bus error)");
+                continue;
+            }
+            match parts::channels::proto_to_can_frame(&frame) {
+                Ok(f) => {
+                    let got = m.bus.twai_receive(port, &f);
+                    eprintln!(
+                        "[bridge] TWAI{port} RX id={:#x} ext={} rtr={} dlc={} data={:02x?} -> {}",
+                        f.id,
+                        f.extended,
+                        f.remote,
+                        f.dlc,
+                        f.data,
+                        if got {
+                            "FIFO"
+                        } else {
+                            "dropped (filter/overrun)"
+                        }
+                    );
+                }
+                Err(why) => {
+                    m.bus.twai_receive_error(port);
+                    self.log_once("twai-rx-fd", format!("TwaiRx injected as bus error: {why}"));
+                }
+            }
+        }
+        self.twai_rx = waiting;
+        self.twai_fast_chunks = resolved.iter().any(|(_, _, port)| {
+            port.and_then(|p| ports.iter().find(|s| s.port == p))
+                .is_none_or(|s| !s.online)
+        });
+    }
+
     /// Guest ns the chip may still run under TimeClaim grants:
     /// the least a holder has left, None with no holder. A
     /// holder that has granted nothing stops the chip.
@@ -1171,6 +1388,14 @@ impl PartRuntime {
         self.i2s_rx_route.clear();
         self.i2s_in.clear();
         self.dvp_capturing = None;
+        // Scheduled TwaiRx drop on reset (proto); bus state is
+        // re-told from the fresh controllers.
+        self.twai_rx.clear();
+        self.twai_bus_sent.clear();
+        self.twai_fast_chunks = state
+            .parts
+            .as_ref()
+            .is_some_and(|r| r.lock().unwrap().has_kind("twai"));
         if let Some(router) = &state.parts {
             let levels = m.bus.gpio_input();
             self.last_pin_levels = levels;
@@ -1203,6 +1428,7 @@ fn run_machine<S: esp_soc::Soc>(
             // Keep raw TX frames for the claiming part (patch 0010).
             m.bus.i2s_capture(true);
         }
+        runtime.twai_fast_chunks = router.lock().unwrap().has_kind("twai");
     }
     eprintln!(
         "[bridge] running {} (guest console follows)",
@@ -1328,7 +1554,13 @@ fn run_machine<S: esp_soc::Soc>(
                 }
                 stop
             }
-            None => m.run(2_000_000),
+            None => {
+                if runtime.twai_fast_chunks {
+                    m.run(10_000)
+                } else {
+                    m.run(2_000_000)
+                }
+            }
         };
         if let Some(limit) = cfg.speed_limit {
             let guest_elapsed = m.seconds() - guest_t0;
