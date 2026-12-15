@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave, SDIO function attach
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -412,6 +412,26 @@ deliberately, re-apply, and re-run the firmware checks below.
   pristine + 0001–0020 not re-verified from a fresh clone
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016/0017/0018/0019.
+
+- `0021-sdio-function-attach.patch` (3 files, +25/−0):
+  `BoardModel::sdio_devices` hands the board's SDIO functions
+  to the SD/MMC host at attach time, fresh after every reset
+  as `i2c_devices` are. The P4 wires them at the ESP-Hosted
+  slot-1 pins (CLK 18, CMD 19, D0-D3 14-17, replacing any
+  card there); the S3 routes them to the slot whose clock the
+  firmware puts on a pad, as its card socket does. DAT1 is
+  sampled with the device tick on both chips, not only after
+  a command, so a function asserting between commands raises
+  the slot's RINTSTS SDIO bit (and the P4 D1 pad level). The
+  bridge routes the sdio claim on both chips: it answers
+  identification and function 0 (CCCR/FBR/CIS) itself and
+  forwards CMD52/CMD53 to function 1 to the part. Tests:
+  esp32p4 71/71, esp32s3 173/173, esp-soc 625 pass (7 NAT
+  sandbox failures, known); clippy `-D warnings` clean
+  esp-soc/esp32p4/esp32s3. Verified applying byte-for-byte
+  onto the pre-change tree; pristine + 0001–0021 not
+  re-verified from a fresh clone (execution-risk approval
+  needed), same caveat as 0011/0013-0020.
 
 ## What is modelled, what is not
 

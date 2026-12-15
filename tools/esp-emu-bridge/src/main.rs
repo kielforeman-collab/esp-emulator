@@ -182,6 +182,15 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     fn touch(&mut self, x: u16, y: u16, down: bool) {
         self.touch.lock().unwrap().update(x, y, down);
     }
+    fn sdio_devices(&mut self) -> Vec<Box<dyn esp_periph::sdmmc::SdDevice>> {
+        // Patch 0021: the sdio claimant as a function on the slot
+        // whose clock the firmware routes (named slot 0).
+        self.channels
+            .as_ref()
+            .and_then(|c| c.sdio_device(0))
+            .into_iter()
+            .collect()
+    }
 }
 
 /// P4 board model: DSI frames from the esp32sim MIPI-DSI model
@@ -311,6 +320,15 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)
+    }
+    fn sdio_devices(&mut self) -> Vec<Box<dyn esp_periph::sdmmc::SdDevice>> {
+        // Patch 0021: the sdio claimant at the ESP-Hosted slot-1
+        // pins (CLK 18, CMD 19, D0-D3 14-17).
+        self.channels
+            .as_ref()
+            .and_then(|c| c.sdio_device(1))
+            .into_iter()
+            .collect()
     }
     fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
         if let Some(router) = &self.router {
@@ -946,10 +964,21 @@ impl PartRuntime {
                         "SdioHostTransfer from part {name} dropped: no SDIO slave controller model"
                     ),
                 ),
-                Some(Payload::SdioInterrupt(_)) => self.log_once(
-                    "sdio-int-gated",
-                    format!("SdioInterrupt from part {name} dropped: SDIO gated on this chip"),
-                ),
+                Some(Payload::SdioInterrupt(i)) => {
+                    // DAT1 from the sdio claimant (patch 0021).
+                    let routed = state
+                        .channels
+                        .as_ref()
+                        .is_some_and(|c| c.set_sdio_irq(idx, i.asserted));
+                    if !routed {
+                        self.log_once(
+                            "sdio-int-unclaimed",
+                            format!(
+                                "SdioInterrupt from part {name} without an SdioClaim dropped"
+                            ),
+                        );
+                    }
+                }
                 Some(other) => self.log_once(
                     "poll-unhandled",
                     format!("unhandled poll message from part {name} dropped: {other:?}"),

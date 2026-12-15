@@ -151,6 +151,401 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
     out
 }
 
+/// SDIO function adapter: the card shell (identification, CCCR/FBR/CIS
+/// of function 0) the bridge answers itself, with CMD52/CMD53 to
+/// function 1 forwarded to the claiming part as `SdioTransfer`
+/// BusRequests (proto PART_ABI.md). One function is advertised;
+/// function 0 never reaches the part, so a part models only its own
+/// register space. The part asserts DAT1 with an `SdioInterrupt`
+/// poll message, which main.rs lands in the shared flag here; the
+/// CCCR interrupt enables gate it as on a card.
+pub struct PartSdioDevice {
+    router: SharedRouter,
+    part: usize,
+    slot: u32,
+    irq: Arc<std::sync::atomic::AtomicBool>,
+    state: u8, // 0 inactive, 1 init, 2 standby, 3 command
+    ioe: u8,
+    ien: u8,
+    bus_ctrl: u8,
+    blksz: [u16; 2],
+    xfer: Option<SdioXfer>,
+}
+
+struct SdioXfer {
+    write: bool,
+    address: u32,
+    incrementing: bool,
+    block_mode: bool,
+    block_size: u32,
+    total: u32,
+    /// Write data accumulated until the phase ends; read data
+    /// fetched from the part whole at the first read.
+    data: Vec<u8>,
+    served: usize,
+    dispatched: bool,
+    /// Function 0: served by the bridge shell, not the part.
+    shell: bool,
+}
+
+const SDIO_OCR: u32 = 0x00ff_8000;
+const R5_CMD: u32 = 0x10 << 8;
+const R5_TRN: u32 = 0x20 << 8;
+const R5_FUNCTION: u32 = 0x02 << 8;
+const R5_RANGE: u32 = 0x01 << 8;
+const CIS_ADDR: u32 = 0x1000;
+/// CIS: CISTPL_MANFID (vendor 0x02d9, device 0x0001), CISTPL_END.
+const CIS: [u8; 11] = [0x20, 0x04, 0xd9, 0x02, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00];
+
+impl PartSdioDevice {
+    pub fn new(
+        router: SharedRouter,
+        part: usize,
+        slot: u32,
+        irq: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        PartSdioDevice {
+            router,
+            part,
+            slot,
+            irq,
+            state: 0,
+            ioe: 0,
+            ien: 0,
+            bus_ctrl: 0,
+            blksz: [512, 512],
+            xfer: None,
+        }
+    }
+
+    fn dispatch(&mut self, transfer: SdioTransfer) -> Option<BusReply> {
+        let req = BusRequest {
+            correlation_id: CORRELATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            op: Some(bus_request::Op::Sdio(transfer)),
+        };
+        let mut router = self.router.lock().unwrap();
+        let part = router.parts.get_mut(self.part)?;
+        match part.on_bus(&req) {
+            Ok(reply) => Some(reply),
+            Err(e) => {
+                eprintln!("[bridge] SDIO part failed answering transfer: {e}");
+                None
+            }
+        }
+    }
+
+    fn cccr_read(&self, addr: u32) -> u8 {
+        match addr {
+            0x00 => 0x22, // CCCR 2.00, SDIO 2.00
+            0x01 => 0x02, // SD 2.00
+            0x02 => self.ioe,
+            0x03 => if self.ioe & 2 != 0 { 2 } else { 0 }, // IOR: ready once enabled
+            0x04 => self.ien,
+            0x05 => {
+                if self.irq.load(std::sync::atomic::Ordering::SeqCst) {
+                    2
+                } else {
+                    0
+                }
+            }
+            0x07 => self.bus_ctrl,
+            0x08 => 0x17, // card capability, as the C6 slave reports
+            0x09..=0x0b => (CIS_ADDR >> (8 * (addr - 0x09))) as u8,
+            0x10 | 0x11 => (self.blksz[0] >> (8 * (addr - 0x10))) as u8,
+            0x13 => 0, // no high-speed mode offered
+            0x100 => 0x00, // FBR1: no standard interface code
+            0x109..=0x10b => (CIS_ADDR >> (8 * (addr - 0x109))) as u8,
+            0x110 | 0x111 => (self.blksz[1] >> (8 * (addr - 0x110))) as u8,
+            a if (CIS_ADDR..CIS_ADDR + CIS.len() as u32).contains(&a) => {
+                CIS[(a - CIS_ADDR) as usize]
+            }
+            _ => 0,
+        }
+    }
+
+    fn cccr_write(&mut self, addr: u32, v: u8) {
+        match addr {
+            0x02 => self.ioe = v & 2,
+            0x04 => self.ien = v & 3,
+            0x06 => {
+                if v & 0x08 != 0 {
+                    // I/O reset: back to inactive, CMD5 needed again.
+                    self.state = 0;
+                    self.ioe = 0;
+                    self.ien = 0;
+                    self.bus_ctrl &= 0x80;
+                    self.blksz = [512, 512];
+                    self.xfer = None;
+                } else if v & 7 == 1 {
+                    self.xfer = None; // abort function 1
+                }
+            }
+            0x07 => self.bus_ctrl = v & 0xe3,
+            0x10 => self.blksz[0] = (self.blksz[0] & 0xff00) | v as u16,
+            0x11 => self.blksz[0] = (self.blksz[0] & 0x00ff) | (v as u16) << 8,
+            0x110 => self.blksz[1] = (self.blksz[1] & 0xff00) | v as u16,
+            0x111 => self.blksz[1] = (self.blksz[1] & 0x00ff) | (v as u16) << 8,
+            _ => {}
+        }
+    }
+
+    fn cmd52(&mut self, arg: u32) -> Result<u32, esp_periph::sdmmc::SdCmdError> {
+        let write = arg >> 31 != 0;
+        let func = arg >> 28 & 7;
+        let raw = arg >> 27 & 1 != 0;
+        let addr = arg >> 9 & 0x1_ffff;
+        let data = arg as u8;
+        if func > 1 {
+            return Ok(R5_CMD | R5_FUNCTION);
+        }
+        if func == 0 {
+            let out = if write {
+                self.cccr_write(addr, data);
+                if raw {
+                    self.cccr_read(addr)
+                } else {
+                    data
+                }
+            } else {
+                self.cccr_read(addr)
+            };
+            return Ok(R5_CMD | out as u32);
+        }
+        let reply = self.dispatch(SdioTransfer {
+            slot: self.slot,
+            function: func,
+            address: addr,
+            extended: false,
+            write,
+            data: if write { vec![data] } else { Vec::new() },
+            read_len: 0,
+            block_mode: false,
+            block_size: 0,
+            incrementing: false,
+            read_after_write: raw,
+        });
+        match reply {
+            Some(r) if r.ack => Ok(R5_CMD | r.data.first().copied().unwrap_or(0xff) as u32),
+            // ack false is a device that did not respond (proto).
+            _ => Err(esp_periph::sdmmc::SdCmdError::NoResponse),
+        }
+    }
+
+    fn cmd53(&mut self, arg: u32) -> u32 {
+        let write = arg >> 31 != 0;
+        let func = arg >> 28 & 7;
+        let block = arg >> 27 & 1 != 0;
+        let incr = arg >> 26 & 1 != 0;
+        let addr = arg >> 9 & 0x1_ffff;
+        let count = arg & 0x1ff;
+        if func > 1 {
+            return R5_CMD | R5_FUNCTION;
+        }
+        let block_size = self.blksz[func as usize] as u32;
+        let total = if block {
+            count * block_size
+        } else if count == 0 {
+            512
+        } else {
+            count
+        };
+        if total == 0 {
+            return R5_CMD | R5_RANGE;
+        }
+        self.xfer = Some(SdioXfer {
+            write,
+            address: addr,
+            incrementing: incr,
+            block_mode: block,
+            block_size,
+            total,
+            data: Vec::new(),
+            served: 0,
+            dispatched: false,
+            shell: func == 0,
+        });
+        R5_TRN
+    }
+}
+
+impl esp_periph::sdmmc::SdDevice for PartSdioDevice {
+    fn command(
+        &mut self,
+        _now: u64,
+        cmd: u8,
+        arg: u32,
+    ) -> Result<esp_periph::sdmmc::SdResponse, esp_periph::sdmmc::SdCmdError> {
+        use esp_periph::sdmmc::{SdCmdError, SdResponse};
+        match (cmd, self.state) {
+            (0, _) => {
+                self.state = 0;
+                self.xfer = None;
+                Err(SdCmdError::NoResponse)
+            }
+            (5, 0 | 1) => {
+                if arg & SDIO_OCR != 0 {
+                    self.state = 1;
+                }
+                // R4: ready, one I/O function, OCR.
+                Ok(SdResponse::Short(1 << 31 | 1 << 28 | SDIO_OCR))
+            }
+            (3, 1 | 2) => {
+                self.state = 2;
+                Ok(SdResponse::Short(1 << 16)) // RCA 1
+            }
+            (7, 2 | 3) => {
+                if arg >> 16 == 1 {
+                    let was = self.state;
+                    self.state = 3;
+                    Ok(SdResponse::Short(if was == 2 { 3 << 9 } else { 4 << 9 } | 1 << 8))
+                } else {
+                    self.state = 2;
+                    Err(SdCmdError::NoResponse)
+                }
+            }
+            (52, 3) => self.cmd52(arg).map(SdResponse::Short),
+            (53, 3) => Ok(SdResponse::Short(self.cmd53(arg))),
+            _ => Err(SdCmdError::NoResponse),
+        }
+    }
+
+    fn read_data(
+        &mut self,
+        _now: u64,
+        buf: &mut [u8],
+    ) -> Result<(), esp_periph::sdmmc::SdDataError> {
+        use esp_periph::sdmmc::SdDataError;
+        let Some(x) = &self.xfer else {
+            return Err(SdDataError::Timeout);
+        };
+        if x.write {
+            return Err(SdDataError::Timeout);
+        }
+        if !x.dispatched && !x.shell {
+            let (addr, total, incr, block, bsz) = (
+                x.address,
+                x.total,
+                x.incrementing,
+                x.block_mode,
+                x.block_size,
+            );
+            let reply = self.dispatch(SdioTransfer {
+                slot: self.slot,
+                function: 1,
+                address: addr,
+                extended: true,
+                write: false,
+                data: Vec::new(),
+                read_len: total,
+                block_mode: block,
+                block_size: bsz,
+                incrementing: incr,
+                read_after_write: false,
+            });
+            let x = self.xfer.as_mut().unwrap();
+            x.dispatched = true;
+            match reply {
+                Some(r) if r.ack => {
+                    x.data = r.data;
+                    x.data.resize(total as usize, 0xff);
+                    x.data.truncate(total as usize);
+                }
+                _ => return Err(SdDataError::Timeout),
+            }
+        }
+        // Function 0 is served from the shell byte by byte; the
+        // part's reply was fetched whole above.
+        let (shell, addr, incr, served) = {
+            let x = self.xfer.as_ref().unwrap();
+            (x.shell, x.address, x.incrementing, x.served)
+        };
+        if shell {
+            for (i, b) in buf.iter_mut().enumerate() {
+                let a = if incr {
+                    addr + (served + i) as u32
+                } else {
+                    addr
+                };
+                *b = self.cccr_read(a);
+            }
+        } else {
+            let x = self.xfer.as_ref().unwrap();
+            for (i, b) in buf.iter_mut().enumerate() {
+                *b = x.data.get(served + i).copied().unwrap_or(0xff);
+            }
+        }
+        let x = self.xfer.as_mut().unwrap();
+        x.served += buf.len();
+        if x.served >= x.total as usize {
+            self.xfer = None;
+        }
+        Ok(())
+    }
+
+    fn write_data(
+        &mut self,
+        _now: u64,
+        data: &[u8],
+    ) -> Result<(), esp_periph::sdmmc::SdDataError> {
+        use esp_periph::sdmmc::SdDataError;
+        let Some(x) = &mut self.xfer else {
+            return Err(SdDataError::NoCrcStatus);
+        };
+        if !x.write {
+            return Err(SdDataError::NoCrcStatus);
+        }
+        x.data.extend_from_slice(data);
+        if (x.data.len() as u32) < x.total {
+            return Ok(());
+        }
+        let x = self.xfer.take().unwrap();
+        if x.shell {
+            // Function 0: land the bytes in the shell.
+            for (i, b) in x.data.iter().enumerate() {
+                let a = if x.incrementing {
+                    x.address + i as u32
+                } else {
+                    x.address
+                };
+                self.cccr_write(a, *b);
+            }
+            return Ok(());
+        }
+        let reply = self.dispatch(SdioTransfer {
+            slot: self.slot,
+            function: 1,
+            address: x.address,
+            extended: true,
+            write: true,
+            data: x.data,
+            read_len: 0,
+            block_mode: x.block_mode,
+            block_size: x.block_size,
+            incrementing: x.incrementing,
+            read_after_write: false,
+        });
+        match reply {
+            Some(r) if r.ack => Ok(()),
+            // The response already went out; a part that does not
+            // ack the data phase is a missing CRC status.
+            _ => Err(SdDataError::NoCrcStatus),
+        }
+    }
+
+    fn bus_width(&self) -> Option<u8> {
+        Some(if self.bus_ctrl & 3 == 2 { 4 } else { 1 })
+    }
+    fn interrupt(&self) -> bool {
+        self.ien & 3 == 3 && self.irq.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn io(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &str {
+        "part-sdio"
+    }
+}
+
 /// Slice 2 + 3 channel routing between esp32sim board callbacks
 /// and the claim router.
 ///
@@ -190,11 +585,14 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 ///   SpiMasterResult answers. Half-duplex slave (spi_slave_hd)
 ///   selects nothing.
 /// - Both chips gated, with the evidence logged at board load
-///   (`gate_reason`): CSI on S3 (no CSI host there), SDIO device
-///   (no SocBus attach for an SDIO
-///   function; the SDMMC model answers SD cards, CMD52/53 are
-///   not offered to a part), SDIO host (no SDIO slave
-///   controller model).
+///   (`gate_reason`): CSI on S3 (no CSI host there), SDIO host
+///   (no SDIO slave controller model).
+/// - SDIO device routes on both chips (patch 0021:
+///   `BoardModel::sdio_devices`; P4 at the ESP-Hosted slot-1
+///   pins, S3 on the slot whose clock the firmware routes).
+///   The bridge answers identification and function 0
+///   (CCCR/FBR/CIS) itself; CMD52/CMD53 to function 1 go to
+///   the part as SdioTransfer, its SdioInterrupt drives DAT1.
 /// - EN and Time are bridge-level on both chips (no esp32sim
 ///   callback): EnDrive holds the guest, EnLevel broadcasts,
 ///   release reboots as from power-on; TimeGrant bounds how
@@ -326,7 +724,6 @@ pub mod channels {
             "csi" if chip != "esp32p4" => {
                 Some("this chip has no MIPI CSI host (the P4 host model is patch 0016)")
             }
-            "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
             "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
             _ => None,
         }
@@ -349,6 +746,8 @@ pub mod channels {
         /// The CSI claimant's assembled frames, likewise.
         csi_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
         csi_pieces: Vec<u8>,
+        /// DAT1 as the SDIO part last asserted it (SdioInterrupt).
+        sdio_irq: Arc<std::sync::atomic::AtomicBool>,
     }
 
     /// Shared channel state the board models call into. One per
@@ -603,6 +1002,38 @@ pub mod channels {
         pub fn csi_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
             self.inner.lock().unwrap().csi_frames.pop_front()
         }
+
+        /// The SDIO function device for the board's sdio claimant
+        /// (exclusive), fresh per guest reset; `slot` is the host
+        /// slot it sits on, named in each SdioTransfer.
+        pub fn sdio_device(
+            &self,
+            slot: u32,
+        ) -> Option<Box<dyn esp_periph::sdmmc::SdDevice>> {
+            let idx = self.router.lock().unwrap().parts_with("sdio").into_iter().next()?;
+            let irq = self.inner.lock().unwrap().sdio_irq.clone();
+            Some(Box::new(PartSdioDevice::new(
+                self.router.clone(),
+                idx,
+                slot,
+                irq,
+            )))
+        }
+
+        /// An SdioInterrupt poll message from the sdio claimant:
+        /// DAT1 asserted or released. Returns false when the part
+        /// holds no SdioClaim.
+        pub fn set_sdio_irq(&self, part: usize, asserted: bool) -> bool {
+            let holds = self.router.lock().unwrap().parts_with("sdio").contains(&part);
+            if holds {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .sdio_irq
+                    .store(asserted, std::sync::atomic::Ordering::SeqCst);
+            }
+            holds
+        }
     }
 
     #[cfg(test)]
@@ -635,16 +1066,15 @@ pub mod channels {
             // Routed on both chips after patches 0010 + 0015 (TWAI)
             // + 0017 (USB host queue, port 0).
             for kind in [
-                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host", "spi-master",
+                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host", "spi-master", "sdio",
             ] {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
-            // Gated on both, reason named.
-            for kind in ["sdio", "sdio-host"] {
-                assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
-                assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
-            }
+            // Gated on both, reason named: the SDIO slave
+            // controller has no model yet.
+            assert!(gate_reason("esp32s3", "sdio-host").is_some());
+            assert!(gate_reason("esp32p4", "sdio-host").is_some());
             // CSI routes on the P4 (patch 0016 host model), gated on S3.
             assert_eq!(gate_reason("esp32p4", "csi"), None);
             assert!(gate_reason("esp32s3", "csi").is_some());
