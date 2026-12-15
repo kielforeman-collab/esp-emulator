@@ -1,0 +1,58 @@
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -1016,7 +1016,7 @@
+         // board time first, its input edges after the peripherals (as the S3 bus does)
+         let edges = self.board.uses_gpio_edges();
+         if edges { self.board.advance_to(self.cycles); }
+-        self.periph.tick(cycles as u64);
++        self.irq_dirty |= self.periph.tick(cycles as u64);
+         if self.uart_busy { self.pace_uart_input(cycles); }
+         if self.uart_pins {
+             let routes = [self.periph.uart_route(0), self.periph.uart_route(1)];
+@@ -1706,6 +1706,31 @@
+         assert_eq!(b.tick_pending, 0);
+     }
+ 
++    /// A systimer period that elapses while no register is written (both cores
++    /// in `wait_for_intr`, the FreeRTOS idle task) must still mark the lines
++    /// dirty, every period: `devices` used to drop `Dispatch::tick`'s
++    /// source-changed flag, so the tick was presented once — while the guest
++    /// was still writing registers — and never again, and `vTaskDelay` in a
++    /// fresh IDF build slept forever. Programmed as IDF programs the tick:
++    /// target 0 periodic on unit 1, 16000 counts (1 ms at 16 MHz).
++    #[test]
++    fn systimer_period_marks_irq_dirty_without_register_writes() {
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        let st = 0x500e_2000;
++        b.write32(st, 0xfd80_0002).unwrap();          // CONF: units + targets 0/1 work, stall enables
++        b.write32(st + 0x34, 0xc000_3e80).unwrap();   // TARGET0_CONF: unit 1, periodic, 16000
++        b.write32(st + 0x50, 1).unwrap();             // COMP0_LOAD
++        b.write32(st + 0x64, 1).unwrap();             // INT_ENA target 0
++        for period in 1..=3 {
++            b.irq_dirty = false;                      // the machine presented the lines
++            assert_eq!(b.tick(400_000), 1, "period {period}: tick reports the moved line");
++            assert!(b.irq_dirty, "period {period}");
++            assert_eq!(b.periph.systimer.st.int_raw & 1, 1, "period {period} fired");
++            b.write32(st + 0x6c, 1).unwrap();         // INT_CLR, as the tick ISR does
++            assert_eq!(b.periph.systimer.st.int_raw & 1, 0);
++        }
++    }
++
+     /// M2: a multi-LLI DW-GDMA chain lands every block (in order) before
+     /// DMA_TFR_DONE, a cyclic chain is stopped by the block guard, and the
+     /// frame buffer the board hands back is pooled for the next scanout.
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -912,8 +912,10 @@
+     /// Emulated time in nanoseconds since power-on, from the device clock.
+     pub fn now_ns(&self) -> u64 { ((self.cycle_base + self.clock.cycles()) as u128 * 1_000_000_000 / CPU_HZ as u128) as u64 }
+ 
+-    /// Advance every clocked device by `cycles` CPU cycles.
+-    pub fn tick(&mut self, cycles: u64) { Dispatch::tick(self, cycles); }
++    /// Advance every clocked device by `cycles` CPU cycles. True when a device
++    /// interrupt source changed: the caller must present the lines again, or a
++    /// timer that fires while both cores sleep is never delivered.
++    pub fn tick(&mut self, cycles: u64) -> bool { Dispatch::tick(self, cycles) }
+     /// CPU cycles until the earliest device deadline, `u32::MAX` when nothing is armed.
+     pub fn cycles_until_timer(&self) -> u32 { Dispatch::cycles_until_deadline(self) }
+     pub fn source_status(&self) -> [u32; 4] { Dispatch::source_status(self) }

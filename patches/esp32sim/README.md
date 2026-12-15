@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -198,6 +198,21 @@ deliberately, re-apply, and re-run the firmware checks below.
   Diffed against pristine + 0001-0011 (fetched from main; the local
   0007 copy was stale) and verified applying there byte-for-byte
   (2026-12-14); esp32p4 56/56 lib tests on that stack.
+
+- `0013-esp32p4-tick-irq-dirty.patch` (2 files, +30/-3): device
+  tick interrupt delivery (`docs/core-speed-systimer-tick-report.md`).
+  `Peripherals::tick` dropped `Dispatch::tick`'s source-changed flag
+  and `SocBus::devices` never marked the interrupt lines dirty, so a
+  systimer period elapsing while both cores slept in
+  `wait_for_intr` was never presented: the FreeRTOS tick fired once
+  (while the guest was still writing registers) and `vTaskDelay`
+  slept forever in fresh IDF builds. The flag now propagates, as
+  the S3 and C6 buses already did. Regression test programs the
+  tick as IDF does (target 0 periodic on unit 1, 16000 counts) and
+  asserts every period marks the lines dirty with no register
+  writes; esp32p4 57/57 lib tests, clippy `-D warnings` clean.
+  Live: IDF `ethernet/basic` (esp_eth + LAN87xx) now completes PHY
+  reset, link up, DHCP lease 10.0.2.15 (2026-12-14).
 
 ## What is modelled, what is not
 

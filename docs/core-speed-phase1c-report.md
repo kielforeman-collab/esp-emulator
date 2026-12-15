@@ -142,7 +142,10 @@ esp32sim `09d6678` + 0001–0011, plus bridge wiring:
   behind its AP model): ~2–4 h, separate from EMAC.
 - muse/AGC firmware IP proof on the panel: gated on the fresh
   AGC build reaching Ethernet bring-up (see live evidence).
-- FreeRTOS systimer tick one-shot stall in fresh IDF v5.5.5
-  builds (ethernet/basic, fresh AGC): diagnose + fix ~2–4 h;
-  unblocks driver-level esp_eth DHCP proof and panel IP proof.
-  Pre-existing, not EMAC-caused (reproduces with `--net none`).
+- ~~FreeRTOS systimer tick one-shot stall in fresh IDF v5.5.5
+  builds~~: fixed by patch 0013
+  (`docs/core-speed-systimer-tick-report.md`) — the P4 bus dropped
+  the device-tick source-changed flag, so ticks elapsing during
+  `wait_for_intr` were never presented. Driver-level esp_eth DHCP
+  proof done (lease 10.0.2.15); panel IP proof still gated on a
+  separate fresh-AGC busy-poll stall after modbus UART init.
