@@ -55,7 +55,7 @@ pub use proto::{
 pub use proto::{CanFrame, TwaiBus, TwaiClaim, TwaiRx, TwaiTx};
 pub use proto::{UsbHostClaim, UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
 pub use proto::{SpiMasterClaim, SpiMasterResult, SpiMasterTransfer};
-pub use proto::{SdioClaim, SdioInterrupt, SdioTransfer};
+pub use proto::{SdioClaim, SdioHostClaim, SdioHostResult, SdioHostTransfer, SdioInterrupt, SdioTransfer};
 
 /// What a part's `lib.rs` needs.
 pub mod prelude {
@@ -68,8 +68,8 @@ pub mod prelude {
     pub use crate::proto::{CanFrame, TwaiBus};
     pub use crate::proto::{SpiMasterResult, SpiMasterTransfer};
     pub use crate::proto::{UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
-    pub use crate::proto::SdioTransfer;
-    pub use crate::{can_bus, can_send, sdio, sdio_interrupt, spi_master, spi_master_transfer, usb_host, usb_transfer, Payload};
+    pub use crate::proto::{SdioHostResult, SdioHostTransfer, SdioTransfer};
+    pub use crate::{can_bus, can_send, sdio, sdio_host, sdio_host_transfer, sdio_interrupt, spi_master, spi_master_transfer, usb_host, usb_transfer, Payload};
     pub use crate::{
         analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, lcd, play, reads_edges,
         reads_pwm, samples, serial, set_value, transmit, watches, wave, Device, State,
@@ -164,6 +164,20 @@ pub fn sdio() -> Claim {
 /// enables gate it as on a card.
 pub fn sdio_interrupt(asserted: bool, at_ns: u64) -> EmulatorMessage {
     EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::SdioInterrupt(SdioInterrupt { asserted })) }
+}
+
+/// The claim to be the SDIO host of the chip as its slave
+/// function: the firmware drives the chip's SDIO slave
+/// controller and the part runs each CMD52/CMD53
+/// ([`sdio_host_transfer`], answered at
+/// [`Device::on_sdio_host_result`]; DAT1 arrives at
+/// [`Device::on_sdio_interrupt`]). Identification is the
+/// emulator's, before the first command; no pads are named,
+/// the slave pads are fixed. One per board, and gated on a
+/// chip with no SDIO slave controller (ESP32-P4), said at
+/// board load. Its buffer must hold the largest CMD53 read.
+pub fn sdio_host() -> Claim {
+    Claim { what: Some(claim::What::SdioHost(SdioHostClaim {})) }
 }
 
 /// The claim to put a voltage on analog pad `pin`: the emulator refuses a pad
@@ -331,6 +345,18 @@ pub trait Device: Default {
     /// chip-select rise (`at_ns`): `selected` false when no slave
     /// was on the claimed pad.
     fn on_spi_result(&mut self, _result: &SpiMasterResult, _at_ns: u64) {}
+
+    /// How a [`sdio_host_transfer`] ended, quoting its id:
+    /// `responded` false when EN was low, the chip reset with
+    /// the command scheduled, or the card did not answer;
+    /// `data` is the CMD52 response byte, the CMD53 read's
+    /// bytes, or empty for a CMD53 write.
+    fn on_sdio_host_result(&mut self, _result: &SdioHostResult, _at_ns: u64) {}
+
+    /// DAT1 from the chip's SDIO slave ([`sdio_host`]): the
+    /// level as the claim is accepted, then every change, in
+    /// order. The CCCR interrupt enables gate it as on a card.
+    fn on_sdio_interrupt(&mut self, _asserted: bool, _at_ns: u64) {}
 
     /// A frame the chip's controller put on the CAN bus the part claimed,
     /// whole, at the end of its EOF (`at_ns`). The part answers, if it does,
@@ -560,6 +586,18 @@ pub fn can_send(frame: CanFrame, at_ns: u64) -> EmulatorMessage {
 /// serialise in the order sent. Needs the [`spi_master`] claim.
 pub fn spi_master_transfer(transfer: SpiMasterTransfer, at_ns: u64) -> EmulatorMessage {
     EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::SpiMasterTransfer(transfer)) }
+}
+
+/// One SDIO command the part runs as host of the chip's slave
+/// ([`sdio_host`]), started at `at_ns`, as [`Device::poll`]
+/// returns it. Answered at [`Device::on_sdio_host_result`]
+/// quoting `transfer.id`; commands run in the order sent.
+/// `transfer.transfer` is the CMD52 (`extended` false) or
+/// CMD53: function, 17-bit address, write data or `read_len`,
+/// block mode and size, incrementing. The packet FIFO is
+/// function 1 at `0x1f800 - len` for a packet of `len` bytes.
+pub fn sdio_host_transfer(transfer: SdioHostTransfer, at_ns: u64) -> EmulatorMessage {
+    EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::SdioHostTransfer(transfer)) }
 }
 
 pub fn usb_transfer(transfer: UsbTransfer, at_ns: u64) -> EmulatorMessage {
@@ -1198,6 +1236,8 @@ impl<D: Device, const N: usize> Part<D, N> {
             Some(Payload::UsbLink(link)) => self.device.on_usb_link(&link, msg.sim_time_ns),
             Some(Payload::UsbResult(result)) => self.device.on_usb_result(&result, msg.sim_time_ns),
             Some(Payload::SpiMasterResult(result)) => self.device.on_spi_result(&result, msg.sim_time_ns),
+            Some(Payload::SdioHostResult(result)) => self.device.on_sdio_host_result(&result, msg.sim_time_ns),
+            Some(Payload::SdioInterrupt(i)) => self.device.on_sdio_interrupt(i.asserted, msg.sim_time_ns),
             Some(Payload::TwaiBus(bus)) => self.device.on_can_bus(&bus),
             Some(Payload::TwaiTx(tx)) => {
                 if let Some(frame) = tx.frame.as_ref() {

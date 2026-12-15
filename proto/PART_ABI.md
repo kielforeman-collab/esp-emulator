@@ -931,15 +931,21 @@ when it is larger than the buffer.
 
 ## What a part cannot claim yet
 
-An SDIO bus as the host of the chip's SDIO slave (`SdioHostClaim`): the
-commands and their results have no route to a part, and both hosts refuse a
-part that claims it. A page joins two chips' SDIO with
-`www/sdio-bridge.js`; any other consumer attaches over `--cosim-tcp`.
-
 The device side (`SdioClaim`) routes in the command-line host: the bridge
 answers identification (CMD5/CMD3/CMD7) and function 0 (CCCR/FBR/CIS)
 itself and forwards CMD52/CMD53 to function 1 as `SdioTransfer`; the part
 asserts DAT1 with `SdioInterrupt`. One function is advertised.
+
+The host side (`SdioHostClaim`) routes on the ESP32-S3, whose
+HINF/SLCHOST/SLC slave controller the bridge drives from the part's
+`SdioHostTransfer` commands (identification is the model's, before the
+first command; every command is answered with `SdioHostResult`, and DAT1
+arrives as `SdioInterrupt`, the level first as the claim is accepted). It
+is gated on the ESP32-P4, which has no SDIO slave controller (SDMMC host
+only), as CSI is gated on the S3; the gate is said at board load and
+commands there answer `responded=false`. A page joins two chips' SDIO
+with `www/sdio-bridge.js`; any other consumer attaches over
+`--cosim-tcp`.
 
 The clock (`TimeClaim`): a part is called by its host and has no `TimeWaiting`
 handed to it, so both hosts refuse a part that claims it. A simulator that

@@ -669,6 +669,18 @@ impl Router {
         })
     }
 
+    /// The SDIO-host claim on the board: the part index, if any.
+    /// One consumer per chip (proto SdioHostClaim); the router
+    /// refuses a second at load.
+    pub fn sdio_host_claim(&self) -> Option<usize> {
+        self.parts.iter().enumerate().find_map(|(i, p)| {
+            p.claims.iter().find_map(|c| match &c.what {
+                Some(claim::What::SdioHost(_)) => Some(i),
+                _ => None,
+            })
+        })
+    }
+
     /// Every SPI-master claim on the board: (part index, claim).
     /// One per part (proto SpiMasterClaim: a transfer names no pad).
     pub fn spi_master_claims(&self) -> Vec<(usize, SpiMasterClaim)> {
@@ -1424,6 +1436,19 @@ mod tests {
             .add(Part::load("card2", &sdio, &PartConfig::default()).unwrap())
             .unwrap_err();
         assert!(err.contains("SDIO device"), "{err}");
+
+        let sdio_host = wat_part_claims(vec![Claim {
+            what: Some(claim::What::SdioHost(SdioHostClaim {})),
+        }]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("host", &sdio_host, &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.sdio_host_claim(), Some(0));
+        let err = router
+            .add(Part::load("host2", &sdio_host, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("SDIO host"), "{err}");
 
         // Several TimeClaim holders are the design.
         let time = wat_part_claims(vec![Claim {

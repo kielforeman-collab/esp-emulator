@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave, SDIO function attach
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave, SDIO function attach, SDIO slave controller
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -432,6 +432,34 @@ deliberately, re-apply, and re-run the firmware checks below.
   onto the pre-change tree; pristine + 0001–0021 not
   re-verified from a fresh clone (execution-risk approval
   needed), same caveat as 0011/0013-0020.
+
+- `0022-sdio-slave-controller.patch` (10 files, +968/−711):
+  the SDIO slave (HINF/SLC/SLCHOST) model moves from
+  `esp32c6/src/sdio.rs` to shared `esp-periph/src/sdio_slave.rs`
+  (the C6 keeps its bus glue and re-exports it) and mounts on
+  the ESP32-S3 at HINF 0x6000B000 / SLCHOST 0x60015000 / SLC
+  0x60018000 (IDF v5.5.5 reg_base.h:19,26,29) with SLC0 on
+  interrupt source 11 (interrupts.h:30). `esp-soc` gains
+  `SdioHostTransfer` and the `SocBus::sdio_slave_transfer` /
+  `sdio_slave_interrupt` hooks (default: no controller — the
+  ESP32-P4 has no SDIO slave, SDMMC host only); the S3 runs
+  identification (CMD5/CMD3/CMD7) when the card is not
+  selected, then CMD52, or CMD53 chunked to what a command
+  carries (512 B byte-mode, 511 blocks), FIFO chunks addressed
+  at `FIFO_END - remaining`. IDF's `sdio_slave` driver does
+  not support the S3 (no `SOC_SDIO_SLAVE_SUPPORTED`, no
+  `sdio_slave_ll.h`), so the register layout is the shared
+  model's, labelled in the code. Tests: esp-periph 173/173,
+  esp32c6 68/68, esp32s3 174/174 (new bus test drives the
+  slave from both ends: firmware register sequence, CMD52
+  CCCR/CONF_W, CMD53 FIFO packet in, DAT1, echo out, INT_CLR),
+  esp32p4 71/71, esp-soc 625 pass (7 NAT sandbox failures,
+  known); clippy `-D warnings` clean
+  esp-periph/esp-soc/esp32c6/esp32s3/esp32p4. Verified
+  applying byte-for-byte onto the pre-change tree (10 files
+  cmp-identical, 1 deletion); pristine + 0001–0022 not
+  re-verified from a fresh clone (execution-risk approval
+  needed), same caveat as 0011/0013-0021.
 
 ## What is modelled, what is not
 

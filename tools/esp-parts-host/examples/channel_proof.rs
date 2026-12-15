@@ -16,7 +16,11 @@
 //! the phase 1b report). SDIO: the sdio_function part answering
 //! CMD52/CMD53 as the bridge's card shell forwards them (patch
 //! 0021; the firmware-level exchange through the SDMMC host is
-//! the bridge run in the phase 1b report).
+//! the bridge run in the phase 1b report). SDIO host: the
+//! sdio_host part identifying the chip's slave, sending a FIFO
+//! packet and reading the echo on DAT1 (patch 0022; the
+//! slave-model exchange is the esp32s3 bus test, the S3 having
+//! no Xtensa toolchain or IDF sdio_slave driver here).
 //! Firmware-level proof needs an S3 toolchain this VM lacks
 //! (no Xtensa GCC; IDF here is RISC-V only), so this is the
 //! real-part evidence beside the bridge unit tests, the P4
@@ -563,6 +567,71 @@ fn main() {
         .expect("cmd53 read");
     assert_eq!(reply.data, data, "scratch echo");
     println!("SDIO sdio_function (part side): CMD52 id=S, CMD53 64 B echo ok");
+
+    // SDIO host part side: sdio_host on sdio-host board. Drive
+    // its CMD52/CMD53 sequence as the bridge + slave model
+    // answer it: CCCR, IOE/IOR/IEN, CONF_W scratch, FIFO packet
+    // out, DAT1, INT_RAW/PKT_LEN, echo packet back, INT_CLR.
+    let mut router = load(&examples, "sdio-host");
+    assert_eq!(router.sdio_host_claim(), Some(0));
+    let mut packet: Vec<u8> = Vec::new();
+    let mut commands = 0;
+    for _ in 0..32 {
+        let transfers: Vec<SdioHostTransfer> = poll_payloads(&mut router, 0)
+            .into_iter()
+            .filter_map(|(_, p)| match p {
+                emulator_message::Payload::SdioHostTransfer(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        if transfers.is_empty() {
+            break;
+        }
+        for t in transfers {
+            commands += 1;
+            let x = t.transfer.clone().unwrap();
+            let data = match (x.function, x.address, x.extended, x.write) {
+                (0, 0x00, false, false) => vec![0x32], // CCCR
+                (0, 0x03, false, false) => vec![0x02], // IOR1
+                (1, 0x6c, false, _) => vec![0x5a],     // CONF_W0
+                (1, _, true, true) => {
+                    packet = x.data.clone();
+                    Vec::new()
+                }
+                (1, 0x50, true, false) => {
+                    let mut regs = vec![0u8; 20];
+                    regs[0..4].copy_from_slice(&((1u32 << 23) | 1).to_le_bytes());
+                    regs[16..20].copy_from_slice(&(packet.len() as u32).to_le_bytes());
+                    regs
+                }
+                (1, _, true, false) => packet.clone(), // echo
+                _ => vec![0],
+            };
+            router.parts[0].on_message(&EmulatorMessage {
+                sim_time_ns: 0,
+                payload: Some(emulator_message::Payload::SdioHostResult(SdioHostResult {
+                    id: t.id,
+                    responded: true,
+                    data,
+                })),
+            });
+            if x.extended && x.write {
+                // The firmware echoes and raises DAT1.
+                router.parts[0].on_message(&EmulatorMessage {
+                    sim_time_ns: 0,
+                    payload: Some(emulator_message::Payload::SdioInterrupt(SdioInterrupt {
+                        asserted: true,
+                    })),
+                });
+            }
+        }
+    }
+    assert_eq!(packet, b"hello from the sdio_host part!!!");
+    let state = router.parts[0].state().expect("sdio_host state");
+    println!(
+        "SDIO host sdio_host (part side): {commands} commands, DAT1 echo ok, state {:?}",
+        state.values
+    );
 
     println!("channel_proof: all channels PASS");
 }
