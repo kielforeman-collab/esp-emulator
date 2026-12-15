@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -263,6 +263,41 @@ deliberately, re-apply, and re-run the firmware checks below.
   from a fresh clone (a new clone tripped the
   execution-risk check and was abandoned untouched), same
   caveat as 0011/0013/0014.
+
+- `0016-esp32p4-mipi-csi-host.patch` (7 files, +332/−4): P4
+  MIPI-CSI host + bridge model (`esp32p4/src/csi.rs`, new;
+  host 0x5009F000, bridge +0x800, IRQ sources CSI_BRIDGE 85 /
+  CSI_HOST 87; offsets/bits from IDF v5.5.5
+  mipi_csi_{host,bridge}_struct.h and the mipi_csi_*_ll.h
+  headers). PHY power/reset state with stop-state readback,
+  active lanes (n_lanes = lanes−1), bridge enable/geometry/
+  byte-endian, bridge int raw/clr/ena (dma_cfg_has_updated
+  raised per delivered frame; host fatal groups never raise).
+  Board hooks in esp-soc (`BoardModel::csi_frame`,
+  `SocBus::csi_capturing`, defaulted); the DW-GDMA pump
+  completes a shadow-register transfer sourced at the bridge
+  window (0x50104000) only with a sensor frame in hand
+  (1 ms retry cadence while none), writing it verbatim
+  (16-bit byte-swap when programmed) to the guest buffer.
+  Not modelled, labelled in the header: D-PHY signalling/
+  ULPS/deskew, CSI-2 packet framing (ECC/CRC neither
+  generated nor checked), virtual channels, scrambling, ISP
+  colour management, line flow control (frames move whole).
+  Tests: esp32p4 63/63 (4 new: HAL bring-up capturing on two
+  lanes, bridge interrupt, byte-swap/lanes, bus-level shadow
+  transfer waits for and lands a frame); clippy `-D warnings`
+  clean esp32p4 + esp-soc. Live 2026-12-14: P4
+  `test_apps/camera_part` firmware (IDF v5.5.5, stock
+  esp_driver_cam CSI, 320x240 RAW8 two lanes; CSI-only
+  variant — DVP phases dropped, one DVP config field removed
+  for IDF v5.5.5) against the real ov5647.wasm part through
+  the bridge on examples/boards/camera-p4: `OV5647:
+  id=5647`, 3 frames `size=76800 bars ok`, `CAMERA_PART
+  PASSED` (DVP claim on that board still gated on P4).
+  Verified applying byte-for-byte onto the pre-change tree;
+  pristine + 0001–0016 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat as
+  0011/0013/0014/0015.
 
 ## What is modelled, what is not
 

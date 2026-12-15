@@ -360,7 +360,7 @@ parts load unchanged. panel_common is a library, no wasm.
 | ntc_thermistor | analog | analog/thermistor | routed S3; gated P4 |
 | obd2 | twai | obd2 | routed both chips (patch 0015) |
 | ov2640 | i2c, dvp | camera, camera-p4 | dvp routed S3; gated P4 |
-| ov5647 | i2c, csi | camera-p4 | csi gated (no CSI host model) |
+| ov5647 | i2c, csi | camera-p4 | csi routed P4 (patch 0016); gated S3 |
 | potentiometer | analog | analog | routed S3; gated P4 |
 | pushbutton | gpio | button, oled | routed |
 | rgb_panel | lcd, gpio | crowpanel | routed |
@@ -564,6 +564,97 @@ the RX buffer; the P4 has the same test on TWAI1.
   x64 files, which do not touch the TWAI files), same
   caveat shape as 0011/0013/0014.
 
+## Slice 3 remainder — MIPI CSI host (patch 0016, 2026-12-14)
+
+The gated CSI claim now routes on the P4; ov5647 is the
+28th fully routed part. Recount exact: 29 wasm parts
+(panel_common is a library), 28 fully routed on their
+board's chip; the remaining partials are P4-specific gates
+on boards whose chip is the S3 (analog, I2S RX, DVP), plus
+USB-host/SPI-master/SDIO/SDIO-host claim kinds no example
+part claims.
+
+### esp32sim patch 0016
+
+`0016-esp32p4-mipi-csi-host.patch` (7 files, +332/−4): P4
+CSI host + bridge (`esp32p4/src/csi.rs`, new; host
+0x5009F000, bridge +0x800, IRQ sources 85/87; IDF v5.5.5
+mipi_csi_{host,bridge}_struct.h, mipi_csi_*_ll.h). PHY
+power/reset with stop-state readback, lanes (n_lanes =
+lanes−1), bridge enable/geometry/byte-endian, bridge
+interrupt raw/clr/ena. esp-soc hooks
+`BoardModel::csi_frame` / `SocBus::csi_capturing`
+(defaulted). DW-GDMA: a shadow transfer sourced at the
+bridge window (0x50104000) completes only with a sensor
+frame in hand (1 ms retry), landing it verbatim
+(byte-swapped per word when programmed). Honest stubs,
+labelled in the header: D-PHY signalling/ULPS/deskew,
+CSI-2 packet framing (ECC/CRC neither generated nor
+checked, host fatal interrupts never raise), virtual
+channels, scrambling, ISP colour management, line-level
+flow control — frames move whole, paced by the sensor.
+
+### Bridge
+
+- `gate_reason`: `csi` routes on esp32p4, gated on esp32s3
+  (no CSI host there). Remaining gates: USB-host/
+  SPI-master/SDIO/SDIO-host both chips; P4 analog/I2S-RX/DVP.
+- CamFrame assembly is per claim kind: DVP frames queue for
+  `camera_frame`, CSI frames for `csi_frame` (both boards'
+  BoardModel impls); `CsiFormat` (capturing, lanes, session)
+  goes to the claimant on change, mirroring DvpFormat.
+- Found and fixed en route: the format-notify blocks bound
+  the router lock guard in an `if let` scrutinee, which in
+  edition 2021 lives through the body — re-locking inside
+  deadlocked the bridge on first boot with a CSI board.
+  The DVP block had the same latent shape; both now bind
+  the index first.
+
+### Live proof (VM, 2026-12-14)
+
+P4 firmware `test_apps/camera_part` built with ESP-IDF
+v5.5.5 (stock `esp_driver_cam` CSI controller, 320x240
+RAW8, two lanes, 200 Mbit/s/lane), bridge `--chip esp32p4
+--cosim-board examples/boards/camera-p4/board.json`, real
+ov5647.wasm + ov2640.wasm parts. The firmware is a CSI-only
+variant of the test app (DVP/JPEG phases dropped — DVP is
+gated on P4 — and one DVP config field the IDF v5.5.5
+header lacks removed); the CSI phase is the test app's own.
+Exact lines (console duplicated by the bridge's two drains;
+unique counts):
+
+```
+[parts-host] loaded part csi (ov5647) ...: 2 claim(s), kinds: i2c, csi
+[bridge] part camera dvp claim gated on esp32p4: ...
+[bridge] CSI capturing=false lanes=1 session 0 to part csi
+OV5647: id=5647
+CSI frame 0: size=76800 bars ok
+CSI frame 1: size=76800 bars ok
+CSI frame 2: size=76800 bars ok
+CAMERA_PART PASSED
+```
+
+Frame stats: 3 frames, 76,800 B each (320x240 RAW8 GBRG),
+colour bars verified by the firmware at bar centres, SCCB
+probe id 0x5647 over the part's I2C claim. Log:
+`esp-live-runs/csi/bridge.log`.
+
+### Tests (CSI)
+
+- esp32p4 63/63 (4 new: HAL bring-up capturing on two
+  lanes, bridge interrupt raise/clear, byte-swap/lanes,
+  bus-level shadow transfer waits for a frame then lands
+  it with BLOCK_TFR_DONE | DMA_TFR_DONE). Clippy
+  `-D warnings` clean esp32p4 + esp-soc.
+- Bridge 38/38 + 3 ignored (gate table updated: csi routed
+  P4 / gated S3); esp-parts-host 9/9. channel_proof
+  camera-p4 wording updated (csi routed, dvp gated).
+- Patch 0016 verified applying byte-for-byte onto the
+  pre-change esp32sim tree (all 7 files identical).
+  Pristine 09d6678 + 0001–0016 not re-verified from a
+  fresh clone (execution-risk approval needed), same
+  caveat shape as 0011/0013/0014/0015.
+
 ## Remainder after slice 3, priced (AI hours)
 
 - TWAI depth beyond patch 0015: bit-level arbitration and
@@ -571,7 +662,10 @@ the RX buffer; the P4 has the same test on TWAI1.
   transmitters (~4–8 h), CAN FD controller for parts that
   claim it (~6–10 h; no example part does), TWAI on
   ESP32-C3/C6 mounts (~1–2 h; the bridge runs S3/P4 only).
-- MIPI CSI host model (~6–10 h): un-gates ov5647.
+- CSI depth beyond patch 0016: D-PHY/ULPS states, CSI-2
+  packet ECC/CRC error injection, ISP colour management
+  (~4–8 h together, gated on firmware need). P4 LCD_CAM
+  DVP receiver remains the camera gap (~4–6 h, below).
 - USB host async transfer queue over esp-soc's script stack
   (~4–8 h); SPI slave model (~3–5 h); SDIO function attach
   CMD52/53 (~3–5 h) and SDIO slave controller (~4–6 h). No

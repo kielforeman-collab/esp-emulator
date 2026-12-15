@@ -1,0 +1,454 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index be4bf16..bf460dd 100644
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -216,6 +216,12 @@ pub trait BoardModel {
+     /// with its own supply does. Not called at power-on.
+     /// Appended to preserve the existing board vtable's hot-call offsets.
+     fn guest_reset(&mut self, _cycle: VirtualCycle, _cause: u32) {}
++    /// Next MIPI-CSI sensor frame in the sensor's register-selected wire
++    /// format, with its size: the CSI sibling of `camera_frame`, pulled by
++    /// the P4 CSI bridge while it captures. None while the sensor has no
++    /// frame ready; the DMA waits rather than completing empty.
++    /// Appended to preserve the existing board vtable's hot-call offsets.
++    fn csi_frame(&mut self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> { None }
+ }
+ 
+ pub type Board = Box<dyn BoardModel>;
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index 230ab2e..39b79af 100644
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -318,6 +318,10 @@ pub trait SocBus: Bus {
+     /// clocked), or None on a chip with no camera receiver model. A board sensor
+     /// is told this and supplies frames through `BoardModel::camera_frame`.
+     fn camera_capturing(&self) -> Option<bool> { None }
++    /// Whether the MIPI-CSI host is capturing now, and on how many data
++    /// lanes, or None on a chip with no CSI host model. A board sensor is
++    /// told this and supplies frames through `BoardModel::csi_frame`.
++    fn csi_capturing(&self) -> Option<(bool, u32)> { None }
+     /// Every modelled TWAI controller's state and pad routing, for a
+     /// board that carries the rest of the CAN bus on those pads. Empty
+     /// on a chip whose TWAI state is not exposed.
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index a33e611..642200c 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -686,11 +686,33 @@ impl SocBus {
+             if c.due == 0 {
+                 // First sight of this enable: pace from now, in the
+                 // device's own cycle count (its deadline uses the same).
+-                self.periph.dw_gdma.ch[ch].due =
+-                    self.periph.dw_gdma.cycles + self.periph.dsi.frame_period_cycles();
++                // A CSI-source channel (shadow SAR is the CSI bridge
++                // window) is paced by the sensor instead: check again
++                // in 1 ms, and keep checking until a frame lands.
++                let csi_src = c.llp == 0
++                    && self.periph.dw_gdma.channel_reg(ch, 0x00) == crate::csi::BRG_MEM_BASE;
++                self.periph.dw_gdma.ch[ch].due = self.periph.dw_gdma.cycles
++                    + if csi_src { 360_000 } else { self.periph.dsi.frame_period_cycles() };
+                 continue;
+             }
+             if self.periph.dw_gdma.cycles < c.due { continue; }
++            // A CSI-source transfer completes only with a sensor frame
++            // in hand: pull one now, or wait for the next cadence tick
++            // with the channel still armed (the bridge FIFO would
++            // simply not have the data yet).
++            let mut csi_frame = None;
++            if c.llp == 0
++                && self.periph.dw_gdma.channel_reg(ch, 0x00) == crate::csi::BRG_MEM_BASE
++            {
++                match self.board.csi_frame() {
++                    Some(f) => csi_frame = Some(f),
++                    None => {
++                        self.periph.dw_gdma.ch[ch].due =
++                            self.periph.dw_gdma.cycles + 360_000;
++                        continue;
++                    }
++                }
++            }
+             self.periph.dw_gdma.ch[ch].started = false;
+             self.periph.dw_gdma.ch[ch].due = 0;
+             self.periph.dw_gdma.ch[ch].enabled = false;
+@@ -732,6 +754,55 @@ impl SocBus {
+                     break 'chain;
+                 }
+                 let last = llp == 0 || ctl1 >> 30 & 1 != 0 || next == 0;
++                if sar == crate::csi::BRG_MEM_BASE {
++                    // CSI bridge -> guest memory: the sensor frame
++                    // pulled above lands verbatim (byte-swapped per
++                    // 16-bit word when the bridge is programmed so),
++                    // zero-padded or truncated to the block size.
++                    let width = 1usize << ((ctl0 >> 8) & 7);
++                    let bytes = (block_ts as usize + 1) * width;
++                    total += bytes;
++                    if bytes > 16 * 1024 * 1024 || total > 16 * 1024 * 1024 {
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
++                        break 'chain;
++                    }
++                    let Some((_w, _h, frame)) = csi_frame.take() else {
++                        // Linked-list CSI blocks past the first have no
++                        // frame pulled for them; error, never fabricate.
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; // SRC_DEC_ERR
++                        break 'chain;
++                    };
++                    let mut data = vec![0u8; bytes];
++                    let n = frame.len().min(bytes);
++                    data[..n].copy_from_slice(&frame[..n]);
++                    if self.periph.csi.byte_swap() {
++                        for pair in data.as_chunks_mut::<2>().0 { pair.swap(0, 1); }
++                    }
++                    use esp_periph::sdmmc::SdmmcMemory;
++                    match mem.write(dar, &data) {
++                        Ok(()) => {
++                            if self.periph.dw_gdma.log {
++                                eprintln!("[dwgdma] ch{ch} csi {n} bytes -> {dar:#010x}");
++                            }
++                            self.periph.csi.frame_delivered();
++                            self.periph.dw_gdma.ch[ch].int_raw |= 1 << 0; // BLOCK_TFR_DONE
++                            if last { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 1; } // DMA_TFR_DONE
++                        }
++                        Err(_) => {
++                            self.periph.dw_gdma.ch[ch].int_raw |= 1 << 6; // DST_DEC_ERR
++                            break 'chain;
++                        }
++                    }
++                    blocks += 1;
++                    if last { break 'chain; }
++                    if blocks >= 1024 {
++                        self.periph.dw_gdma.ch[ch].int_raw |= 1 << 9; // LLI_RD_DEC_ERR
++                        break 'chain;
++                    }
++                    llp = next;
++                    self.periph.dw_gdma.ch[ch].llp = llp;
++                    continue 'chain;
++                }
+                 if dar != crate::dsi::BRG_MEM_BASE {
+                     if self.periph.dw_gdma.log {
+                         eprintln!("[dwgdma] ch{ch} dst {dar:#010x} is not the DSI bridge window; not modelled");
+@@ -1780,6 +1851,47 @@ mod tests {
+         assert_eq!(b.periph.dw_gdma.ch[0].int_raw & (1 << 1), 0, "no DMA_TFR_DONE for a stopped chain");
+     }
+ 
++    /// CSI: a shadow-register DW-GDMA transfer out of the bridge window
++    /// waits while the sensor has no frame, then lands the frame whole
++    /// in guest memory with BLOCK_TFR_DONE | DMA_TFR_DONE.
++    #[test]
++    fn csi_shadow_transfer_waits_for_and_lands_a_frame() {
++        use esp_periph::Device;
++        struct Sensor(std::sync::Arc<Vec<u8>>);
++        impl esp_soc::BoardModel for Sensor {
++            fn name(&self) -> &'static str { "csi-sensor" }
++            fn csi_frame(&mut self) -> Option<(u32, u32, std::sync::Arc<Vec<u8>>)> {
++                (!self.0.is_empty()).then(|| (4, 2, std::mem::take(&mut self.0)))
++            }
++        }
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.board = Box::new(Sensor(std::sync::Arc::new(Vec::new())));
++        // Bridge capturing on two lanes (the HAL sequence, csi.rs tests).
++        for (off, v) in [(0x40, 1), (0x44, 1), (0x08, 1), (0x04, 1), (0x804, 1)] {
++            b.periph.csi.write(off, v);
++        }
++        assert!(b.periph.csi.capturing() && b.periph.csi.lanes() == 2);
++        // Shadow transfer: SAR = bridge window, DAR = L2MEM, 8 B block.
++        b.periph.dw_gdma.write(0x100, crate::csi::BRG_MEM_BASE); // ch0 SAR0
++        b.periph.dw_gdma.write(0x108, L2MEM_LOW + 0x3000);       // ch0 DAR0
++        b.periph.dw_gdma.write(0x110, 7);                        // BLOCK_TS0: 8 items
++        b.periph.dw_gdma.write(0x118, 0);                        // CTL0: 1 B items
++        b.periph.dw_gdma.write(0x18, 0x101);                     // enable ch0
++        b.dw_gdma_pump();
++        b.periph.dw_gdma.cycles = b.periph.dw_gdma.ch[0].due;
++        b.dw_gdma_pump(); // no frame yet: stays armed, nothing lands
++        assert!(b.periph.dw_gdma.ch[0].enabled && b.periph.dw_gdma.ch[0].started);
++        assert_eq!(b.periph.dw_gdma.ch[0].int_raw, 0);
++        assert_eq!(b.periph.csi.frames_total, 0);
++        b.board = Box::new(Sensor(std::sync::Arc::new(vec![0x5a; 8])));
++        b.periph.dw_gdma.cycles = b.periph.dw_gdma.ch[0].due;
++        b.dw_gdma_pump();
++        assert_eq!(&b.l2mem[0x3000..0x3008], &[0x5a; 8], "frame landed verbatim");
++        assert_eq!(b.periph.dw_gdma.ch[0].int_raw & 0b11, 0b11);
++        assert!(!b.periph.dw_gdma.ch[0].enabled, "channel disables itself");
++        assert_eq!(b.periph.csi.frames_total, 1);
++    }
++
+     #[test]
+     fn byte_writes_merge_into_clic_control_words() {
+         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+diff --git a/esp32p4/src/csi.rs b/esp32p4/src/csi.rs
+new file mode 100644
+index 0000000..f0f11b6
+--- /dev/null
++++ b/esp32p4/src/csi.rs
+@@ -0,0 +1,199 @@
++//! ESP32-P4 MIPI-CSI host + bridge (0x5009F000, bridge at +0x800).
++//!
++//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! components/soc/esp32p4/register/hw_ver3/soc/{mipi_csi_host,mipi_csi_bridge}_struct.h
++//! and the HAL headers esp_hal_cam/esp32p4/include/hal/mipi_csi_{host,brg,phy}_ll.h;
++//! the driver flow (PHY test-interface programming, bridge frame geometry,
++//! DW-GDMA out of the bridge memory window) is
++//! components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c and
++//! components/hal/mipi_csi_hal.c.
++//!
++//! Modelled: PHY power/reset state with stop-state readback once powered,
++//! active-lane count, bridge enable and frame geometry, bridge interrupt
++//! raw/clear/enable, and frame delivery: while the bridge is enabled the
++//! bus pulls whole frames from the board (`BoardModel::csi_frame`) and the
++//! DW-GDMA pump writes them to the guest buffer a channel programmed with
++//! the bridge window (0x50104000) as its source. The sensor's samples land
++//! verbatim — the bridge's data-type filter and byte-endian swap are the
++//! only transforms, and only the swap is applied (when programmed).
++//! Not modelled: the D-PHY itself (lane signalling, HS/LP transitions,
++//! ULPS, deskew), CSI-2 packet framing (ECC/CRC are neither generated nor
++//! checked; the fatal-interrupt groups never raise), virtual channels,
++//! scrambling, the ISP colour-management path in the bridge, and
++//! line-level flow control (frames move whole, paced by the sensor).
++
++use esp_periph::{Device, RegRam, WriteEffect};
++
++/// Bridge pixel FIFO window the DW-GDMA reads (IDF reg_base.h MIPI_CSI_BRG_MEM_BASE).
++pub const BRG_MEM_BASE: u32 = 0x5010_4000;
++
++// Host offsets (mipi_csi_host_struct.h).
++const H_VERSION: u32 = 0x00;
++const H_N_LANES: u32 = 0x04;
++const H_CSI2_RESETN: u32 = 0x08;
++const H_PHY_SHUTDOWNZ: u32 = 0x40;
++const H_DPHY_RSTZ: u32 = 0x44;
++const H_PHY_STOPSTATE: u32 = 0x4c;
++// Bridge offsets, +0x800 (mipi_csi_bridge_struct.h).
++const B_CSI_EN: u32 = 0x804;
++const B_FRAME_CFG: u32 = 0x814;
++const B_ENDIAN: u32 = 0x818;
++const B_INT_RAW: u32 = 0x81c;
++const B_INT_CLR: u32 = 0x820;
++const B_INT_ENA: u32 = 0x828;
++
++/// The CSI host (DWC register map, +0x000) and Espressif bridge (+0x800)
++/// as one device, mirroring `crate::dsi::Dsi`.
++pub struct Csi {
++    ram: RegRam,
++    pub log: bool,
++    /// Bridge interrupt raw bits (int_raw at +0x81c): vadr_num_gt,
++    /// vadr_num_lt, discard, buf_overrun, async_fifo_ovf,
++    /// dma_cfg_has_updated. Only dma_cfg_has_updated is raised (a frame
++    /// landed through the DW-GDMA); the error bits need the wire model
++    /// this does not have.
++    int_raw: u32,
++    /// Frames delivered to guest memory through the DW-GDMA.
++    pub frames_total: u64,
++}
++
++impl Default for Csi {
++    fn default() -> Self { Self::new() }
++}
++
++impl Csi {
++    pub fn new() -> Self {
++        Csi { ram: RegRam::new(), log: false, int_raw: 0, frames_total: 0 }
++    }
++
++    fn reg(&self, off: u32) -> u32 { self.ram.read(off) }
++
++    /// PHY powered and out of reset: phy_shutdownz and dphy_rstz both
++    /// high (the LL writes them active-low; mipi_csi_phy_ll.h).
++    pub fn phy_on(&self) -> bool {
++        self.reg(H_PHY_SHUTDOWNZ) & 1 != 0 && self.reg(H_DPHY_RSTZ) & 1 != 0
++    }
++
++    /// Active data lanes as programmed: n_lanes holds lanes-1
++    /// (mipi_csi_host_ll_set_active_lanes_num).
++    pub fn lanes(&self) -> u32 { (self.reg(H_N_LANES) & 7) + 1 }
++
++    /// Bridge enabled (csi_en.csi_brg_en): the driver sets this at
++    /// start, after arming the DW-GDMA, and clears it at stop.
++    pub fn bridge_enabled(&self) -> bool { self.reg(B_CSI_EN) & 1 != 0 }
++
++    /// Capturing: bridge enabled with the PHY up and the host out of
++    /// reset. This is what a board sensor is told (with `lanes`).
++    pub fn capturing(&self) -> bool {
++        self.bridge_enabled() && self.phy_on() && self.reg(H_CSI2_RESETN) & 1 != 0
++    }
++
++    /// Bridge frame geometry: frame_cfg hadr_num[11:0], vadr_num[23:12]
++    /// (mipi_csi_bridge_struct.h). The HAL writes h_res/v_res swapped
++    /// into these (mipi_csi_hal.c frame_height/frame_width), so this is
++    /// the programmed pair, not a promise about which is which.
++    pub fn geometry(&self) -> (u32, u32) {
++        let v = self.reg(B_FRAME_CFG);
++        (v & 0xfff, (v >> 12) & 0xfff)
++    }
++
++    /// endian_mode.byte_endian_order: swap each 16-bit word on delivery.
++    pub fn byte_swap(&self) -> bool { self.reg(B_ENDIAN) & 1 != 0 }
++
++    /// A frame landed in guest memory: count it and raise the bridge's
++    /// dma_cfg_has_updated raw bit (bit 5), as a completed DMA config
++    /// update does. Called by the bus's DW-GDMA pump.
++    pub fn frame_delivered(&mut self) {
++        self.frames_total += 1;
++        self.int_raw |= 1 << 5;
++        if self.log {
++            eprintln!("[csi] frame {} delivered ({} lanes)", self.frames_total, self.lanes());
++        }
++    }
++}
++
++impl Device for Csi {
++    fn read(&mut self, off: u32) -> u32 {
++        let v = match off {
++            H_VERSION => 0x3132_330a, // DWC version placeholder, as the DSI host's
++            // phy_stopstate: clock lane bit0, data lane0 bit1, lane1
++            // bit2 (mipi_csi_host_struct.h); stop states read high
++            // while the PHY is up and the link is idle between frames.
++            H_PHY_STOPSTATE if self.phy_on() => 0b111,
++            H_PHY_STOPSTATE => 0,
++            B_INT_RAW => self.int_raw,
++            0x824 => self.int_raw & self.reg(B_INT_ENA), // int_st
++            _ => self.reg(off),
++        };
++        if self.log { eprintln!("[csi] R +{off:#05x} -> {v:#010x}"); }
++        v
++    }
++    fn write(&mut self, off: u32, v: u32) -> WriteEffect {
++        if self.log { eprintln!("[csi] W +{off:#05x} <- {v:#010x}"); }
++        if off == B_INT_CLR {
++            self.int_raw &= !v;
++            return WriteEffect::NONE;
++        }
++        self.ram.write(off, v);
++        WriteEffect::NONE
++    }
++    fn irq_sources(&self) -> u64 {
++        // Table order: [CSI_BRIDGE(85), CSI_HOST(87)]. The host groups
++        // (PHY/packet/CRC/ECC fatal) never raise: no wire, no errors.
++        (self.int_raw & self.reg(B_INT_ENA) != 0) as u64
++    }
++    fn debug(&mut self, on: bool) { self.log = on; }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The IDF bring-up sequence (mipi_csi_hal.c): PHY shutdown/reset
++    /// released, host reset released, two lanes, bridge geometry, then
++    /// bridge enable at start.
++    #[test]
++    fn hal_bringup_captures_on_two_lanes() {
++        let mut c = Csi::new();
++        assert!(!c.capturing());
++        assert_eq!(c.read(H_PHY_STOPSTATE), 0, "PHY down: no stop states");
++        c.write(H_PHY_SHUTDOWNZ, 1);
++        c.write(H_DPHY_RSTZ, 1);
++        c.write(H_CSI2_RESETN, 1);
++        assert_eq!(c.read(H_PHY_STOPSTATE), 0b111);
++        c.write(H_N_LANES, 1); // two lanes, stored minus one
++        assert_eq!(c.lanes(), 2);
++        c.write(B_FRAME_CFG, 320 | (240 << 12));
++        assert_eq!(c.geometry(), (320, 240));
++        assert!(!c.capturing(), "bridge still disabled");
++        c.write(B_CSI_EN, 1);
++        assert!(c.capturing());
++        c.write(B_CSI_EN, 0);
++        assert!(!c.capturing(), "stop disables the bridge");
++    }
++
++    #[test]
++    fn frame_delivery_raises_bridge_int_until_cleared() {
++        let mut c = Csi::new();
++        c.write(B_INT_ENA, 1 << 5);
++        assert_eq!(c.irq_sources(), 0);
++        c.frame_delivered();
++        assert_eq!(c.frames_total, 1);
++        assert_eq!(c.read(B_INT_RAW), 1 << 5);
++        assert_eq!(c.read(0x824), 1 << 5, "int_st is raw & ena");
++        assert_eq!(c.irq_sources(), 1, "bridge source asserted");
++        c.write(B_INT_CLR, 1 << 5);
++        assert_eq!(c.read(B_INT_RAW), 0);
++        assert_eq!(c.irq_sources(), 0);
++    }
++
++    #[test]
++    fn byte_swap_and_lanes_read_back() {
++        let mut c = Csi::new();
++        assert!(!c.byte_swap());
++        c.write(B_ENDIAN, 1);
++        assert!(c.byte_swap());
++        c.write(H_N_LANES, 0);
++        assert_eq!(c.lanes(), 1);
++    }
++}
+diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
+index b35fcf0..7933cf5 100644
+--- a/esp32p4/src/lib.rs
++++ b/esp32p4/src/lib.rs
+@@ -13,6 +13,7 @@
+ pub mod board;
+ pub mod bus;
+ pub mod coproc;
++pub mod csi;
+ pub mod dsi;
+ pub mod emac;
+ pub mod periph;
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index 14b19b1..50b0868 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -52,7 +52,9 @@ pub mod src {
+     /// ETS_DW_GDMA_INTR_SOURCE, ETS_MIPI_DSI_BRG_INTR_SOURCE, ETS_MIPI_DSI_INTR_SOURCE
+     /// (IDF soc/interrupts.h numbering).
+     pub const DW_GDMA: usize = 24;
++    pub const CSI_BRIDGE: usize = 85;
+     pub const DSI_BRIDGE: usize = 86;
++    pub const CSI_HOST: usize = 87;
+     pub const DSI_HOST: usize = 88;
+     /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
+     /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
+@@ -67,7 +69,7 @@ pub mod src {
+             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
+         }
+     }
+ }
+@@ -579,6 +581,8 @@ pub struct Peripherals {
+     pub ahb_dma: AhbDma,
+     /// MIPI-DSI host + bridge (0x500A0000): `crate::dsi::Dsi`
+     pub dsi: crate::dsi::Dsi,
++    /// MIPI-CSI host + bridge (0x5009F000, bridge at +0x800): `crate::csi::Csi`
++    pub csi: crate::csi::Csi,
+     /// DW-GDMA (0x50081000): feeds the DSI bridge from PSRAM
+     pub dw_gdma: crate::dsi::DwGdma,
+     /// Ethernet MAC (0x50098000, DMA registers at +0x1000):
+@@ -630,6 +634,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+     0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
+     0x3ff10 "CACHE" (cache) => [];
+     0x50081 "DW_GDMA" (dw_gdma) => [src::DW_GDMA];
++    0x5009f "CSI" (csi) => [src::CSI_BRIDGE, src::CSI_HOST];
+     0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
+     0x50098 "EMAC" (emac) => [src::ETH_MAC];
+     0x50099 "EMAC_DMA" alias (emac) delta 0x1000 => [];
+@@ -720,7 +725,7 @@ impl Peripherals {
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+             twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
+-            dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
++            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+     }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 51ffe37..594b706 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -311,6 +311,7 @@ impl esp_soc::SocBus for SocBus {
+     fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
+         if port == 1 { self.periph.i2s1.take_tx_bytes() } else { Vec::new() }
+     }
++    fn csi_capturing(&self) -> Option<(bool, u32)> { Some((self.periph.csi.capturing(), self.periph.csi.lanes())) }
+     fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
+     fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
+         self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
