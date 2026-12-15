@@ -54,6 +54,7 @@ pub use proto::{
 };
 pub use proto::{CanFrame, TwaiBus, TwaiClaim, TwaiRx, TwaiTx};
 pub use proto::{UsbHostClaim, UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
+pub use proto::{SpiMasterClaim, SpiMasterResult, SpiMasterTransfer};
 
 /// What a part's `lib.rs` needs.
 pub mod prelude {
@@ -64,8 +65,9 @@ pub mod prelude {
         SpiClaim, SpiTransfer, UartClaim, VideoFormat,
     };
     pub use crate::proto::{CanFrame, TwaiBus};
+    pub use crate::proto::{SpiMasterResult, SpiMasterTransfer};
     pub use crate::proto::{UsbLink, UsbResult, UsbSpeed, UsbStatus, UsbTransfer};
-    pub use crate::{can_bus, can_send, usb_host, usb_transfer, Payload};
+    pub use crate::{can_bus, can_send, spi_master, spi_master_transfer, usb_host, usb_transfer, Payload};
     pub use crate::{
         analog, audio, camera, csi, drive, drive_en, drives, dsi, dvp, en, hold, i2s, lcd, play, reads_edges,
         reads_pwm, samples, serial, set_value, transmit, watches, wave, Device, State,
@@ -132,6 +134,16 @@ pub fn can_bus(txd: Option<u32>, rxd: Option<u32>) -> Claim {
 /// for (`export_part!(Device, buffer = 4096)`).
 pub fn usb_host(port: u32) -> Claim {
     Claim { what: Some(claim::What::UsbHost(UsbHostClaim { port })) }
+}
+
+/// The claim to be the SPI master of the chip as its slave, on chip
+/// select pad `cs`: the firmware runs IDF's `spi_slave` driver and
+/// the part clocks each transfer ([`spi_master_transfer`], answered
+/// at [`Device::on_spi_result`]). Watch the handshake pad with
+/// [`watches`] to know when the slave has a transaction loaded.
+/// One claim per part; its buffer must hold the largest result.
+pub fn spi_master(cs: Option<u32>) -> Claim {
+    Claim { what: Some(claim::What::SpiMaster(SpiMasterClaim { cs_pin: cs, ..Default::default() })) }
 }
 
 /// The claim to put a voltage on analog pad `pin`: the emulator refuses a pad
@@ -294,6 +306,11 @@ pub trait Device: Default {
     /// How a [`usb_transfer`] ended, quoting its id: the data that
     /// came in and how much of the part's data the device took.
     fn on_usb_result(&mut self, _result: &UsbResult, _at_ns: u64) {}
+
+    /// What a [`spi_master_transfer`] read back, quoting its id, at
+    /// chip-select rise (`at_ns`): `selected` false when no slave
+    /// was on the claimed pad.
+    fn on_spi_result(&mut self, _result: &SpiMasterResult, _at_ns: u64) {}
 
     /// A frame the chip's controller put on the CAN bus the part claimed,
     /// whole, at the end of its EOF (`at_ns`). The part answers, if it does,
@@ -517,6 +534,14 @@ pub fn can_send(frame: CanFrame, at_ns: u64) -> EmulatorMessage {
 /// [`Device::on_usb_result`] quoting `transfer.id`; transfers on one
 /// endpoint run in the order sent, different endpoints side by side,
 /// up to 64 waiting. Needs the [`usb_host`] claim.
+/// One transfer the part clocks as SPI master, chip select falling
+/// at `at_ns`, as [`Device::poll`] returns it. Answered at
+/// [`Device::on_spi_result`] quoting `transfer.id`; transfers
+/// serialise in the order sent. Needs the [`spi_master`] claim.
+pub fn spi_master_transfer(transfer: SpiMasterTransfer, at_ns: u64) -> EmulatorMessage {
+    EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::SpiMasterTransfer(transfer)) }
+}
+
 pub fn usb_transfer(transfer: UsbTransfer, at_ns: u64) -> EmulatorMessage {
     EmulatorMessage { sim_time_ns: at_ns, payload: Some(Payload::UsbTransfer(transfer)) }
 }
@@ -1152,6 +1177,7 @@ impl<D: Device, const N: usize> Part<D, N> {
             Some(Payload::LcdEvent(e)) => self.device.on_lcd_event(&e, msg.sim_time_ns),
             Some(Payload::UsbLink(link)) => self.device.on_usb_link(&link, msg.sim_time_ns),
             Some(Payload::UsbResult(result)) => self.device.on_usb_result(&result, msg.sim_time_ns),
+            Some(Payload::SpiMasterResult(result)) => self.device.on_spi_result(&result, msg.sim_time_ns),
             Some(Payload::TwaiBus(bus)) => self.device.on_can_bus(&bus),
             Some(Payload::TwaiTx(tx)) => {
                 if let Some(frame) = tx.frame.as_ref() {

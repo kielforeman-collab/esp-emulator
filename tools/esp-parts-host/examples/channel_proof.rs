@@ -10,7 +10,10 @@
 //! enumerator part driven with UsbLink/UsbResult as the bridge's
 //! async queue delivers them (patch 0017; the firmware-level
 //! enumeration through the DWC2 core is the bridge run in the
-//! phase 1b report).
+//! phase 1b report). SPI master: the spi_master part clocking a
+//! transfer on handshake rise (patch 0020; the firmware-level
+//! exchange through the GP-SPI slave model is the bridge run in
+//! the phase 1b report).
 //! Firmware-level proof needs an S3 toolchain this VM lacks
 //! (no Xtensa GCC; IDF here is RISC-V only), so this is the
 //! real-part evidence beside the bridge unit tests, the P4
@@ -481,6 +484,36 @@ fn main() {
     let state = router.parts[0].state().expect("usb_host state");
     println!(
         "USB host usb_host (part side): enumerated 1234:5678, bulk ping echoed, state {:?}",
+        state.values
+    );
+
+    // SPI master part side: spi_master on spi-master board.
+    // Handshake (GPIO14) rise queues one 32-byte transfer; the
+    // result lands in its state.
+    let mut router = load(&examples, "spi-master");
+    assert_eq!(router.spi_master_claims().len(), 1);
+    assert_eq!(router.spi_master_claims()[0].1.cs_pin, Some(10));
+    router.on_pins_all(1 << 14, 0);
+    let transfers: Vec<SpiMasterTransfer> = poll_payloads(&mut router, 0)
+        .into_iter()
+        .filter_map(|(_, p)| match p {
+            emulator_message::Payload::SpiMasterTransfer(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(transfers.len(), 1, "one transfer on handshake rise");
+    assert_eq!(transfers[0].tx, b"Hello from the spi_master part!!");
+    router.parts[0].on_message(&EmulatorMessage {
+        sim_time_ns: 256_000,
+        payload: Some(emulator_message::Payload::SpiMasterResult(SpiMasterResult {
+            id: transfers[0].id,
+            selected: true,
+            rx: b"Slave reply number 0000.........".to_vec(),
+        })),
+    });
+    let state = router.parts[0].state().expect("spi_master state");
+    println!(
+        "SPI master spi_master (part side): handshake transfer clocked, state {:?}",
         state.values
     );
 

@@ -1007,3 +1007,89 @@ shown); CSI unchanged. Log:
 - S3 firmware-level proof once an Xtensa toolchain is
   available (~1–2 h); time-claim live proof (~1 h);
   panel wasmtime fallback (~2–4 h) if ever needed.
+
+## SPI slave routing (patch 0020, 2026-12-14)
+
+Semantics clarified from PART_ABI/proto: the **part is the SPI
+master, the chip its slave** (`SpiMasterClaim` names the CS pad
+the firmware's `spi_slave` driver listens on; the part clocks
+`SpiMasterTransfer`, answered by `SpiMasterResult`). This was
+the last gated claim kind with a controller model missing on
+both chips.
+
+### Landed
+
+- Patch `0020-spi-slave.patch` (9 files, +282/−4): GP-SPI
+  full-duplex slave in the shared model — SLAVE_MODE +
+  DOUTDIN, CMD.USR arms, external clocking in pieces
+  (hold-CS continues one transaction), MISO from W0..W15 or
+  gathered DMA TX, MOSI to W0..W15 or DMA RX scatter,
+  SLV_DATA_BITLEN + TRANS_DONE at CS rise, soft-reset
+  disarms, 32,767-byte cap, unarmed slave clocked all the
+  same. `SocBus::spi_slave_ports/clock/finish`: S3 SPI2/SPI3
+  (CS signals 110/71), P4 GPSPI2 (CS signal 62, AXI-GDMA
+  trigger 1). Half-duplex (`spi_slave_hd`) selects nothing.
+- Bridge: spi-master gate lifted both chips; claim resolves
+  by routed CS pad + slave mode, transfers serialise per
+  master, result sent at CS fall stamped with rise, firmware
+  completion lands at rise (wire time from sck_hz), reset
+  answers pending selected=false, fast chunks while claimed.
+- esp-part SDK: `spi_master(cs)` claim, `spi_master_transfer`,
+  `Device::on_spi_result`. New example part `spi_master`
+  (158,290 B wasm) + `examples/boards/spi-master` (CS GPIO10,
+  handshake GPIO14): clocks 32 B on handshake rise.
+- Recount: **31 wasm parts, 30 fully routed** on their
+  board's chip. Remaining partial: CSI gated on S3 (no host
+  there); SDIO/SDIO-host kinds no example part claims.
+
+### Live proof (P4, IDF v5.5.5)
+
+`test_apps/spi_slave_receiver` (stock `spi_slave`, SPI2,
+MOSI 11/SCLK 12/MISO 13/CS 10/handshake 14) through the
+bridge `--chip esp32p4 --unpaced
+--cosim-board examples/boards/spi-master/board.json`, real
+spi_master.wasm. Two CPU-buffer transactions, bus freed and
+re-initialised with DMA, then DMA repeats:
+
+```
+SPI_SLAVE: cpu n=0 trans_len=256 received="Hello from the spi_master part!!"
+SPI_SLAVE: cpu n=1 trans_len=256 received="Hello from the spi_master part!!"
+SPI_SLAVE: dma n=2 trans_len=256 received="Hello from the spi_master part!!"
+SPI_SLAVE: dma n=3 trans_len=256 received="Hello from the spi_master part!!"
+SPI_SLAVE: done
+```
+
+Part state over control-tcp (MISO direction verified):
+`received=Slave reply number 8499........ selected=8500
+transfers=8501` (one early unselected transfer before the
+driver armed). Log: `esp-live-runs/spi-slave/bridge.log`.
+S3 proof is model/bus unit tests only (no Xtensa toolchain
+on the VM, labelled).
+
+### Tests (SPI slave)
+
+- esp-periph 162/162 (4 new slave tests: armed exchange +
+  TRANS_DONE, hold-CS pieces, unarmed/HD/master selection,
+  DMA TX/RX); esp32p4 71/71; esp32s3 173/173; clippy
+  `-D warnings` clean esp-periph/esp-soc/esp32p4/esp32s3.
+- Bridge 38/38 + 3 ignored (gate table: spi-master routed
+  both chips); esp-parts-host 9/9; spi_master part 2/2;
+  channel_proof all PASS incl. spi-master part side;
+  part_inventory 31 distinct parts. Bridge clippy: one
+  pre-existing shim.rs warning untouched.
+- Patch 0020 verified applying byte-for-byte onto the
+  pre-change tree (9 files cmp-identical). Pristine
+  09d6678 + 0001–0020 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat shape as
+  0011/0013–0019.
+
+### Remainder after patch 0020, priced (AI hours)
+
+- SDIO function attach CMD52/53 (~3–5 h) and SDIO slave
+  controller (~4–6 h). No example part claims these.
+- Depth: spi_slave_hd half-duplex command set (~3–5 h),
+  TWAI arbitration/error generation (~4–8 h), CAN FD
+  (~6–10 h), CSI D-PHY/ECC-CRC/ISP (~4–8 h), USB P4
+  full-speed port (~3–5 h), LCD_CAM LCD side (~4–8 h).
+- P4 GPSPI3 (~2–4 h); S3 firmware-level proof once an
+  Xtensa toolchain is available (~1–2 h).

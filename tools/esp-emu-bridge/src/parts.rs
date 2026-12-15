@@ -183,9 +183,15 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 ///   modelled (S3 full-speed, P4 high-speed; the P4 full-speed
 ///   controller has no model), so a claim on another port is
 ///   gated at board load and its transfers refused, said once.
+/// - SPI-master routes on both chips (patch 0020: GP-SPI slave
+///   mode in the shared model; S3 SPI2/SPI3, P4 GPSPI2): the part
+///   is the master, the chip its slave, a claim resolves by the
+///   CS pad the firmware routed, SpiMasterTransfer clocks in and
+///   SpiMasterResult answers. Half-duplex slave (spi_slave_hd)
+///   selects nothing.
 /// - Both chips gated, with the evidence logged at board load
-///   (`gate_reason`): CSI on S3 (no CSI host there), SPI-master (no SPI
-///   slave model), SDIO device (no SocBus attach for an SDIO
+///   (`gate_reason`): CSI on S3 (no CSI host there), SDIO device
+///   (no SocBus attach for an SDIO
 ///   function; the SDMMC model answers SD cards, CMD52/53 are
 ///   not offered to a part), SDIO host (no SDIO slave
 ///   controller model).
@@ -320,7 +326,6 @@ pub mod channels {
             "csi" if chip != "esp32p4" => {
                 Some("this chip has no MIPI CSI host (the P4 host model is patch 0016)")
             }
-            "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
             "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
             "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
             _ => None,
@@ -630,13 +635,13 @@ pub mod channels {
             // Routed on both chips after patches 0010 + 0015 (TWAI)
             // + 0017 (USB host queue, port 0).
             for kind in [
-                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host",
+                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host", "spi-master",
             ] {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
             // Gated on both, reason named.
-            for kind in ["spi-master", "sdio", "sdio-host"] {
+            for kind in ["sdio", "sdio-host"] {
                 assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
                 assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
             }

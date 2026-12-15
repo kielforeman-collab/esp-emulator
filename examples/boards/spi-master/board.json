@@ -1,0 +1,3 @@
+{ "parts": {
+    "master": { "module": "spi_master.wasm", "pins": { "CS": 10, "HANDSHAKE": 14 } }
+} }

@@ -669,6 +669,21 @@ impl Router {
         })
     }
 
+    /// Every SPI-master claim on the board: (part index, claim).
+    /// One per part (proto SpiMasterClaim: a transfer names no pad).
+    pub fn spi_master_claims(&self) -> Vec<(usize, SpiMasterClaim)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.claims.iter().filter_map(move |c| match &c.what {
+                    Some(claim::What::SpiMaster(m)) => Some((i, *m)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
     /// The DVP camera part, if one claimed (pclk exclusive).
     pub fn dvp_part(&self) -> Option<usize> {
         self.parts_with("dvp").into_iter().next()
