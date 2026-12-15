@@ -1,0 +1,416 @@
+diff --git a/esp-periph/src/gpspi.rs b/esp-periph/src/gpspi.rs
+index c7a5909..7c28061 100644
+--- a/esp-periph/src/gpspi.rs
++++ b/esp-periph/src/gpspi.rs
+@@ -42,11 +42,16 @@ pub struct GpSpi { pub regs: RegRam, pub w: [u32; 16], pub int_raw: u32, pub int
+                    /// and S31). Off (the P4), MISO always lands in W0..W15, whatever DMA_RX_ENA says.
+                    pub dma_rx_divert: bool,
+                    /// INT_RAW (0x3c) takes software writes (the C3, which has no INT_SET).
+-                   pub int_raw_writable: bool }
++                   pub int_raw_writable: bool,
++                   /// Slave mode (SPI_SLAVE 0xe0 bit 26, IDF v5.5.5 spi_struct.h
++                   /// S3/P4): CMD.USR arms one transaction for an external master
++                   /// to clock (patch 0020); these hold it between pieces.
++                   pub slave_armed: bool, slave_rx: Vec<u8>, slave_tx_dma: Vec<u8>,
++                   slave_offset: usize, slave_finish_pending: bool }
+ impl Default for GpSpi { fn default() -> Self { Self::new() } }
+ 
+ impl GpSpi {
+-    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, dma_rx: None, dma_rx_divert: false, int_raw_writable: false } }
++    pub fn new() -> Self { GpSpi { regs: RegRam::new(), w: [0; 16], int_raw: 0, int_ena: 0, transfers: 0, log: false, host: 2, dma_tx_pending: None, pending: None, dma_rx: None, dma_rx_divert: false, int_raw_writable: false, slave_armed: false, slave_rx: Vec::new(), slave_tx_dma: Vec::new(), slave_offset: 0, slave_finish_pending: false } }
+     /// The same block as GP-SPI `host` (2 or 3), for its log lines.
+     pub fn with_host(host: u8) -> Self { GpSpi { host, ..Self::new() } }
+     /// The bus collects DMA-received MISO (`dma_rx`) instead of W0..W15 (see `dma_rx_divert`).
+@@ -65,13 +70,18 @@ impl GpSpi {
+                 | if self.pending.is_some() { 1 << 24 } else { 0 }, // USR stays busy until completion
+             0x34 => self.int_ena, 0x3c => self.int_raw, 0x40 => self.int_raw & self.int_ena,
+             0x98..=0xd4 => self.w[((off - 0x98) / 4) as usize],
++            0xe4 => if self.slave_rx.is_empty() { self.regs.read(0xe4) } else { ((self.slave_rx.len() as u32 * 8) & 0x3ffff) | (self.regs.read(0xe4) & !0x3ffff) },
+             0xf0 => 0x2101_0100,
+             _ => self.regs.read(off),
+         }
+     }
+     pub fn write(&mut self, off: u32, v: u32) {
+         match off {
+-            0x00 => { self.regs.write(0, v & !((1 << 23) | (1 << 24))); if v & (1 << 24) != 0 && self.pending.is_none() { self.transfer(); } }
++            0x00 => { self.regs.write(0, v & !((1 << 23) | (1 << 24)));
++                if v & (1 << 24) != 0 && self.slave_mode() { self.slave_arm(); }
++                else if v & (1 << 24) != 0 && self.pending.is_none() { self.transfer(); } }
++            0xe0 => { self.regs.write(off, v & !(1 << 27));
++                if v & (1 << 27) != 0 || v & (1 << 26) == 0 { self.slave_reset(); } }
+             0x34 => self.int_ena = v, 0x38 => self.int_raw &= !v,
+             0x3c if self.int_raw_writable => self.int_raw = v & 0x1f_ffff, // bits 0-20 only
+             // SPI_DMA_INT_SET_REG (0x44, bit 12 SPI_TRANS_DONE_INT_SET: "the software set bit for
+@@ -119,6 +129,76 @@ impl GpSpi {
+         self.pending = Some(GpSpiTransfer { tx, rx_len, data_len, rx_word_base });
+     }
+ 
++    /// SPI_SLAVE.SLAVE_MODE (0xe0 bit 26).
++    pub fn slave_mode(&self) -> bool { self.regs.read(0xe0) & (1 << 26) != 0 }
++    /// Full-duplex slave: USER.DOUTDIN (0x10 bit 0) set, as IDF's
++    /// spi_slave_hal_init leaves it. Half-duplex (spi_slave_hd) is
++    /// not modelled: such a controller selects nothing.
++    pub fn slave_fd(&self) -> bool { self.slave_mode() && self.regs.read(0x10) & 1 != 0 }
++    pub fn slave_dma_tx(&self) -> bool { self.regs.read(0x30) & (1 << 28) != 0 }
++    pub fn slave_dma_rx(&self) -> bool { self.regs.read(0x30) & (1 << 27) != 0 }
++    fn slave_arm(&mut self) {
++        self.slave_armed = true;
++        self.slave_rx.clear(); self.slave_tx_dma.clear();
++        self.slave_offset = 0; self.slave_finish_pending = false;
++    }
++    fn slave_reset(&mut self) {
++        self.slave_armed = false;
++        self.slave_rx.clear(); self.slave_tx_dma.clear();
++        self.slave_offset = 0; self.slave_finish_pending = false;
++    }
++    /// The bus gathered the DMA TX chain for the armed transaction.
++    pub fn set_slave_tx_dma(&mut self, data: Vec<u8>) { self.slave_tx_dma = data; }
++    pub fn slave_tx_dma_empty(&self) -> bool { self.slave_tx_dma.is_empty() && self.slave_offset == 0 }
++    /// Clock one piece of an external master's transfer (CS low for
++    /// `tx`, rising after it unless `hold_cs`). Returns MISO bytes
++    /// and whether CS rose (the bus/bridge calls `slave_finish` at
++    /// the wire end), or None when no full-duplex slave is selected.
++    /// A slave with nothing armed is clocked all the same and sends
++    /// its buffer, as on a board. Whole transfer capped at 32,767
++    /// bytes (the slave bit counter, proto SpiMasterTransfer).
++    pub fn slave_clock(&mut self, tx: &[u8], hold_cs: bool) -> Option<(Vec<u8>, bool)> {
++        if !self.slave_fd() { return None; }
++        let room = 32767usize.saturating_sub(self.slave_offset);
++        let tx = &tx[..tx.len().min(room)];
++        let dma = self.slave_dma_tx();
++        let miso: Vec<u8> = tx.iter().enumerate().map(|(i, _)| {
++            let at = self.slave_offset + i;
++            if dma { self.slave_tx_dma.get(at).copied().unwrap_or(0) }
++            else if at < 64 { (self.w[at / 4] >> (8 * (at % 4))) as u8 }
++            else { 0 }
++        }).collect();
++        self.slave_rx.extend_from_slice(tx);
++        self.slave_offset += tx.len();
++        if !hold_cs { self.slave_finish_pending = true; }
++        Some((miso, !hold_cs))
++    }
++    /// Chip select rose and the wire time elapsed: land the received
++    /// bytes (W0..W15 unless DMA RX, whose bytes the bus scatters),
++    /// set SLV_DATA_BITLEN (0xe4) and TRANS_DONE when a transaction
++    /// was armed. Returns the received bytes once.
++    pub fn slave_finish(&mut self) -> Option<Vec<u8>> {
++        if !self.slave_finish_pending { return None; }
++        self.slave_finish_pending = false;
++        let rx = std::mem::take(&mut self.slave_rx);
++        if !self.slave_dma_rx() {
++            for (i, b) in rx.iter().take(64).enumerate() {
++                let shift = 8 * (i % 4);
++                self.w[i / 4] = (self.w[i / 4] & !(0xff << shift)) | ((*b as u32) << shift);
++            }
++        }
++        // Keep the count readable after the take: slave1 reads it
++        // from the register file once slave_rx is empty.
++        let bits = (rx.len() as u32 * 8) & 0x3ffff;
++        self.regs.write(0xe4, (self.regs.read(0xe4) & !0x3ffff) | bits);
++        if self.slave_armed { self.int_raw |= 1 << 12; self.transfers += 1; }
++        self.slave_armed = false;
++        self.slave_offset = 0;
++        self.slave_tx_dma.clear();
++        if self.log { eprintln!("[spi{}] slave clocked {} bytes", self.host, rx.len()); }
++        Some(rx)
++    }
++
+     pub fn has_pending_transfer(&self) -> bool { self.pending.is_some() }
+ 
+     /// S3 SPI_CLOCK, SPI_USER and SPI_CTRL wire clocks at the SPI source frequency.
+@@ -389,3 +469,66 @@ mod octal_timing_tests {
+     }
+ 
+ }
++
++#[cfg(test)]
++mod slave_tests {
++    use super::*;
++    fn slave() -> GpSpi {
++        let mut spi = GpSpi::new();
++        spi.write(0x10, 1); // DOUTDIN full duplex
++        spi.write(0xe0, 1 << 26); // SLAVE_MODE
++        spi
++    }
++    #[test]
++    fn armed_slave_exchanges_buffer_and_raises_trans_done() {
++        let mut spi = slave();
++        spi.write(0x98, 0x4433_2211);
++        spi.write(0x34, 1 << 12);
++        spi.write(0x00, 1 << 24); // USR arms
++        assert!(spi.slave_armed);
++        let (miso, rose) = spi.slave_clock(&[0xa5, 0x5a, 0x01], false).unwrap();
++        assert_eq!(miso, [0x11, 0x22, 0x33]);
++        assert!(rose);
++        assert_eq!(spi.read(0xe4) & 0x3ffff, 24);
++        assert_eq!(spi.slave_finish().unwrap(), [0xa5, 0x5a, 0x01]);
++        assert!(spi.irq());
++        assert_eq!(spi.read(0x98) & 0x00ff_ffff, 0x0001_5aa5);
++        assert_eq!(spi.read(0xe4) & 0x3ffff, 24, "bitlen stays readable");
++        assert!(!spi.slave_armed);
++    }
++    #[test]
++    fn held_cs_pieces_continue_one_transaction() {
++        let mut spi = slave();
++        spi.write(0x98, 0x0201);
++        spi.write(0x00, 1 << 24);
++        assert_eq!(spi.slave_clock(&[9], true).unwrap(), (vec![1], false));
++        assert_eq!(spi.slave_finish(), None, "CS still low");
++        assert_eq!(spi.slave_clock(&[8], false).unwrap(), (vec![2], true));
++        assert_eq!(spi.slave_finish().unwrap(), [9, 8]);
++    }
++    #[test]
++    fn unarmed_and_half_duplex_and_master_select_nothing_or_no_irq() {
++        let mut spi = slave();
++        spi.write(0x98, 0x77);
++        // Not armed: clocked all the same, buffer sent, no TRANS_DONE.
++        assert_eq!(spi.slave_clock(&[1], false).unwrap().0, [0x77]);
++        assert_eq!(spi.slave_finish().unwrap(), [1]);
++        assert_eq!(spi.int_raw & (1 << 12), 0);
++        spi.write(0x10, 0); // half duplex
++        assert_eq!(spi.slave_clock(&[1], false), None);
++        spi.write(0xe0, 0); // master mode
++        spi.write(0x10, 1);
++        assert_eq!(spi.slave_clock(&[1], false), None);
++    }
++    #[test]
++    fn dma_slave_sends_gathered_and_keeps_w() {
++        let mut spi = slave();
++        spi.write(0x30, (1 << 28) | (1 << 27));
++        spi.write(0x98, 0xdead_beef);
++        spi.write(0x00, 1 << 24);
++        spi.set_slave_tx_dma(vec![0x10, 0x20]);
++        assert_eq!(spi.slave_clock(&[1, 2, 3], false).unwrap().0, [0x10, 0x20, 0]);
++        assert_eq!(spi.slave_finish().unwrap(), [1, 2, 3]);
++        assert_eq!(spi.read(0x98), 0xdead_beef, "DMA RX does not land in W");
++    }
++}
+diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
+index 887e2d0..5404cc7 100644
+--- a/esp-soc/src/lib.rs
++++ b/esp-soc/src/lib.rs
+@@ -38,4 +38,4 @@ pub use debug::DebugFlags;
+ pub use load::LoadKind;
+ pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
+ pub use observe::{Ctx, Observer, Wants};
+-pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop, TwaiPortState};
++pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, SpiSlavePortState, Stop, TwaiPortState};
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index 39b79af..2a1298c 100644
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -152,6 +152,17 @@ pub struct TwaiPortState {
+     pub rx_pin: Option<u8>,
+ }
+ 
++/// One GP-SPI controller as an external SPI master sees it (see
++/// `SocBus::spi_slave_ports`): `port` is the host number (2 or 3),
++/// `cs_pin` the pad the chip-select input is routed from.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct SpiSlavePortState {
++    pub port: usize,
++    pub slave_mode: bool,
++    pub armed: bool,
++    pub cs_pin: Option<u8>,
++}
++
+ pub trait SocBus: Bus {
+     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
+     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
+@@ -341,6 +352,19 @@ pub trait SocBus: Bus {
+     /// transmission ACK-errors and retries to bus-off, as on a board
+     /// whose bus connector is open; self-test mode still completes.
+     fn twai_set_bus_ack(&mut self, _port: usize, _ack: bool) {}
++    /// Every modelled GP-SPI controller's slave state and CS pad
++    /// routing, for a board that carries the SPI master on those
++    /// pads. Empty on a chip whose slave state is not exposed.
++    fn spi_slave_ports(&self) -> Vec<SpiSlavePortState> { Vec::new() }
++    /// Clock one piece of an external master's transfer into
++    /// controller `port` (CS low for `tx`, rising after it unless
++    /// `hold_cs`): the MISO bytes and whether CS rose, or None
++    /// when no full-duplex slave is selected there. The caller
++    /// calls `spi_slave_finish` when the wire time has elapsed.
++    fn spi_slave_clock(&mut self, _port: usize, _tx: &[u8], _hold_cs: bool) -> Option<(Vec<u8>, bool)> { None }
++    /// Chip select rose and the wire time elapsed on `port`: land
++    /// the received bytes and raise TRANS_DONE if armed.
++    fn spi_slave_finish(&mut self, _port: usize) {}
+     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
+     /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
+     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index f0b64f5..43de698 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -557,6 +557,46 @@ impl SocBus {
+         self.irq_dirty = true;
+     }
+ 
++    /// Clock an external SPI master's piece into GPSPI2 as slave
++    /// (patch 0020). DMA TX gathers the AXI-GDMA OUT chain
++    /// (trigger 1, SOC_GDMA_TRIG_PERIPH_SPI2) on the first piece.
++    pub fn spi_slave_clock_host(&mut self, tx: &[u8], hold_cs: bool) -> Option<(Vec<u8>, bool)> {
++        if self.periph.spi2.slave_fd() && self.periph.spi2.slave_dma_tx()
++            && self.periph.spi2.slave_tx_dma_empty()
++        {
++            if let Some(ch) = self.periph.axi_dma.gdma.out_channel_for(1) {
++                let mut data = Vec::new();
++                let mut memory = AxiOut { mem: DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver }, channel: &mut self.periph.axi_dma.gdma.out[ch] };
++                let result = esp_periph::gdma::gather_out(&mut memory, 32767, &mut data);
++                let c = &mut self.periph.axi_dma.gdma.out[ch];
++                c.running = false; c.buf_pos = 0;
++                match result { Ok(next) => { c.desc = next; c.int_raw |= 1 << 3; } Err(_) => c.int_raw |= 1 << 2 }
++                self.periph.spi2.set_slave_tx_dma(data);
++                self.irq_dirty = true;
++            }
++        }
++        self.periph.spi2.slave_clock(tx, hold_cs)
++    }
++
++    /// CS rose on GPSPI2 slave: land RX (AXI-GDMA IN trigger 1
++    /// scatter when DMA RX is on) and raise TRANS_DONE if armed.
++    pub fn spi_slave_finish_host(&mut self) {
++        let dma_rx = self.periph.spi2.slave_dma_rx();
++        if let Some(rx) = self.periph.spi2.slave_finish() {
++            if dma_rx {
++                if let Some(ch) = self.periph.axi_dma.gdma.in_channel_for(1) {
++                    let mut channel = self.periph.axi_dma.gdma.inp[ch];
++                    let mut irq_changed = false;
++                    if !channel.receive(self, &rx, Some(rx.len() as u32), false, Self::is_periph, &mut irq_changed) && channel.desc != 0 {
++                        channel.running = false;
++                    }
++                    self.periph.axi_dma.gdma.inp[ch] = channel;
++                }
++            }
++            self.irq_dirty = true;
++        }
++    }
++
+     /// GPIO edges, then a finished GP-SPI transaction, to the board.
+     fn deliver_board_events(&mut self) {
+         let changes = std::mem::take(&mut self.periph.gpio.g.changes);
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index c2d2959..9d39401 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -965,6 +965,18 @@ impl Peripherals {
+         }
+     }
+ 
++    /// GPSPI2 as an external master's slave: CS input signal 62
++    /// (SPI2_CS_PAD_IN_IDX, IDF v5.5.5 gpio_sig_map.h). GPSPI3 has
++    /// no model on the P4 (only spi2 is mounted).
++    pub fn spi_slave_state(&self) -> esp_soc::SpiSlavePortState {
++        esp_soc::SpiSlavePortState {
++            port: 2,
++            slave_mode: self.spi2.slave_fd(),
++            armed: self.spi2.slave_armed,
++            cs_pin: self.input_pad(62),
++        }
++    }
++
+     /// Put a device on the SD bus at `pins`, in place of one already there.
+     pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
+         dev.set_log(self.sdmmc.logging());
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index dc21dc3..69fc7b2 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -358,6 +358,14 @@ impl esp_soc::SocBus for SocBus {
+     fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
+         if let Some(t) = self.periph.twai.get_mut(port) { t.bus_ack = ack; }
+     }
++    fn spi_slave_ports(&self) -> Vec<esp_soc::SpiSlavePortState> { vec![self.periph.spi_slave_state()] }
++    fn spi_slave_clock(&mut self, port: usize, tx: &[u8], hold_cs: bool) -> Option<(Vec<u8>, bool)> {
++        self.flush_ticks();
++        if port == 2 { self.spi_slave_clock_host(tx, hold_cs) } else { None }
++    }
++    fn spi_slave_finish(&mut self, port: usize) {
++        if port == 2 { self.spi_slave_finish_host(); }
++    }
+     /// `line` is the CPU interrupt line, CLIC ID - 16.
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
+     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
+diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
+index ed78a94..6846228 100644
+--- a/esp32s3/src/bus/dma.rs
++++ b/esp32s3/src/bus/dma.rs
+@@ -213,6 +213,33 @@ impl SocBus {
+         if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() { self.gpspi_dma_rx(host, &data); }
+     }
+ 
++    /// Clock an external SPI master's piece into GP-SPI `host` as
++    /// slave (patch 0020). DMA TX gathers the GDMA OUT chain
++    /// (trigger host-2) on the first piece.
++    pub(crate) fn spi_slave_clock_host(&mut self, host: u8, tx: &[u8], hold_cs: bool) -> Option<(Vec<u8>, bool)> {
++        if self.periph.gpspi(host).slave_fd() && self.periph.gpspi(host).slave_dma_tx()
++            && self.periph.gpspi(host).slave_tx_dma_empty()
++        {
++            if let Some(ch) = self.periph.gdma.out_channel_for(u32::from(host - 2)) {
++                let mut data = Vec::new();
++                let _ = esp_periph::gdma::gather_out(&mut CryptoDmaOut { bus: self, channel: ch }, 32767, &mut data);
++                self.periph.gpspi_mut(host).set_slave_tx_dma(data);
++                self.irq_dirty = true;
++            }
++        }
++        self.periph.gpspi_mut(host).slave_clock(tx, hold_cs)
++    }
++
++    /// CS rose on GP-SPI `host` slave: land RX (GDMA IN scatter
++    /// when DMA RX is on) and raise TRANS_DONE if armed.
++    pub(crate) fn spi_slave_finish_host(&mut self, host: u8) {
++        let dma_rx = self.periph.gpspi(host).slave_dma_rx();
++        if let Some(rx) = self.periph.gpspi_mut(host).slave_finish() {
++            if dma_rx { self.gpspi_dma_rx(host, &rx); }
++            self.irq_dirty = true;
++        }
++    }
++
+     /// MISO of a GP-SPI transfer with DMA_CONF.DMA_RX_ENA (bit 27) into the GDMA IN channel of
+     /// its trigger (SPI2 0, SPI3 1; soc/esp32s3 gdma_channel.h:11-12 in IDF v5.5.5, :19-20 in
+     /// v4.4.8), ended with SUC_EOF: a master's inlink EOF is its transfer's end, whether
+diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
+index 4e454d0..b3ce201 100644
+--- a/esp32s3/src/periph.rs
++++ b/esp32s3/src/periph.rs
+@@ -520,6 +520,20 @@ impl Peripherals {
+         }
+     }
+ 
++    /// GP-SPI `host` (2 or 3) as an external master's slave: CS
++    /// input signals SPI2_CS0 110, SPI3_CS0 71 (IDF v5.5.5
++    /// gpio_sig_map.h, as in bus/pins.rs).
++    pub fn spi_slave_state(&self, host: u8) -> esp_soc::SpiSlavePortState {
++        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
++        let spi = if host == 3 { &self.spi3 } else { &self.spi2 };
++        esp_soc::SpiSlavePortState {
++            port: host as usize,
++            slave_mode: spi.slave_fd(),
++            armed: spi.slave_armed,
++            cs_pin: routes.input_pin(if host == 3 { 71 } else { 110 }),
++        }
++    }
++
+     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
+         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
+         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
+diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
+index d83823b..43a653e 100644
+--- a/esp32s3/src/soc.rs
++++ b/esp32s3/src/soc.rs
+@@ -387,6 +387,16 @@ impl esp_soc::SocBus for SocBus {
+     fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
+         if port == 0 { self.periph.twai.bus_ack = ack; }
+     }
++    fn spi_slave_ports(&self) -> Vec<esp_soc::SpiSlavePortState> {
++        vec![self.periph.spi_slave_state(2), self.periph.spi_slave_state(3)]
++    }
++    fn spi_slave_clock(&mut self, port: usize, tx: &[u8], hold_cs: bool) -> Option<(Vec<u8>, bool)> {
++        self.flush_ticks();
++        match port { 2 | 3 => self.spi_slave_clock_host(port as u8, tx, hold_cs), _ => None }
++    }
++    fn spi_slave_finish(&mut self, port: usize) {
++        if matches!(port, 2 | 3) { self.spi_slave_finish_host(port as u8); }
++    }
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
+     /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
+     /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.

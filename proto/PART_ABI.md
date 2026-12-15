@@ -931,11 +931,6 @@ when it is larger than the buffer.
 
 ## What a part cannot claim yet
 
-An SPI master with the chip as its slave (`SpiMasterClaim`): its
-`SpiMasterTransfer` and `SpiMasterResult` have no route to a part, and both
-hosts refuse a part that claims one. A host processor attaches over
-`--cosim-tcp`.
-
 An SDIO bus, as the device on the chip's SD/MMC host (`SdioClaim`) or as the
 host of its SDIO slave (`SdioHostClaim`): the commands and their results have
 no route to a part, and both hosts refuse a part that claims either. A page

@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -389,6 +389,29 @@ deliberately, re-apply, and re-run the firmware checks below.
   0001–0019 not re-verified from a fresh clone
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016/0017/0018.
+
+- `0020-spi-slave.patch` (9 files, +282/−4): GP-SPI
+  full-duplex slave mode in the shared model
+  (`esp-periph/src/gpspi.rs`): SPI_SLAVE.SLAVE_MODE (0xe0 bit
+  26) with USER.DOUTDIN, CMD.USR arms one transaction, an
+  external master clocks it in pieces (hold-CS continues),
+  MISO from W0..W15 or the gathered DMA TX chain, MOSI lands
+  in W0..W15 or scatters through DMA RX, SLV_DATA_BITLEN
+  (0xe4) and TRANS_DONE at CS rise, soft-reset disarms,
+  32,767-byte cap. `SocBus::spi_slave_ports/clock/finish`
+  expose it: S3 SPI2/SPI3 (CS input signals 110/71, GDMA
+  triggers 0/1), P4 GPSPI2 (CS signal 62, AXI-GDMA trigger
+  1). The bridge routes the spi-master claim on both chips
+  (part is master, chip is slave). Not modelled:
+  half-duplex slave (spi_slave_hd selects nothing), SPI
+  mode/bit-order checking, quad/octal slave, segment
+  transactions. Tests: esp-periph 162/162 (4 new),
+  esp32p4 71/71, esp32s3 173/173; clippy `-D warnings`
+  clean esp-periph/esp-soc/esp32p4/esp32s3. Verified
+  applying byte-for-byte onto the pre-change tree;
+  pristine + 0001–0020 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat as
+  0011/0013/0014/0015/0016/0017/0018/0019.
 
 ## What is modelled, what is not
 

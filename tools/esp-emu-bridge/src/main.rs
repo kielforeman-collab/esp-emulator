@@ -761,6 +761,17 @@ struct PartRuntime {
     /// UsbTransfers waiting for their stamped start:
     /// (due part ns, part index, transfer).
     usb_pending: Vec<(u64, usize, esp_parts_host::proto::UsbTransfer)>,
+    /// SpiMasterTransfers waiting for their stamped start:
+    /// (due part ns, part index, transfer).
+    spi_pending: Vec<(u64, usize, esp_parts_host::proto::SpiMasterTransfer)>,
+    /// Slave completions waiting for CS rise wire time:
+    /// (due part ns, controller port).
+    spi_finish: Vec<(u64, usize)>,
+    /// When each master's last transfer ends (serialised, proto).
+    spi_busy_until: std::collections::HashMap<usize, u64>,
+    /// An SPI-master claim/transfer is in flight: small chunks
+    /// so resolution and completion land promptly.
+    spi_fast_chunks: bool,
 }
 
 impl PartRuntime {
@@ -916,12 +927,13 @@ impl PartRuntime {
                     // into the resolved controller.
                     self.twai_rx.push((due, idx, rx));
                 }
-                // Gated kinds (parts.rs gate_reason): dropped,
-                // said once per kind, never silently.
-                Some(Payload::SpiMasterTransfer(_)) => self.log_once(
-                    "spi-master-gated",
-                    format!("SpiMasterTransfer from part {name} dropped: no SPI slave model"),
-                ),
+                Some(Payload::SpiMasterTransfer(t)) => {
+                    // Scheduled at its stamped start (proto
+                    // SpiMasterTransfer); service_spi_master
+                    // clocks it into the resolved slave and
+                    // answers every one.
+                    self.spi_pending.push((due, idx, t));
+                }
                 Some(Payload::UsbTransfer(t)) => {
                     // Scheduled at its stamped start (proto
                     // UsbTransfer); service_usb submits it to
@@ -1025,6 +1037,7 @@ impl PartRuntime {
         let Some(router) = &state.parts else { return };
         self.service_usb(m, state, now_ns);
         self.service_twai(m, state, now_ns);
+        self.service_spi_master(m, state, now_ns);
         // I2S: format on change, then the raw frames clocked out.
         for port in m.bus.i2s_ports() {
             let tx_part = (0..64u32).find_map(|pin| {
@@ -1389,6 +1402,107 @@ impl PartRuntime {
         }
     }
 
+    /// SPI-master service between run chunks (patch 0020): the
+    /// part is the master, the chip its slave. A claim resolves
+    /// to the controller in full-duplex slave mode whose CS input
+    /// the firmware routed from the claimed pad; unresolved (not
+    /// started, freed, half-duplex) answers selected=false.
+    /// Transfers of one master serialise; MISO is known at CS
+    /// fall so the result is sent at once stamped with CS rise,
+    /// while the firmware completion (TRANS_DONE) lands at rise.
+    fn service_spi_master<S: esp_soc::Soc>(
+        &mut self,
+        m: &mut esp_soc::Machine<S>,
+        state: &BridgeState,
+        now_ns: u64,
+    ) {
+        use esp_parts_host::proto::*;
+        use esp_soc::SocBus;
+        let Some(router) = &state.parts else { return };
+        // Due slave completions first.
+        self.spi_finish.sort_by_key(|(due, _)| *due);
+        let mut waiting = Vec::new();
+        for (due, port) in std::mem::take(&mut self.spi_finish) {
+            if due <= now_ns {
+                m.bus.spi_slave_finish(port);
+            } else {
+                waiting.push((due, port));
+            }
+        }
+        self.spi_finish = waiting;
+        let claims = router.lock().unwrap().spi_master_claims();
+        if claims.is_empty() && self.spi_pending.is_empty() {
+            self.spi_fast_chunks = false;
+            return;
+        }
+        let ports = m.bus.spi_slave_ports();
+        self.spi_pending.sort_by_key(|(due, _, _)| *due);
+        let mut pending = Vec::new();
+        for (due, idx, t) in std::mem::take(&mut self.spi_pending) {
+            let start = due.max(self.spi_busy_until.get(&idx).copied().unwrap_or(0));
+            if start > now_ns {
+                pending.push((due, idx, t));
+                continue;
+            }
+            let wire_ns = if t.sck_hz > 0 {
+                (t.tx.len() as u128 * 8 * 1_000_000_000 / t.sck_hz as u128) as u64
+            } else {
+                0
+            };
+            let end = start.saturating_add(wire_ns);
+            self.spi_busy_until.insert(idx, end);
+            let claim = claims.iter().find(|(i, _)| *i == idx).map(|(_, c)| *c);
+            let port = claim.and_then(|c| {
+                ports
+                    .iter()
+                    .find(|p| p.slave_mode && p.cs_pin.map(u32::from) == c.cs_pin)
+                    .map(|p| p.port)
+            });
+            let (selected, rx) = match port {
+                Some(port) => match m.bus.spi_slave_clock(port, &t.tx, t.hold_cs) {
+                    Some((miso, rose)) => {
+                        if rose {
+                            if wire_ns == 0 {
+                                m.bus.spi_slave_finish(port);
+                            } else {
+                                self.spi_finish.push((end, port));
+                            }
+                        }
+                        eprintln!(
+                            "[bridge] SPI{port} slave transfer id={} {} bytes clocked, {} back, hold_cs={}",
+                            t.id,
+                            t.tx.len(),
+                            miso.len(),
+                            t.hold_cs
+                        );
+                        (true, miso)
+                    }
+                    None => (false, Vec::new()),
+                },
+                None => {
+                    self.log_once(
+                        "spi-master-unselected",
+                        format!(
+                            "SpiMasterTransfer id={} selected no slave (driver not started, CS unrouted, or half-duplex)",
+                            t.id
+                        ),
+                    );
+                    (false, Vec::new())
+                }
+            };
+            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                sim_time_ns: end,
+                payload: Some(emulator_message::Payload::SpiMasterResult(SpiMasterResult {
+                    id: t.id,
+                    selected,
+                    rx,
+                })),
+            });
+        }
+        self.spi_pending = pending;
+        self.spi_fast_chunks = !claims.is_empty();
+    }
+
     /// TWAI service between run chunks (patch 0015): resolve
     /// each claim to a controller by its routed pads, tell the
     /// part the bus state on change (TwaiBus), hand completed
@@ -1651,6 +1765,25 @@ impl PartRuntime {
         // answers its transfers NoDevice, cycles VBUS and
         // re-enumerates when the firmware pulls D+ up again.
         self.usb_pending.clear();
+        // SPI-master: scheduled/underway transfers end with the
+        // chip, each answered selected=false (proto).
+        self.spi_finish.clear();
+        self.spi_busy_until.clear();
+        if let Some(router) = &state.parts {
+            use esp_parts_host::proto::*;
+            for (_, idx, t) in std::mem::take(&mut self.spi_pending) {
+                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    sim_time_ns: 0,
+                    payload: Some(emulator_message::Payload::SpiMasterResult(SpiMasterResult {
+                        id: t.id,
+                        selected: false,
+                        rx: Vec::new(),
+                    })),
+                });
+            }
+        } else {
+            self.spi_pending.clear();
+        }
         if let Some((idx, queue)) = &mut self.usb {
             let idx = *idx;
             if let Some(link) = m.bus.usb_link() {
@@ -1730,6 +1863,7 @@ fn run_machine<S: esp_soc::Soc>(
             m.bus.i2s_capture(true);
         }
         runtime.twai_fast_chunks = router.lock().unwrap().has_kind("twai");
+        runtime.spi_fast_chunks = router.lock().unwrap().has_kind("spi-master");
     }
     eprintln!(
         "[bridge] running {} (guest console follows)",
@@ -1856,7 +1990,7 @@ fn run_machine<S: esp_soc::Soc>(
                 stop
             }
             None => {
-                if runtime.twai_fast_chunks {
+                if runtime.twai_fast_chunks || runtime.spi_fast_chunks {
                     m.run(10_000)
                 } else {
                     m.run(2_000_000)
