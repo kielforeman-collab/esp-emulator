@@ -33,8 +33,9 @@
 //!   panel-part render path; slice 3 routes I2S, DVP camera
 //!   (S3) and Time, and patch 0010 un-gates P4 UART/SPI/I2S-TX
 //!   (parts.rs channels module states which chips expose which
-//!   esp32sim callback; CSI/USB-host/SPI-master/SDIO and
-//!   P4 DVP is gated there, reason logged; analog and I2S route on both chips since patch 0018).
+//!   esp32sim callback; CSI routes on P4 since patch 0016,
+//!   DVP since patch 0019, analog and I2S on both chips since
+//!   patch 0018).
 //!   TWAI routes on both chips (patch 0015, the shared
 //!   esp-periph classic-CAN model): claims resolve by routed
 //!   pads, TwaiBus/TwaiTx go to the part, TwaiRx injects at
@@ -283,6 +284,30 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     fn csi_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
         // The CSI sensor part's assembled frames (parts.rs).
         self.channels.as_ref().and_then(|c| c.csi_frame())
+    }
+    fn camera_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        // The DVP sensor part's assembled frames (parts.rs);
+        // the P4 LCD_CAM receiver pulls them since patch 0019.
+        self.channels.as_ref().and_then(|c| c.camera_frame())
+    }
+    fn camera_dvp_pins(&self) -> Option<[u8; 11]> {
+        // D0..D7, PCLK, HREF, VSYNC from the DVP claim, as on S3.
+        let router = self.router.as_ref()?;
+        let r = router.lock().unwrap();
+        let idx = r.dvp_part()?;
+        r.parts[idx].claims.iter().find_map(|c| match &c.what {
+            Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
+                let mut pins = [0u8; 11];
+                for (i, pin) in d.data_pins.iter().enumerate() {
+                    pins[i] = *pin as u8;
+                }
+                pins[8] = d.pclk_pin as u8;
+                pins[9] = d.de_pin.unwrap_or(0) as u8;
+                pins[10] = d.vsync_pin as u8;
+                Some(pins)
+            }
+            _ => None,
+        })
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)

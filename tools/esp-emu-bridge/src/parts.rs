@@ -169,7 +169,9 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 ///   plus raw TX capture. Patch 0018 adds the LP_ADC oneshot
 ///   model behind `analog_set` (ADC1 GPIO16-23, ADC2 GPIO49-54),
 ///   I2S0, and both ports' RX DMA pump, so analog and I2S route
-///   there too. Still gated there: DVP camera.
+///   there too. Patch 0019 adds the LCD_CAM DVP receiver
+///   (AXI-GDMA trigger 0), so DVP routes there too — no
+///   P4-specific gate remains.
 /// - TWAI routes on both chips (patch 0015: S3 one controller,
 ///   P4 three, the shared esp-periph classic-CAN model): a claim
 ///   resolves to the controller whose RX pad the GPIO matrix
@@ -321,9 +323,6 @@ pub mod channels {
             "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
             "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
             "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
-            "dvp" if chip == "esp32p4" => {
-                Some("the P4 LCD_CAM camera receiver is not modelled; camera_frame is never pulled")
-            }
             _ => None,
         }
     }
@@ -644,9 +643,10 @@ pub mod channels {
             // CSI routes on the P4 (patch 0016 host model), gated on S3.
             assert_eq!(gate_reason("esp32p4", "csi"), None);
             assert!(gate_reason("esp32s3", "csi").is_some());
-            // Chip-specific gates.
+            // DVP routes on both chips (S3 LCD_CAM; P4 LCD_CAM
+            // receiver is patch 0019).
             assert_eq!(gate_reason("esp32s3", "dvp"), None);
-            assert!(gate_reason("esp32p4", "dvp").is_some());
+            assert_eq!(gate_reason("esp32p4", "dvp"), None);
             assert_eq!(gate_reason("esp32s3", "analog"), None);
             assert_eq!(gate_reason("esp32p4", "analog"), None);
         }

@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -362,6 +362,33 @@ deliberately, re-apply, and re-run the firmware checks below.
   pre-change tree; pristine + 0001–0018 not re-verified
   from a fresh clone (execution-risk approval needed), same
   caveat as 0011/0013/0014/0015/0016/0017.
+
+- `0019-esp32p4-lcd-cam-dvp.patch` (5 files, +377/−2): P4
+  LCD_CAM DVP camera receiver. New `esp32p4/src/lcd_cam.rs`
+  models the camera side of LCD_CAM (0x500DC000, IRQ source
+  36): CAM_CTRL/CAM_CTRL1 with self-clearing CAM_UPDATE,
+  CAM_RESET and CAM_AFIFO_RESET, LC_DMA interrupt
+  raw/enable/status/clear, and frame delivery mirroring the
+  S3's `dma_cam_step` — sensor VSYNC precedes capture,
+  CAM_VSYNC_INT at each frame boundary, the frame scatters
+  through the AXI-GDMA IN chain bound to trigger 0
+  (SOC_GDMA_TRIG_PERIPH_CAM0 on SOC_GDMA_BUS_AXI), GDMA EOF
+  at the next VSYNC when CAM_VS_EOF_EN is set (cam_hal.c
+  always sets it) or after CAM_REC_DATA_BYTELEN + 1 bytes,
+  CAM_BIT_ORDER byte reversal. Capture gates on the module
+  clock (HP_SYS_CLKRST PERI_CLK_CTRL119 REG_CAM_CLK_EN).
+  `SocBus::camera_capturing`/`camera_frames` now answer on
+  P4, so the bridge routes the dvp claim there — the last
+  P4-specific gate. Not modelled: the LCD side (register
+  RAM), RGB/YUV converter, 16-bit data width and VH/DE
+  mode (frames dropped and counted, as on S3), pin
+  signalling/inversion, VSYNC filter, line interrupts,
+  XCLK generation. Tests: esp32p4 71/71 (5 new); clippy
+  `-D warnings` clean esp32p4. Verified applying
+  byte-for-byte onto the pre-change tree; pristine +
+  0001–0019 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat as
+  0011/0013/0014/0015/0016/0017/0018.
 
 ## What is modelled, what is not
 
