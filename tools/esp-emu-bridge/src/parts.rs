@@ -309,7 +309,9 @@ pub mod channels {
     /// once, never silently (main.rs poll handling).
     pub fn gate_reason(chip: &str, kind: &str) -> Option<&'static str> {
         match kind {
-            "csi" => Some("esp32sim has no MIPI CSI host model (the P4 block is a clock-gate name only)"),
+            "csi" if chip != "esp32p4" => {
+                Some("this chip has no MIPI CSI host (the P4 host model is patch 0016)")
+            }
             "usb-host" => Some("esp32sim's USB host is a synchronous script stack; no async transfer queue a part can drive"),
             "spi-master" => Some("esp32sim has no SPI slave model for the chip to be clocked as a device"),
             "sdio" => Some("no SocBus attach for an SDIO function; the SDMMC model answers SD cards and does not offer CMD52/53 to a part"),
@@ -338,6 +340,9 @@ pub mod channels {
         /// next pull, and the pieces of the frame being built.
         cam_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
         cam_pieces: Vec<u8>,
+        /// The CSI claimant's assembled frames, likewise.
+        csi_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
+        csi_pieces: Vec<u8>,
     }
 
     /// Shared channel state the board models call into. One per
@@ -545,34 +550,39 @@ pub mod channels {
             }
         }
 
-        /// A CamFrame piece from the DVP claimant: assembled
-        /// until end_of_frame, then queued for the receiver's
-        /// next `camera_frame` pull. At most four wait; past
-        /// that the oldest drops (a camera's backlog is
-        /// latency, per the proto). A frame from a part with
-        /// no DVP claim is dropped and said once.
+        /// A CamFrame piece from the DVP or CSI claimant:
+        /// assembled until end_of_frame, then queued for that
+        /// receiver's next pull (`camera_frame` / `csi_frame`).
+        /// At most four wait per receiver; past that the oldest
+        /// drops (a camera's backlog is latency, per the proto).
+        /// A frame from a part with neither claim is dropped and
+        /// said once.
         pub fn queue_cam_frame(&self, part: usize, frame: &CamFrame) {
-            let claimed = {
+            let (dvp, csi) = {
                 let r = self.router.lock().unwrap();
-                r.dvp_part() == Some(part)
+                (r.dvp_part() == Some(part), r.csi_part() == Some(part))
             };
-            if !claimed {
+            if !dvp && !csi {
                 self.log_once(
                     "camframe-unclaimed",
-                    "CamFrame from a part with no DvpClaim dropped".into(),
+                    "CamFrame from a part with no DvpClaim or CsiClaim dropped".into(),
                 );
                 return;
             }
-            let mut inner = self.inner.lock().unwrap();
-            inner.cam_pieces.extend_from_slice(&frame.data);
+            let mut guard = self.inner.lock().unwrap();
+            let inner = &mut *guard;
+            let (pieces, frames) = if csi {
+                (&mut inner.csi_pieces, &mut inner.csi_frames)
+            } else {
+                (&mut inner.cam_pieces, &mut inner.cam_frames)
+            };
+            pieces.extend_from_slice(&frame.data);
             if frame.end_of_frame {
-                let data = Arc::new(std::mem::take(&mut inner.cam_pieces));
-                if inner.cam_frames.len() >= 4 {
-                    inner.cam_frames.pop_front();
+                let data = Arc::new(std::mem::take(pieces));
+                if frames.len() >= 4 {
+                    frames.pop_front();
                 }
-                inner
-                    .cam_frames
-                    .push_back((frame.width, frame.height, data));
+                frames.push_back((frame.width, frame.height, data));
             }
         }
 
@@ -580,6 +590,12 @@ pub mod channels {
         /// the sensor part has sent one.
         pub fn camera_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
             self.inner.lock().unwrap().cam_frames.pop_front()
+        }
+
+        /// The next assembled CSI frame for the bridge's DW-GDMA
+        /// pull, if the sensor part has sent one.
+        pub fn csi_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+            self.inner.lock().unwrap().csi_frames.pop_front()
         }
     }
 
@@ -616,10 +632,13 @@ pub mod channels {
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
             }
             // Gated on both, reason named.
-            for kind in ["csi", "usb-host", "spi-master", "sdio", "sdio-host"] {
+            for kind in ["usb-host", "spi-master", "sdio", "sdio-host"] {
                 assert!(gate_reason("esp32s3", kind).is_some(), "{kind} s3");
                 assert!(gate_reason("esp32p4", kind).is_some(), "{kind} p4");
             }
+            // CSI routes on the P4 (patch 0016 host model), gated on S3.
+            assert_eq!(gate_reason("esp32p4", "csi"), None);
+            assert!(gate_reason("esp32s3", "csi").is_some());
             // Chip-specific gates.
             assert_eq!(gate_reason("esp32s3", "dvp"), None);
             assert!(gate_reason("esp32p4", "dvp").is_some());

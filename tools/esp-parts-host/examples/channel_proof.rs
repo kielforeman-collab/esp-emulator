@@ -398,12 +398,13 @@ fn main() {
 
     // Camera-P4 board: OV2640 DVP + OV5647 CSI claims load;
     // both SCCB addresses answer on the shared pads. (Bridge
-    // gates DVP+CSI on P4; the claims/router are the proof.)
+    // routes CSI on P4 since patch 0016; DVP stays gated
+    // there, the claims/router are this proof.)
     let router = load(&examples, "camera-p4");
     assert!(router.dvp_part().is_some());
     assert!(router.csi_part().is_some());
     assert_ne!(router.dvp_part(), router.csi_part());
-    println!("camera-p4: ov2640 dvp + ov5647 csi claims load (bridge gates both on P4)");
+    println!("camera-p4: ov2640 dvp + ov5647 csi claims load (csi routed on P4, dvp gated)");
 
     println!("channel_proof: all channels PASS");
 }

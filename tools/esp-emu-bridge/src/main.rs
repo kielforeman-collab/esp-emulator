@@ -118,6 +118,10 @@ impl esp_soc::BoardModel for CrowPanelBoard {
         // The DVP sensor part's assembled frames (parts.rs).
         self.channels.as_ref().and_then(|c| c.camera_frame())
     }
+    fn csi_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        // The CSI sensor part's assembled frames (parts.rs).
+        self.channels.as_ref().and_then(|c| c.csi_frame())
+    }
     fn camera_dvp_pins(&self) -> Option<[u8; 11]> {
         // D0..D7, PCLK, HREF, VSYNC from the DVP claim, so the
         // receiver model knows the wiring the board declared.
@@ -270,6 +274,10 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     }
     fn guest_reset(&mut self, _cycle: u64, _cause: u32) {
         self.dsi_feed.reset();
+    }
+    fn csi_frame(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        // The CSI sensor part's assembled frames (parts.rs).
+        self.channels.as_ref().and_then(|c| c.csi_frame())
     }
     fn display_frames(&self) -> u64 {
         self.state.dsi.frames.load(Ordering::SeqCst)
@@ -684,6 +692,10 @@ struct PartRuntime {
     /// the session counter (increments per capture start).
     dvp_capturing: Option<bool>,
     dvp_session: u32,
+    /// CSI (capturing, lanes) last told to the sensor part, and
+    /// its session counter (increments per capture start).
+    csi_state: Option<(bool, u32)>,
+    csi_session: u32,
     /// TimeClaim grants left per part, ns of guest time. The
     /// chip runs as far as the holder that granted least.
     time_grants: std::collections::HashMap<usize, u64>,
@@ -1106,7 +1118,8 @@ impl PartRuntime {
                 if capturing {
                     self.dvp_session += 1;
                 }
-                if let Some(idx) = router.lock().unwrap().dvp_part() {
+                let dvp_idx = router.lock().unwrap().dvp_part();
+                if let Some(idx) = dvp_idx {
                     self.log_once(
                         "dvp-format",
                         format!(
@@ -1128,6 +1141,36 @@ impl PartRuntime {
                             vsync_invert: false,
                             de_invert: false,
                             session: self.dvp_session,
+                        })),
+                    });
+                }
+            }
+        }
+        // CSI capturing state to the sensor part, on change
+        // (patch 0016 host model; lanes from n_lanes).
+        if let Some((capturing, lanes)) = m.bus.csi_capturing() {
+            if self.csi_state != Some((capturing, lanes)) {
+                let was_capturing = self.csi_state.is_some_and(|(c, _)| c);
+                self.csi_state = Some((capturing, lanes));
+                if capturing && !was_capturing {
+                    self.csi_session += 1;
+                }
+                let csi_idx = router.lock().unwrap().csi_part();
+                if let Some(idx) = csi_idx {
+                    self.log_once(
+                        "csi-format",
+                        format!(
+                            "CSI capturing={capturing} lanes={lanes} session {} to part {}",
+                            self.csi_session,
+                            router.lock().unwrap().parts[idx].board_name
+                        ),
+                    );
+                    router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                        sim_time_ns: now_ns,
+                        payload: Some(emulator_message::Payload::CsiFormat(CsiFormat {
+                            capturing,
+                            lanes,
+                            session: self.csi_session,
                         })),
                     });
                 }
@@ -1388,6 +1431,7 @@ impl PartRuntime {
         self.i2s_rx_route.clear();
         self.i2s_in.clear();
         self.dvp_capturing = None;
+        self.csi_state = None;
         // Scheduled TwaiRx drop on reset (proto); bus state is
         // re-told from the fresh controllers.
         self.twai_rx.clear();
