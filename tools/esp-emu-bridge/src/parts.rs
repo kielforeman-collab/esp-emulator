@@ -166,8 +166,10 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
 /// - ESP32-P4: patch 0010 adds the UART board callback with
 ///   GPIO-matrix pin decode (UART0 native pads included), SPI
 ///   pin decode for GPSPI2 (CS signals 62..67), and I2S1 state
-///   plus raw TX capture. Still gated there: analog (no ADC
-///   model), I2S receive (no RX DMA pump), and DVP camera.
+///   plus raw TX capture. Patch 0018 adds the LP_ADC oneshot
+///   model behind `analog_set` (ADC1 GPIO16-23, ADC2 GPIO49-54),
+///   I2S0, and both ports' RX DMA pump, so analog and I2S route
+///   there too. Still gated there: DVP camera.
 /// - TWAI routes on both chips (patch 0015: S3 one controller,
 ///   P4 three, the shared esp-periph classic-CAN model): a claim
 ///   resolves to the controller whose RX pad the GPIO matrix
@@ -321,9 +323,6 @@ pub mod channels {
             "sdio-host" => Some("esp32sim has no SDIO slave controller model"),
             "dvp" if chip == "esp32p4" => {
                 Some("the P4 LCD_CAM camera receiver is not modelled; camera_frame is never pulled")
-            }
-            "analog" if chip == "esp32p4" => {
-                Some("esp32sim P4 has no ADC model (analog_set is a no-op)")
             }
             _ => None,
         }
@@ -649,7 +648,7 @@ pub mod channels {
             assert_eq!(gate_reason("esp32s3", "dvp"), None);
             assert!(gate_reason("esp32p4", "dvp").is_some());
             assert_eq!(gate_reason("esp32s3", "analog"), None);
-            assert!(gate_reason("esp32p4", "analog").is_some());
+            assert_eq!(gate_reason("esp32p4", "analog"), None);
         }
 
         #[test]

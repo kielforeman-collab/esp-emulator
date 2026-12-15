@@ -133,6 +133,19 @@ fn main() {
         println!("analog potentiometer round {round}: GPIO3 = {want_mv} mV");
     }
 
+    // Analog on the P4 wiring: wiper on GPIO20 (ADC1 channel 4).
+    let mut router = load(&examples, "analog-p4");
+    assert!(router.analog_claimed(0, 20));
+    let drives: Vec<(u32, u32)> = poll_payloads(&mut router, 0)
+        .into_iter()
+        .filter_map(|(_, p)| match p {
+            emulator_message::Payload::AnalogDrive(a) => Some((a.pin, a.millivolts)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drives, [(20, 1650)]);
+    println!("analog-p4 potentiometer: GPIO20 = 1650 mV");
+
     // EN: watchdog on WDI=GPIO4, RESET=EN. No kick inside the
     // startup window -> EnDrive low, then release queued
     // 200 ms ahead; EnLevel broadcast reaches it.
