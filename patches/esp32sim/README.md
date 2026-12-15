@@ -333,6 +333,36 @@ deliberately, re-apply, and re-run the firmware checks below.
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016.
 
+- `0018-esp32p4-adc-i2s0-rx.patch` (7 files, +408/−52): P4
+  ADC + I2S receive. New `esp32p4/src/adc.rs` models LP_ADC
+  (0x50127000), the RTC SAR controller stock `adc_oneshot`
+  drives: meas/atten/reader registers for both units, ADC1
+  ch0–7 = GPIO16–23, ADC2 ch0–5 = GPIO49–54 (pad bitmap and
+  attenuation field shifted by 2), conversion on START with
+  DONE + LP_ADC IRQ (source 9), data-invert bits, undriven
+  pads read 0. Calibration is IDF v5.5.5 curve-fitting
+  version-1 coefficients with the default zero-eFuse point
+  (digi 2300/2300/2350/2350 at 600/800/1200/2300 mV), so a
+  driven 1650 mV reads back 1650 mV through the firmware's
+  own calibration. The HP digital ADC (continuous/DMA,
+  0x500DE000) stays register RAM, unmodelled. I2S0 joins
+  I2S1 (both ports TX+RX): HP_SYS_CLKRST PERI_CLK_CTRL11–17
+  decoded for both directions of both ports, RX samples
+  scatter through the AHB-GDMA IN chain with EOF interrupts,
+  and the v2 receiver no longer refuses the default PCM
+  config while PCM_BYPASS is set (IDF leaves it that way).
+  I2S2 is unmodelled. Tests: esp-periph 158/158, esp32p4
+  66/66, esp32s3 173/173; clippy `-D warnings` clean
+  esp-periph + esp32p4. Live 2026-12-14: IDF v5.5.5
+  `adc_oneshot` on P4 with potentiometer.wasm (wiper
+  GPIO20): raw=1685 mv=1650, knob `more` -> raw=2023
+  mv=1980 exact; `i2s_echo` (I2S0, 16 kHz 32-bit stereo)
+  with inmp441/max98357a parts: tone=440 Hz peak=-12 dBFS
+  silent=0 ms. Verified applying byte-for-byte onto the
+  pre-change tree; pristine + 0001–0018 not re-verified
+  from a fresh clone (execution-risk approval needed), same
+  caveat as 0011/0013/0014/0015/0016/0017.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):

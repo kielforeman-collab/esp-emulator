@@ -785,13 +785,108 @@ S3 cable is the same link code at full speed.
   SPI slave model (~3–5 h); SDIO function attach
   CMD52/53 (~3–5 h) and SDIO slave controller (~4–6 h). No
   example part needs these yet.
-- P4: ADC model (~3–5 h), I2S1 RX DMA pump + I2S0
-  (~3–5 h), LCD_CAM camera receiver (~4–6 h), GPSPI3 +
+- P4: LCD_CAM camera receiver (~4–6 h), GPSPI3 +
   SPI DMA-to-board path (~2–4 h), UART baud source-clock
-  decode (~1 h).
+  decode (~1 h), HP continuous/DMA ADC (~3–5 h), I2S2
+  (~1–2 h).
 - S3 firmware-level proof once an Xtensa toolchain is
   available (~1–2 h: I2S/DVP/UART/SPI/analog boards).
 - Time-claim live proof needs a part that claims time
   (~1 h with a WAT test part).
 - Panel fallback if ever needed: wasmtime backend behind
   the same host API (~2–4 h) or native panel shim (~4–8 h).
+
+## Slice 3 remainder — P4 ADC + I2S RX (patch 0018, 2026-12-14)
+
+The analog claim and I2S receive now route on the P4 too.
+Recount exact: 30 wasm parts, 29 fully routed on their
+board's chip; the remaining partial is the P4 DVP gate
+(camera-p4 board), plus SPI-master/SDIO/SDIO-host claim
+kinds no example part claims. CSI stays gated on S3, DVP
+on P4; analog and I2S route on both chips.
+
+### esp32sim patch 0018
+
+`0018-esp32p4-adc-i2s0-rx.patch` (7 files, +408/−52). New
+`esp32p4/src/adc.rs`: LP_ADC at 0x50127000, the RTC SAR
+controller stock `adc_oneshot` drives (the HP digital ADC
+at 0x500DE000, continuous/DMA, stays register RAM and is
+labelled unmodelled). Both units: meas/atten/reader
+registers, ADC1 ch0–7 = GPIO16–23, ADC2 ch0–5 =
+GPIO49–54 with pad bitmap and attenuation field shifted
+by 2, conversion on START rising edge, DONE bit, LP_ADC
+IRQ source 9 while done + int_en, data-invert bits,
+lowest set pad wins, undriven pad reads 0. Calibration:
+IDF v5.5.5 `curve_fitting_coefficients.c` version-1
+two-term coefficients, default zero-eFuse point digi
+2300/2300/2350/2350 at 600/800/1200/2300 mV for
+attenuations 0–3, both units — a driven voltage reads
+back through the firmware's own calibration. I2S0 is
+modelled beside I2S1, both ports TX and RX:
+HP_SYS_CLKRST PERI_CLK_CTRL11–17 decoded for all four
+directions, RX samples scatter via the AHB-GDMA IN chain
+(EOF length writeback + IN_SUC_EOF), reboot carries both
+RX inputs and the analog drives. The v2 receiver also
+stopped refusing the default A-law PCM config while
+PCM_BYPASS is set — IDF leaves it that way, and the old
+refused-mask would have dropped every stock RX stream.
+I2S2 remains unmodelled.
+
+### Bridge and boards
+
+- `gate_reason`: analog routes on P4; remaining gates are
+  SPI-master/SDIO/SDIO-host both chips, CSI on S3, DVP on
+  P4. The P4 I2S-receive gated log is gone.
+- Deadlock fix found by the live proof: the RX-format
+  lookup held the router lock guard in the `if let`
+  scrutinee through the block, deadlocking the board-name
+  lookup inside (same bug class as the CSI slice). Bound
+  first now.
+- New board `examples/boards/analog-p4`: potentiometer
+  wiper on GPIO20 (ADC1 channel 4), knob at 1650 mV,
+  `part knob input more` -> 1980 mV. The audio board
+  (mic SD GPIO7, amp DIN GPIO6) is unchanged and now
+  works on the P4, since `i2s_echo` uses I2S_NUM_0.
+
+### Live proof (VM, 2026-12-14)
+
+ESP-IDF v5.5.5 `adc_oneshot` and `i2s_echo` built for
+ESP32-P4, bridge `--chip esp32p4 --unpaced`, real part
+wasm. Exact lines:
+
+```
+[bridge] analog drive applied on GPIO20: Const(1.65 V)
+ADC_ONESHOT: gpio=20 unit=1 channel=4
+ADC: read=0 raw=1685 mv=1650
+ADC_ONESHOT: done
+(part knob input more -> ok millivolts=1980 position=60)
+ADC: raw=2023 mv=1980
+
+[bridge] I2S0 RX format to part mic: 16000 Hz 2ch 32bit
+[bridge] I2S0 TX format to part amp: 16000 Hz 2ch 32bit
+I2S_ECHO: started rate=16000 bits=32 slots=2
+I2S_ECHO: tone=440 Hz peak=-12 dBFS silent=0 ms
+```
+
+1650 mV and 1980 mV read back exact through the
+firmware's calibration; the mic's 440 Hz −12 dBFS tone
+echoes with 0 ms silence (first report 435 Hz / 10 ms
+while the stream filled). Logs:
+`esp-live-runs/adc-i2s-p4/{adc,adc-more,i2s}.log`.
+
+### Tests (P4 ADC + I2S RX)
+
+- esp-periph 158/158 (+P4 calibration round-trip, +v2 PCM
+  bypass), esp32p4 66/66 (+LP_ADC oneshot both units,
+  +I2S clock decode, +I2S0 RX DMA scatter), esp32s3
+  173/173. Clippy `-D warnings` clean esp-periph +
+  esp32p4 (all targets).
+- Bridge 38/38 + 3 ignored (gate table: analog routed on
+  P4); esp-parts-host 9/9; channel_proof all PASS with
+  the analog-p4 line (GPIO20 = 1650 mV). Bridge clippy:
+  one pre-existing warning untouched.
+- Patch 0018 verified applying byte-for-byte onto the
+  pre-change tree (7 files cmp-identical). Pristine
+  09d6678 + 0001–0018 not re-verified from a fresh clone
+  (execution-risk approval needed), same caveat shape as
+  0011/0013/0014/0015/0016/0017.

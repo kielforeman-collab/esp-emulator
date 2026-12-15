@@ -34,7 +34,7 @@
 //!   (S3) and Time, and patch 0010 un-gates P4 UART/SPI/I2S-TX
 //!   (parts.rs channels module states which chips expose which
 //!   esp32sim callback; CSI/USB-host/SPI-master/SDIO and
-//!   P4 analog/I2S-RX/DVP are gated there, reason logged).
+//!   P4 DVP is gated there, reason logged; analog and I2S route on both chips since patch 0018).
 //!   TWAI routes on both chips (patch 0015, the shared
 //!   esp-periph classic-CAN model): claims resolve by routed
 //!   pads, TwaiBus/TwaiTx go to the part, TwaiRx injects at
@@ -525,9 +525,6 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
                         );
                     }
                 }
-            }
-            if matches!(cfg.chip, Chip::Esp32p4) && r.has_kind("i2s") {
-                eprintln!("[bridge] I2S receive gated on ESP32-P4: I2S1 RX has no DMA pump and I2S0 is unmodelled; I2S transmit routes");
             }
         }
     }
@@ -1069,7 +1066,11 @@ impl PartRuntime {
             // decoded rate (proto: a guessed rate is not sent).
             if port.rx_running {
                 if let (Some(din), Some(rate)) = (port.din_pin, port.rx_rate) {
-                    if let Some(idx) = router.lock().unwrap().i2s_in_part(din as u32) {
+                    // Bind first: a lock guard in the `if let`
+                    // scrutinee would live through the block and
+                    // deadlock the board_name lookup below.
+                    let rx_part = router.lock().unwrap().i2s_in_part(din as u32);
+                    if let Some(idx) = rx_part {
                         let format = I2sFormat {
                             receive: true,
                             sample_rate_hz: rate,
@@ -1138,8 +1139,7 @@ impl PartRuntime {
                 }
                 None => self.log_once(
                     "i2s-in-gated",
-                    "I2sIn dropped: this chip's I2S receiver has no host input (P4 RX gated)"
-                        .into(),
+                    "I2sIn dropped: this chip's I2S receiver has no host input".into(),
                 ),
             }
         }

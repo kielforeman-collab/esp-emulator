@@ -1,0 +1,3 @@
+{ "parts": {
+    "knob": { "module": "potentiometer.wasm", "pins": { "W": 20 } }
+} }
