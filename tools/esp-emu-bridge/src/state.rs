@@ -1,6 +1,7 @@
 //! State shared between the emulator thread and the TCP servers.
 
 use crate::frame::FrameTap;
+use crate::lock::{wait_poison, LockPoison};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -91,7 +92,7 @@ impl DsiTap {
                 self.commands.fetch_add(1, Ordering::SeqCst);
             }
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock_poison();
         // At most 4 frames queued; commands are small and kept.
         let queued_frames = q
             .iter()
@@ -120,7 +121,7 @@ impl DsiTap {
         // Under the queue lock, so a waiter's active-check + pop
         // is atomic against the claim (no steal in the window).
         {
-            let _q = self.queue.lock().unwrap();
+            let _q = self.queue.lock_poison();
             self.active_consumer.store(id, Ordering::SeqCst);
         }
         self.wake();
@@ -129,7 +130,7 @@ impl DsiTap {
     /// Drain pop for the active consumer only: a superseded
     /// writer gets `None` and leaves queued events untouched.
     pub fn pop_for(&self, consumer: u64) -> Option<DsiQueued> {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock_poison();
         if self.active_consumer.load(Ordering::SeqCst) != consumer {
             return None;
         }
@@ -153,7 +154,7 @@ impl DsiTap {
     /// time. No polling: `push`/`reset`/`claim_consumer`/`wake`
     /// notify the condvar.
     pub fn wait_event(&self, consumer: u64, seen_wake_gen: u64) -> (DsiWait, u64) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock_poison();
         loop {
             if self.active_consumer.load(Ordering::SeqCst) != consumer {
                 return (DsiWait::Superseded, self.wake_gen());
@@ -165,11 +166,11 @@ impl DsiTap {
             if gen != seen_wake_gen {
                 return (DsiWait::Woken, gen);
             }
-            q = self.wake.wait(q).unwrap();
+            q = wait_poison(&self.wake, q);
         }
     }
     pub fn reset(&self) {
-        self.queue.lock().unwrap().clear();
+        self.queue.lock_poison().clear();
         // Advance the generation even if the queue was empty: the
         // writer's encoder state is stale either way (audit H5).
         self.reset_gen.fetch_add(1, Ordering::SeqCst);
@@ -223,18 +224,27 @@ impl BridgeState {
 
     pub fn queue_touch(&self, ev: TouchEvent) {
         {
-            let mut st = self.touch_state.lock().unwrap();
+            let mut st = self.touch_state.lock_poison();
             match ev {
                 TouchEvent::Down(x, y) | TouchEvent::Tap(x, y) => *st = (true, x, y),
                 TouchEvent::Move(x, y) => *st = (st.0, x, y),
                 TouchEvent::Up => st.0 = false,
             }
         }
-        self.touch_queue.lock().unwrap().push(ev);
+        // Bounded (audit high 7 class): a control client
+        // flooding touch lines cannot grow this without
+        // limit; the oldest events drop, the latest position
+        // is what matters.
+        let mut queue = self.touch_queue.lock_poison();
+        if queue.len() >= 4096 {
+            let excess = queue.len() - 4095;
+            queue.drain(..excess);
+        }
+        queue.push(ev);
     }
 
     pub fn take_touch(&self) -> Vec<TouchEvent> {
-        std::mem::take(&mut *self.touch_queue.lock().unwrap())
+        std::mem::take(&mut *self.touch_queue.lock_poison())
     }
 
     /// Whole pin-level word for part_on_pins: input levels,
@@ -303,6 +313,17 @@ mod tests {
         let (wait, gen) = tap.wait_event(consumer, 0);
         assert!(matches!(wait, DsiWait::Woken));
         assert_eq!(gen, tap.wake_gen());
+    }
+
+    #[test]
+    fn touch_queue_bounded() {
+        let state = BridgeState::new("esp32s3");
+        for i in 0..10_000u16 {
+            state.queue_touch(TouchEvent::Move(i, i));
+        }
+        let taken = state.take_touch();
+        assert_eq!(taken.len(), 4096);
+        assert!(matches!(taken.last(), Some(TouchEvent::Move(9999, 9999))));
     }
 
     #[test]

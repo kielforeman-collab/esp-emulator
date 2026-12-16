@@ -9,9 +9,11 @@ so `examples/parts/*.wasm` run unchanged behind the bridge.
   configure → register, buffer protocol, failure-by-name.
 - `Router` — exclusive-claim checks, I2C/SPI/DSI/LCD lookups,
   poll/on_pins fan-out.
-- `board::load_board(path)` — board.json loading; modules
-  resolve from the board dir, `ESP_PARTS_DIR`, cwd, or
-  `examples/parts/<stem>` build output.
+- `board::load_board(path)` — board.json loading; module
+  paths must be confined relative paths (no absolute/`..`),
+  resolving from the board dir, then `ESP_PARTS_DIR` when
+  set, then `examples/parts/<stem>` build output. The cwd
+  is never searched.
 - `examples/panel_bench.rs` — panel-part throughput gate:
   `cargo run --release --example panel_bench -- <dsi_panel.wasm> [frames] [dirty]`
 

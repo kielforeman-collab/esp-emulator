@@ -30,6 +30,7 @@
 //! close); the GUI generates one per session and passes it to
 //! the bridge child via the environment, never argv.
 
+use crate::lock::LockPoison;
 use crate::state::{BridgeState, TouchEvent};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
@@ -72,15 +73,22 @@ impl Default for ControlConfig {
 /// Bind policy, checked on the resolved address before binding:
 /// non-loopback requires a token. Returns Ok(true) when the
 /// caller should warn loudly (non-loopback with token).
-fn check_bind(addr: &SocketAddr, token: &Option<String>) -> Result<bool, String> {
+/// Shared with cosim-tcp (audit high 10), which names its own
+/// token flag/env in the refusal.
+pub(crate) fn check_bind(
+    service: &str,
+    token_hint: &str,
+    addr: &SocketAddr,
+    token: &Option<String>,
+) -> Result<bool, String> {
     if addr.ip().is_loopback() {
         Ok(false)
     } else if token.is_some() {
         Ok(true)
     } else {
         Err(format!(
-            "control-tcp refusing non-loopback bind {addr} without a token: \
-             set --control-token or ESP_CONTROL_TOKEN, or bind 127.0.0.1"
+            "{service} refusing non-loopback bind {addr} without a token: \
+             set {token_hint}, or bind 127.0.0.1"
         ))
     }
 }
@@ -94,7 +102,12 @@ pub fn serve(addr: &str, state: Arc<BridgeState>, token: Option<String>) -> std:
         token,
         ..Default::default()
     };
-    match check_bind(&resolved, &cfg.token) {
+    match check_bind(
+        "control-tcp",
+        "--control-token or ESP_CONTROL_TOKEN",
+        &resolved,
+        &cfg.token,
+    ) {
         Ok(true) => eprintln!(
             "[bridge] WARNING: control-tcp binding non-loopback {resolved}; \
              token auth is on, but the channel is plaintext — anyone who \
@@ -180,7 +193,7 @@ fn reply(writer: &mut std::net::TcpStream, text: &str) -> bool {
 }
 
 /// Constant-time-ish token compare (length leak is fine here).
-fn token_matches(given: &str, want: &str) -> bool {
+pub(crate) fn token_matches(given: &str, want: &str) -> bool {
     given.len() == want.len()
         && given
             .bytes()
@@ -272,7 +285,7 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
         }
         ["part", "list"] => match &state.parts {
             Some(router) => {
-                let r = router.lock().unwrap();
+                let r = router.lock_poison();
                 let mut names: Vec<String> = vec!["display".into()];
                 for p in &r.parts {
                     if !names.contains(&p.board_name) {
@@ -290,17 +303,17 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
         ["part", "display", "input", "redraw"] => {
             state.tap.request_redraw();
             if let Some(router) = &state.parts {
-                let mut r = router.lock().unwrap();
+                let mut r = router.lock_poison();
                 if let Some(idx) = r.panel_part() {
                     r.parts[idx].on_input("redraw");
                 }
             }
-            state.panel_render_queue.lock().unwrap().clear();
+            state.panel_render_queue.lock_poison().clear();
             "ok".to_string()
         }
         ["part", name, "render"] => match &state.parts {
             Some(router) => {
-                let mut r = router.lock().unwrap();
+                let mut r = router.lock_poison();
                 match r.parts.iter().position(|p| p.board_name == *name) {
                     Some(idx) => {
                         let bands = r.render_bands(idx);
@@ -329,12 +342,12 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
             )
         }
         ["part", "touch", "state"] => {
-            let (down, x, y) = *state.touch_state.lock().unwrap();
+            let (down, x, y) = *state.touch_state.lock_poison();
             format!("ok down={} x={} y={}", down as u8, x, y)
         }
         ["part", name, "state"] => match &state.parts {
             Some(router) => {
-                let mut r = router.lock().unwrap();
+                let mut r = router.lock_poison();
                 match r.part_named(name).and_then(|p| p.state()) {
                     Some(st) if !st.values.is_empty() => format!(
                         "ok {}",
@@ -356,7 +369,7 @@ pub fn dispatch(cmd: &str, state: &BridgeState) -> Option<String> {
             }
             _ => match &state.parts {
                 Some(router) => {
-                    let mut r = router.lock().unwrap();
+                    let mut r = router.lock_poison();
                     match r.part_named(name) {
                         Some(p) => {
                             p.on_input(input);
@@ -382,9 +395,9 @@ fn hex(bytes: &[u8]) -> String {
 /// poll at a time, in order; `Some("ok")` is nothing new.
 fn panel_render_reply(state: &BridgeState) -> Option<String> {
     let router = state.parts.as_ref()?;
-    let mut queue = state.panel_render_queue.lock().unwrap();
+    let mut queue = state.panel_render_queue.lock_poison();
     if queue.is_empty() {
-        let mut r = router.lock().unwrap();
+        let mut r = router.lock_poison();
         let idx = r.panel_part()?;
         queue.extend(r.render_bands(idx));
     }
@@ -550,11 +563,17 @@ mod tests {
         let lo: SocketAddr = "127.0.0.1:5556".parse().unwrap();
         let any: SocketAddr = "0.0.0.0:5556".parse().unwrap();
         let lan: SocketAddr = "192.168.1.10:5556".parse().unwrap();
-        assert_eq!(check_bind(&lo, &None), Ok(false));
-        assert_eq!(check_bind(&lo, &Some("t".into())), Ok(false));
-        assert!(check_bind(&any, &None).is_err());
-        assert!(check_bind(&lan, &None).is_err());
-        assert_eq!(check_bind(&any, &Some("t".into())), Ok(true));
+        assert_eq!(check_bind("control-tcp", "hint", &lo, &None), Ok(false));
+        assert_eq!(
+            check_bind("control-tcp", "hint", &lo, &Some("t".into())),
+            Ok(false)
+        );
+        assert!(check_bind("control-tcp", "hint", &any, &None).is_err());
+        assert!(check_bind("control-tcp", "hint", &lan, &None).is_err());
+        assert_eq!(
+            check_bind("control-tcp", "hint", &any, &Some("t".into())),
+            Ok(true)
+        );
         // serve() itself refuses before binding.
         let err = serve("0.0.0.0:0", Arc::new(state()), None).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);

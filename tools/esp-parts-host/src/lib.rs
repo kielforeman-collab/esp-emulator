@@ -7,9 +7,10 @@
 //!   not 1; shared-buffer protocol exactly as PART_ABI.md states
 //!   (host asks `part_buffer`/`part_buffer_len` before every use,
 //!   never writes more than the buffer holds, a return longer
-//!   than the buffer reads as 0, one memory capped at 64 MiB
-//!   in aggregate — initial size checked at load, growth via
-//!   StoreLimits, plus table/instance caps).
+//!   than the buffer reads as 0; at most one memory, capped
+//!   at 64 MiB total — declared initial size checked at load,
+//!   growth via StoreLimits — plus at most 4 tables of at
+//!   most 65,536 elements each and one instance).
 //! - Every entry point runs under a wasmi fuel budget (audit
 //!   blocker 3): a part that loops traps out-of-fuel and fails
 //!   by name instead of hanging the emulator under the router
@@ -48,9 +49,12 @@ use wasmi::{Engine, Linker, Memory, Module, Store, TypedFunc};
 /// PART_ABI.md: the command-line host caps part memory at 64 MiB.
 const MEMORY_CAP: usize = 64 << 20;
 /// Aggregate store caps (audit high 6): one instance, one
-/// memory (so MEMORY_CAP is the aggregate, not per-memory),
-/// a handful of tables with bounded elements. A Rust part
-/// has one table sized by its function count (thousands).
+/// memory (so MEMORY_CAP is the 64 MiB total, not per-memory;
+/// wasmi's memory_size/table_elements limits are per memory /
+/// per table, hence the count caps beside them), at most
+/// MAX_TABLES tables of at most MAX_TABLE_ELEMENTS elements
+/// each. A Rust part has one table sized by its function
+/// count (thousands).
 const MAX_TABLES: usize = 4;
 const MAX_TABLE_ELEMENTS: usize = 65_536;
 /// Fuel budgets per entry point (audit blocker 3). Sized from
@@ -1687,6 +1691,35 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(err.contains("instantiate"), "{err}");
+        // The caps are aggregate, not just about the exported
+        // memory: a second memory, a non-exported oversized
+        // memory, and a fifth table are all refused at load
+        // (the StoreLimits counts, enforced at instantiation).
+        for (tag, wat) in [
+            (
+                "two memories",
+                r#"(module (memory (export "memory") 1) (memory 1)
+                     (func (export "part_abi_version") (result i32) i32.const 1))"#,
+            ),
+            (
+                "non-exported oversized memory",
+                r#"(module (memory 2048)
+                     (func (export "part_abi_version") (result i32) i32.const 1))"#,
+            ),
+            (
+                "five tables",
+                r#"(module (memory (export "memory") 1)
+                     (table 1 funcref) (table 1 funcref) (table 1 funcref)
+                     (table 1 funcref) (table 1 funcref)
+                     (func (export "part_abi_version") (result i32) i32.const 1))"#,
+            ),
+        ] {
+            let wasm = wat::parse_str(wat).unwrap();
+            assert!(
+                Part::load("big", &wasm, &PartConfig::default()).is_err(),
+                "{tag} must be refused at load"
+            );
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! cannot be retroactively withdrawn if the part NACKs (logged;
 //! the GT911 part ACKs its address, so AGC is unaffected).
 
+use crate::lock::LockPoison;
 use esp_parts_host::proto::*;
 use esp_parts_host::Router;
 use std::collections::VecDeque;
@@ -64,7 +65,7 @@ impl PartI2cDevice {
                 continues,
             })),
         };
-        let mut router = self.router.lock().unwrap();
+        let mut router = self.router.lock_poison();
         let part = router.parts.get_mut(self.part)?;
         match part.on_bus(&req) {
             Ok(reply) => Some(reply),
@@ -127,7 +128,7 @@ impl esp_periph::i2c::I2cDevice for PartI2cDevice {
 pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
     let mut out: Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> = Vec::new();
     let claims: Vec<(usize, u32)> = {
-        let r = router.lock().unwrap();
+        let r = router.lock_poison();
         r.parts
             .iter()
             .enumerate()
@@ -195,7 +196,9 @@ const R5_FUNCTION: u32 = 0x02 << 8;
 const R5_RANGE: u32 = 0x01 << 8;
 const CIS_ADDR: u32 = 0x1000;
 /// CIS: CISTPL_MANFID (vendor 0x02d9, device 0x0001), CISTPL_END.
-const CIS: [u8; 11] = [0x20, 0x04, 0xd9, 0x02, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00];
+const CIS: [u8; 11] = [
+    0x20, 0x04, 0xd9, 0x02, 0x01, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00,
+];
 
 impl PartSdioDevice {
     pub fn new(
@@ -223,7 +226,7 @@ impl PartSdioDevice {
             correlation_id: CORRELATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             op: Some(bus_request::Op::Sdio(transfer)),
         };
-        let mut router = self.router.lock().unwrap();
+        let mut router = self.router.lock_poison();
         let part = router.parts.get_mut(self.part)?;
         match part.on_bus(&req) {
             Ok(reply) => Some(reply),
@@ -239,7 +242,13 @@ impl PartSdioDevice {
             0x00 => 0x22, // CCCR 2.00, SDIO 2.00
             0x01 => 0x02, // SD 2.00
             0x02 => self.ioe,
-            0x03 => if self.ioe & 2 != 0 { 2 } else { 0 }, // IOR: ready once enabled
+            0x03 => {
+                if self.ioe & 2 != 0 {
+                    2
+                } else {
+                    0
+                }
+            } // IOR: ready once enabled
             0x04 => self.ien,
             0x05 => {
                 if self.irq.load(std::sync::atomic::Ordering::SeqCst) {
@@ -252,7 +261,7 @@ impl PartSdioDevice {
             0x08 => 0x17, // card capability, as the C6 slave reports
             0x09..=0x0b => (CIS_ADDR >> (8 * (addr - 0x09))) as u8,
             0x10 | 0x11 => (self.blksz[0] >> (8 * (addr - 0x10))) as u8,
-            0x13 => 0, // no high-speed mode offered
+            0x13 => 0,     // no high-speed mode offered
             0x100 => 0x00, // FBR1: no standard interface code
             0x109..=0x10b => (CIS_ADDR >> (8 * (addr - 0x109))) as u8,
             0x110 | 0x111 => (self.blksz[1] >> (8 * (addr - 0x110))) as u8,
@@ -397,7 +406,9 @@ impl esp_periph::sdmmc::SdDevice for PartSdioDevice {
                 if arg >> 16 == 1 {
                     let was = self.state;
                     self.state = 3;
-                    Ok(SdResponse::Short(if was == 2 { 3 << 9 } else { 4 << 9 } | 1 << 8))
+                    Ok(SdResponse::Short(
+                        if was == 2 { 3 << 9 } else { 4 << 9 } | 1 << 8,
+                    ))
                 } else {
                     self.state = 2;
                     Err(SdCmdError::NoResponse)
@@ -482,11 +493,7 @@ impl esp_periph::sdmmc::SdDevice for PartSdioDevice {
         Ok(())
     }
 
-    fn write_data(
-        &mut self,
-        _now: u64,
-        data: &[u8],
-    ) -> Result<(), esp_periph::sdmmc::SdDataError> {
+    fn write_data(&mut self, _now: u64, data: &[u8]) -> Result<(), esp_periph::sdmmc::SdDataError> {
         use esp_periph::sdmmc::SdDataError;
         let Some(x) = &mut self.xfer else {
             return Err(SdDataError::NoCrcStatus);
@@ -734,6 +741,85 @@ pub mod channels {
         }
     }
 
+    /// Largest assembled camera frame kept (audit high 7).
+    /// Legit frames: 1280x800 RGB565 is 2 MiB, 1920x1080
+    /// raw10-in-u16 is ~4 MiB. Pieces past the cap drop the
+    /// whole in-progress frame (named once by the caller) and
+    /// the rest of that frame's pieces are discarded until
+    /// its end_of_frame, so a part that never ends a frame
+    /// cannot grow host memory without bound.
+    pub const MAX_CAM_FRAME_BYTES: usize = 32 << 20;
+    /// Assembled frames waiting per receiver; past this the
+    /// oldest drops (a camera's backlog is latency).
+    const MAX_CAM_FRAMES: usize = 4;
+    /// UartRx backlog cap: the proto's own number — past a
+    /// 64 KiB backlog the firmware has not taken, bytes drop
+    /// as a receiver nobody reads overflows.
+    pub const MAX_UART_RX_BYTES: usize = 64 * 1024;
+
+    /// One receiver's camera frame assembly (DVP or CSI).
+    #[derive(Default)]
+    pub struct CamAssembler {
+        pieces: Vec<u8>,
+        frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
+        /// Dropping the rest of an over-cap frame.
+        discarding: bool,
+    }
+
+    impl CamAssembler {
+        /// Feed one piece. Returns false when the piece pushed
+        /// the frame over the cap and the frame was dropped
+        /// whole (the caller names it once).
+        pub fn push(&mut self, frame: &CamFrame) -> bool {
+            if self.discarding {
+                if frame.end_of_frame {
+                    self.discarding = false;
+                }
+                return true;
+            }
+            if self.pieces.len().saturating_add(frame.data.len()) > MAX_CAM_FRAME_BYTES {
+                self.pieces.clear();
+                self.pieces.shrink_to_fit();
+                self.discarding = !frame.end_of_frame;
+                return false;
+            }
+            self.pieces.extend_from_slice(&frame.data);
+            if frame.end_of_frame {
+                let data = Arc::new(std::mem::take(&mut self.pieces));
+                if self.frames.len() >= MAX_CAM_FRAMES {
+                    self.frames.pop_front();
+                }
+                self.frames.push_back((frame.width, frame.height, data));
+            }
+            true
+        }
+
+        pub fn pop(&mut self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+            self.frames.pop_front()
+        }
+    }
+
+    /// Queue UartRx data in <=128-byte chunks under the
+    /// backlog cap; returns the bytes dropped past the cap.
+    pub fn push_uart_rx(
+        queue: &mut VecDeque<(u8, u32, Vec<u8>)>,
+        pin: u8,
+        baud: u32,
+        data: &[u8],
+    ) -> usize {
+        let mut queued: usize = queue.iter().map(|(_, _, d)| d.len()).sum();
+        let mut dropped = 0;
+        for chunk in data.chunks(128) {
+            if queued + chunk.len() > MAX_UART_RX_BYTES {
+                dropped += chunk.len();
+            } else {
+                queued += chunk.len();
+                queue.push_back((pin, baud, chunk.to_vec()));
+            }
+        }
+        dropped
+    }
+
     #[derive(Default)]
     struct Inner {
         /// UartRx bytes waiting for the board uart_rx callback:
@@ -744,13 +830,10 @@ pub mod channels {
         /// esp32sim's framing check.
         uart_baud: HashMap<usize, u32>,
         logged: HashSet<&'static str>,
-        /// Assembled camera frames waiting for the receiver's
-        /// next pull, and the pieces of the frame being built.
-        cam_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
-        cam_pieces: Vec<u8>,
-        /// The CSI claimant's assembled frames, likewise.
-        csi_frames: VecDeque<(u32, u32, Arc<Vec<u8>>)>,
-        csi_pieces: Vec<u8>,
+        /// DVP / CSI camera frame assembly (capped, audit
+        /// high 7).
+        cam: CamAssembler,
+        csi: CamAssembler,
         /// DAT1 as the SDIO part last asserted it (SdioInterrupt).
         sdio_irq: Arc<std::sync::atomic::AtomicBool>,
     }
@@ -774,17 +857,17 @@ pub mod channels {
         }
 
         fn log_once(&self, key: &'static str, msg: String) {
-            if self.inner.lock().unwrap().logged.insert(key) {
+            if self.inner.lock_poison().logged.insert(key) {
                 eprintln!("[bridge] {msg}");
             }
         }
 
         pub fn uses_uart_pins(&self) -> bool {
-            self.router.lock().unwrap().has_uart_claims()
+            self.router.lock_poison().has_uart_claims()
         }
 
         pub fn uses_spi_pins(&self) -> bool {
-            self.router.lock().unwrap().has_spi_claims()
+            self.router.lock_poison().has_spi_claims()
         }
 
         fn cycle_ns(&self, cycle: u64) -> u64 {
@@ -798,7 +881,7 @@ pub mod channels {
         /// for uart_rx at once.
         pub fn uart_tx(&self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
             let now_ns = self.cycle_ns(cycle);
-            let r = self.router.lock().unwrap();
+            let r = self.router.lock_poison();
             let Some(idx) = (0..64u32).find_map(|pin| {
                 (route.tx_pins & (1u64 << pin) != 0)
                     .then(|| r.uart_part(pin))
@@ -807,7 +890,7 @@ pub mod channels {
                 return; // nobody claimed this pad: reaches no device
             };
             if let Some(baud) = route.baud {
-                self.inner.lock().unwrap().uart_baud.insert(idx, baud);
+                self.inner.lock_poison().uart_baud.insert(idx, baud);
             }
             let part_name = r.parts[idx].board_name.clone();
             drop(r);
@@ -818,7 +901,7 @@ pub mod channels {
                     route.port, route.baud
                 ),
             );
-            let mut r = self.router.lock().unwrap();
+            let mut r = self.router.lock_poison();
             r.parts[idx].on_message(&EmulatorMessage {
                 sim_time_ns: now_ns,
                 payload: Some(emulator_message::Payload::UartTx(UartTx {
@@ -836,8 +919,7 @@ pub mod channels {
         /// Device-to-chip bytes for esp32sim's uart_rx callback.
         pub fn uart_rx(&self) -> Vec<esp_soc::uart::UartInput> {
             self.inner
-                .lock()
-                .unwrap()
+                .lock_poison()
                 .uart_rx
                 .drain(..)
                 .map(|(pin, baud, data)| esp_soc::uart::UartInput::new(pin, baud, data))
@@ -857,7 +939,7 @@ pub mod channels {
         }
 
         pub fn queue_uart_rx(&self, part: usize, data: &[u8]) {
-            let claim = self.router.lock().unwrap().uart_claim(part);
+            let claim = self.router.lock_poison().uart_claim(part);
             let Some((_, rx_pin)) = claim else {
                 self.log_once(
                     "uart-rx-unclaimed",
@@ -865,7 +947,7 @@ pub mod channels {
                 );
                 return;
             };
-            let baud = self.inner.lock().unwrap().uart_baud.get(&part).copied();
+            let baud = self.inner.lock_poison().uart_baud.get(&part).copied();
             let Some(baud) = baud else {
                 // No TX seen on this line yet, so the firmware's
                 // baud is unknown; bytes sent before the driver
@@ -876,11 +958,17 @@ pub mod channels {
                 );
                 return;
             };
-            let mut inner = self.inner.lock().unwrap();
-            for chunk in data.chunks(128) {
-                inner
-                    .uart_rx
-                    .push_back((rx_pin as u8, baud, chunk.to_vec()));
+            let dropped = {
+                let mut inner = self.inner.lock_poison();
+                push_uart_rx(&mut inner.uart_rx, rx_pin as u8, baud, data)
+            };
+            if dropped > 0 {
+                self.log_once(
+                    "uart-rx-backlog",
+                    format!(
+                        "UartRx backlog over {MAX_UART_RX_BYTES} bytes: excess dropped                          (firmware is not reading; further drops not logged)"
+                    ),
+                );
             }
         }
 
@@ -895,7 +983,7 @@ pub mod channels {
             rx_len: usize,
         ) -> Vec<u8> {
             let undriven = vec![0xFF; rx_len];
-            let r = self.router.lock().unwrap();
+            let r = self.router.lock_poison();
             let claims: Vec<(usize, u32)> = r
                 .parts
                 .iter()
@@ -943,7 +1031,7 @@ pub mod channels {
                 "spi-routed",
                 format!("SPI{host} transfer routed to part {part_name} by chip select"),
             );
-            let mut r = self.router.lock().unwrap();
+            let mut r = self.router.lock_poison();
             match r.parts[idx].on_bus_expect(&req, rx_len > 0) {
                 Ok(Some(reply)) if reply.ack => {
                     let mut data = reply.data;
@@ -965,11 +1053,12 @@ pub mod channels {
         /// receiver's next pull (`camera_frame` / `csi_frame`).
         /// At most four wait per receiver; past that the oldest
         /// drops (a camera's backlog is latency, per the proto).
-        /// A frame from a part with neither claim is dropped and
-        /// said once.
+        /// An assembled frame over the cap drops whole, said
+        /// once (audit high 7). A frame from a part with
+        /// neither claim is dropped and said once.
         pub fn queue_cam_frame(&self, part: usize, frame: &CamFrame) {
             let (dvp, csi) = {
-                let r = self.router.lock().unwrap();
+                let r = self.router.lock_poison();
                 (r.dvp_part() == Some(part), r.csi_part() == Some(part))
             };
             if !dvp && !csi {
@@ -979,44 +1068,47 @@ pub mod channels {
                 );
                 return;
             }
-            let mut guard = self.inner.lock().unwrap();
-            let inner = &mut *guard;
-            let (pieces, frames) = if csi {
-                (&mut inner.csi_pieces, &mut inner.csi_frames)
-            } else {
-                (&mut inner.cam_pieces, &mut inner.cam_frames)
-            };
-            pieces.extend_from_slice(&frame.data);
-            if frame.end_of_frame {
-                let data = Arc::new(std::mem::take(pieces));
-                if frames.len() >= 4 {
-                    frames.pop_front();
+            let kept = {
+                let mut inner = self.inner.lock_poison();
+                if csi {
+                    inner.csi.push(frame)
+                } else {
+                    inner.cam.push(frame)
                 }
-                frames.push_back((frame.width, frame.height, data));
+            };
+            if !kept {
+                self.log_once(
+                    "camframe-oversize",
+                    format!(
+                        "CamFrame from part {part} over {MAX_CAM_FRAME_BYTES} bytes                          assembled: frame dropped whole (further drops not logged)"
+                    ),
+                );
             }
         }
 
         /// The next assembled camera frame for the receiver, if
         /// the sensor part has sent one.
         pub fn camera_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
-            self.inner.lock().unwrap().cam_frames.pop_front()
+            self.inner.lock_poison().cam.pop()
         }
 
         /// The next assembled CSI frame for the bridge's DW-GDMA
         /// pull, if the sensor part has sent one.
         pub fn csi_frame(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
-            self.inner.lock().unwrap().csi_frames.pop_front()
+            self.inner.lock_poison().csi.pop()
         }
 
         /// The SDIO function device for the board's sdio claimant
         /// (exclusive), fresh per guest reset; `slot` is the host
         /// slot it sits on, named in each SdioTransfer.
-        pub fn sdio_device(
-            &self,
-            slot: u32,
-        ) -> Option<Box<dyn esp_periph::sdmmc::SdDevice>> {
-            let idx = self.router.lock().unwrap().parts_with("sdio").into_iter().next()?;
-            let irq = self.inner.lock().unwrap().sdio_irq.clone();
+        pub fn sdio_device(&self, slot: u32) -> Option<Box<dyn esp_periph::sdmmc::SdDevice>> {
+            let idx = self
+                .router
+                .lock_poison()
+                .parts_with("sdio")
+                .into_iter()
+                .next()?;
+            let irq = self.inner.lock_poison().sdio_irq.clone();
             Some(Box::new(PartSdioDevice::new(
                 self.router.clone(),
                 idx,
@@ -1029,11 +1121,10 @@ pub mod channels {
         /// DAT1 asserted or released. Returns false when the part
         /// holds no SdioClaim.
         pub fn set_sdio_irq(&self, part: usize, asserted: bool) -> bool {
-            let holds = self.router.lock().unwrap().parts_with("sdio").contains(&part);
+            let holds = self.router.lock_poison().parts_with("sdio").contains(&part);
             if holds {
                 self.inner
-                    .lock()
-                    .unwrap()
+                    .lock_poison()
                     .sdio_irq
                     .store(asserted, std::sync::atomic::Ordering::SeqCst);
             }
@@ -1071,7 +1162,17 @@ pub mod channels {
             // Routed on both chips after patches 0010 + 0015 (TWAI)
             // + 0017 (USB host queue, port 0).
             for kind in [
-                "uart", "spi", "i2s", "time", "en", "i2c", "gpio", "twai", "usb-host", "spi-master", "sdio",
+                "uart",
+                "spi",
+                "i2s",
+                "time",
+                "en",
+                "i2c",
+                "gpio",
+                "twai",
+                "usb-host",
+                "spi-master",
+                "sdio",
             ] {
                 assert_eq!(gate_reason("esp32s3", kind), None, "{kind} s3");
                 assert_eq!(gate_reason("esp32p4", kind), None, "{kind} p4");
@@ -1182,6 +1283,66 @@ pub mod channels {
             };
             let got = proto_to_can_frame(&remote).unwrap();
             assert_eq!((got.dlc, got.data.len()), (2, 0));
+        }
+
+        fn cam_piece(data: Vec<u8>, end_of_frame: bool) -> CamFrame {
+            CamFrame {
+                data,
+                end_of_frame,
+                width: 4,
+                height: 2,
+                ..Default::default()
+            }
+        }
+
+        /// Audit high 7: pieces without end_of_frame cannot
+        /// grow without bound; the over-cap frame drops whole,
+        /// its remaining pieces are discarded, and the next
+        /// well-formed frame assembles normally.
+        #[test]
+        fn cam_assembler_caps_pieces_without_end_of_frame() {
+            let mut a = CamAssembler::default();
+            let piece = vec![0u8; 1 << 20];
+            let mut kept = true;
+            for _ in 0..40 {
+                kept = a.push(&cam_piece(piece.clone(), false));
+                if !kept {
+                    break;
+                }
+            }
+            assert!(!kept, "over-cap frame must drop");
+            assert!(a.pop().is_none(), "dropped frame never queues");
+            // Rest of the dropped frame is discarded, even a
+            // piece that would fit on its own.
+            assert!(a.push(&cam_piece(vec![1, 2, 3], false)));
+            assert!(a.push(&cam_piece(vec![4], true)));
+            assert!(a.pop().is_none());
+            // Next frame assembles and queues.
+            assert!(a.push(&cam_piece(vec![9, 9], false)));
+            assert!(a.push(&cam_piece(vec![8], true)));
+            let (w, h, data) = a.pop().unwrap();
+            assert_eq!((w, h, &data[..]), (4, 2, &[9, 9, 8][..]));
+            // Frame queue stays at four, oldest dropping.
+            for i in 0..6u8 {
+                assert!(a.push(&cam_piece(vec![i], true)));
+            }
+            let mut got = Vec::new();
+            while let Some((_, _, d)) = a.pop() {
+                got.push(d[0]);
+            }
+            assert_eq!(got, vec![2, 3, 4, 5]);
+        }
+
+        /// Audit high 7 / proto: UartRx backlog caps at 64 KiB.
+        #[test]
+        fn uart_rx_backlog_capped() {
+            let mut q: VecDeque<(u8, u32, Vec<u8>)> = VecDeque::new();
+            assert_eq!(push_uart_rx(&mut q, 5, 115200, &[7u8; 1000]), 0);
+            let dropped = push_uart_rx(&mut q, 5, 115200, &vec![7u8; MAX_UART_RX_BYTES]);
+            assert!(dropped > 0);
+            let queued: usize = q.iter().map(|(_, _, d)| d.len()).sum();
+            assert!(queued <= MAX_UART_RX_BYTES, "{queued}");
+            assert!(q.iter().all(|(_, _, d)| d.len() <= 128));
         }
 
         #[test]

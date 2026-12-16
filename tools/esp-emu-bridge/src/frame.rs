@@ -13,6 +13,7 @@
 //! nothing new). See docs/protocol-freeze.md and gui rgb.rs
 //! `parse_render_reply`.
 
+use crate::lock::LockPoison;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -70,7 +71,7 @@ impl FrameTap {
     /// until a render poll asks for pixels.
     pub fn push_rgb565_shared(&self, width: u32, height: u32, rgb565: Arc<[u8]>) {
         let seq = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.latest.lock().unwrap() = Some(RawFrame {
+        *self.latest.lock_poison() = Some(RawFrame {
             width,
             height,
             rgb565,
@@ -80,31 +81,30 @@ impl FrameTap {
 
     pub fn geometry(&self) -> Option<(u32, u32)> {
         self.latest
-            .lock()
-            .unwrap()
+            .lock_poison()
             .as_ref()
             .map(|f| (f.width, f.height))
     }
 
     /// `part display input redraw`: next render sends the full frame.
     pub fn request_redraw(&self) {
-        *self.redraw.lock().unwrap() = true;
+        *self.redraw.lock_poison() = true;
     }
 
     /// Forget sent state (guest reset): next render is a full frame.
     pub fn reset(&self) {
-        *self.sent.lock().unwrap() = None;
-        *self.redraw.lock().unwrap() = true;
+        *self.sent.lock_poison() = None;
+        *self.redraw.lock_poison() = true;
     }
 
     /// The `part display render` reply line (without newline).
     pub fn render_reply(&self) -> String {
-        let raw = match self.latest.lock().unwrap().clone() {
+        let raw = match self.latest.lock_poison().clone() {
             Some(f) => f,
             None => return "ok".to_string(),
         };
-        let redraw = std::mem::take(&mut *self.redraw.lock().unwrap());
-        let mut sent = self.sent.lock().unwrap();
+        let redraw = std::mem::take(&mut *self.redraw.lock_poison());
+        let mut sent = self.sent.lock_poison();
         if !redraw {
             if let Some(prev) = sent.as_ref() {
                 if prev.seq == raw.seq {
