@@ -49,10 +49,12 @@
 mod control;
 mod cosim;
 mod frame;
+mod lock;
 mod parts;
 mod shim;
 mod state;
 
+use lock::LockPoison;
 use shim::{Chip, ShimArgs};
 use state::{BridgeState, DsiQueued, TouchEvent};
 use std::sync::atomic::Ordering;
@@ -132,7 +134,7 @@ impl esp_soc::BoardModel for CrowPanelBoard {
         // D0..D7, PCLK, HREF, VSYNC from the DVP claim, so the
         // receiver model knows the wiring the board declared.
         let router = self.router.as_ref()?;
-        let r = router.lock().unwrap();
+        let r = router.lock_poison();
         let idx = r.dvp_part()?;
         r.parts[idx].claims.iter().find_map(|c| match &c.what {
             Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
@@ -180,7 +182,7 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     }
 
     fn touch(&mut self, x: u16, y: u16, down: bool) {
-        self.touch.lock().unwrap().update(x, y, down);
+        self.touch.lock_poison().update(x, y, down);
     }
     fn sdio_devices(&mut self) -> Vec<Box<dyn esp_periph::sdmmc::SdDevice>> {
         // Patch 0021: the sdio claimant as a function on the slot
@@ -302,7 +304,7 @@ impl esp_soc::BoardModel for DsiPanelBoard {
     fn camera_dvp_pins(&self) -> Option<[u8; 11]> {
         // D0..D7, PCLK, HREF, VSYNC from the DVP claim, as on S3.
         let router = self.router.as_ref()?;
-        let r = router.lock().unwrap();
+        let r = router.lock_poison();
         let idx = r.dvp_part()?;
         r.parts[idx].claims.iter().find_map(|c| match &c.what {
             Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
@@ -358,7 +360,7 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         out
     }
     fn touch(&mut self, x: u16, y: u16, down: bool) {
-        self.touch.lock().unwrap().update(x, y, down);
+        self.touch.lock_poison().update(x, y, down);
     }
 }
 
@@ -380,7 +382,7 @@ fn feed_dsi_part(
     pixels: &[u8],
 ) {
     use esp_parts_host::proto::*;
-    let mut r = router.lock().unwrap();
+    let mut r = router.lock_poison();
     let Some(idx) = r.dsi_part(0) else { return };
     let format = match raw_type {
         2 => DpiPixelFormat::Rgb565Le,
@@ -422,7 +424,7 @@ fn feed_lcd_part(
     rgb565: &[u8],
 ) {
     use esp_parts_host::proto::*;
-    let mut r = router.lock().unwrap();
+    let mut r = router.lock_poison();
     let Some(idx) = r.lcd_part() else { return };
     let format = DpiPixelFormat::Rgb565Le as i32;
     if feed.format_changed(w, h, format) {
@@ -540,7 +542,7 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
         // claims work, the gated kind is named here and its
         // messages are dropped-and-said, never silent.
         {
-            let r = router.lock().unwrap();
+            let r = router.lock_poison();
             for part in &r.parts {
                 for claim in &part.claims {
                     let kind = esp_parts_host::claim_kind(claim);
@@ -593,8 +595,15 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
     {
         let state = state.clone();
         let addr = cfg.cosim_addr.clone();
+        // Token: flag wins, else ESP_COSIM_TOKEN. Empty env =
+        // unset. Separate from the control token (cosim.rs).
+        let token = cfg.cosim_token.clone().or_else(|| {
+            std::env::var("ESP_COSIM_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        });
         std::thread::spawn(move || {
-            if let Err(e) = cosim::serve(&addr, state) {
+            if let Err(e) = cosim::serve(&addr, state, token) {
                 eprintln!("[bridge] cosim-tcp failed: {e}");
                 std::process::exit(1);
             }
@@ -734,6 +743,37 @@ fn prepare<S: esp_soc::Soc>(
 /// GPIO/analog/EN drives in part time (guest ns since the last
 /// chip reset, plus wall time while EN holds the guest — the
 /// board's clock goes on while the chip is held, PART_ABI.md).
+/// Part-fed queue caps (audit high 7). A part polls at most
+/// 256 messages per drain, but nothing stopped it refilling
+/// every host queue faster than the guest drains them, or
+/// stamping messages at sim_time_ns = u64::MAX so they sit
+/// queued forever. Caps are generous against legit parts
+/// (a 512-width pulse is 513 edges; a poll drain is 256
+/// messages); past a cap the message drops whole and is
+/// named once per queue. Due times clamp to
+/// MAX_DUE_AHEAD_NS past now instead of dropping, so a part
+/// scheduling far ahead still lands, just sooner.
+const MAX_DUE_AHEAD_NS: u64 = 60_000_000_000; // 60 s of guest time
+const MAX_EDGES: usize = 65_536;
+const MAX_ANALOG: usize = 4_096;
+const MAX_EN_QUEUE: usize = 4_096;
+const MAX_I2S_PIECES: usize = 1_024;
+const MAX_I2S_BYTES: usize = 4 << 20;
+const MAX_TWAI_RX: usize = 4_096;
+const MAX_PENDING_TRANSFERS: usize = 256;
+/// Per-transfer payload cap for queued USB/SPI/SDIO-host
+/// transfers (proto cuts SPI at 32,767 B and USB IN at
+/// 128 KiB; 1 MiB leaves bulk-OUT headroom).
+const MAX_TRANSFER_BYTES: usize = 1 << 20;
+/// Stored TimeGrant credit cap, same horizon as due times.
+const MAX_TIME_GRANT_NS: u64 = MAX_DUE_AHEAD_NS;
+
+/// A poll message's due time: never in the past (the old
+/// behaviour), never more than MAX_DUE_AHEAD_NS ahead.
+fn clamp_due(now_ns: u64, sim_time_ns: u64) -> u64 {
+    sim_time_ns.clamp(now_ns, now_ns.saturating_add(MAX_DUE_AHEAD_NS))
+}
+
 #[derive(Default)]
 struct PartRuntime {
     edges: Vec<(u64, u8, bool)>,
@@ -817,6 +857,21 @@ impl PartRuntime {
         }
     }
 
+    /// Queue admission under a cap (audit high 7): false =
+    /// drop the message whole, named once per queue.
+    fn admit(&mut self, len: usize, cap: usize, key: &'static str, what: &str, name: &str) -> bool {
+        if len < cap {
+            return true;
+        }
+        self.log_once(
+            key,
+            format!(
+                "{what} queue full ({cap}) — message from part {name} dropped                  (further drops not logged)"
+            ),
+        );
+        false
+    }
+
     fn part_now_ns<S: esp_soc::Soc>(&self, m: &esp_soc::Machine<S>) -> u64 {
         let guest_ns = (m.seconds() * 1e9) as u64;
         guest_ns
@@ -830,7 +885,7 @@ impl PartRuntime {
     fn poll(&mut self, cfg: &ShimArgs, state: &BridgeState, now_ns: u64, levels: u64) {
         let Some(router) = &state.parts else { return };
         let msgs = {
-            let mut r = router.lock().unwrap();
+            let mut r = router.lock_poison();
             if levels != self.last_pin_levels {
                 self.last_pin_levels = levels;
                 r.on_pins_all(levels, now_ns);
@@ -844,23 +899,39 @@ impl PartRuntime {
         for (name, msg) in msgs {
             use esp_parts_host::proto::emulator_message::Payload;
             let idx = {
-                let r = router.lock().unwrap();
+                let r = router.lock_poison();
                 r.parts.iter().position(|p| p.board_name == name)
             };
             let Some(idx) = idx else { continue };
-            let due = msg.sim_time_ns.max(now_ns);
+            let due = clamp_due(now_ns, msg.sim_time_ns);
             match msg.payload {
                 Some(Payload::GpioDrive(d)) => {
-                    self.edges.push((due, d.pin as u8, d.level));
+                    if self.admit(
+                        self.edges.len(),
+                        MAX_EDGES,
+                        "edges-full",
+                        "GPIO edge",
+                        &name,
+                    ) {
+                        self.edges.push((due, d.pin as u8, d.level));
+                    }
                 }
                 Some(Payload::PulseDrive(p)) => {
-                    let mut at = due;
-                    let mut level = p.first_level;
-                    self.edges.push((at, p.pin as u8, level));
-                    for width in p.widths_ns.iter().take(512) {
-                        at += *width as u64;
-                        level = !level;
+                    // Whole pulse or nothing; edge times clamp
+                    // like due times, so a width run cannot
+                    // schedule past the horizon or overflow.
+                    let edges = 1 + p.widths_ns.len().min(512);
+                    if self.edges.len() + edges <= MAX_EDGES {
+                        let mut at = due;
+                        let mut level = p.first_level;
                         self.edges.push((at, p.pin as u8, level));
+                        for width in p.widths_ns.iter().take(512) {
+                            at = clamp_due(now_ns, at.saturating_add(*width as u64));
+                            level = !level;
+                            self.edges.push((at, p.pin as u8, level));
+                        }
+                    } else {
+                        self.admit(MAX_EDGES, MAX_EDGES, "edges-full", "GPIO edge", &name);
                     }
                 }
                 Some(Payload::UartRx(_)) => {
@@ -869,14 +940,22 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::AnalogDrive(a)) => {
-                    if router.lock().unwrap().analog_claimed(idx, a.pin) {
-                        let volts = parts::channels::analog_volts(a.millivolts);
-                        self.last_analog.insert(a.pin as u8, volts);
-                        self.analog.push((
-                            due,
-                            a.pin as u8,
-                            esp_periph::AnalogSource::Const(volts),
-                        ));
+                    if router.lock_poison().analog_claimed(idx, a.pin) {
+                        if self.admit(
+                            self.analog.len(),
+                            MAX_ANALOG,
+                            "analog-full",
+                            "analog drive",
+                            &name,
+                        ) {
+                            let volts = parts::channels::analog_volts(a.millivolts);
+                            self.last_analog.insert(a.pin as u8, volts);
+                            self.analog.push((
+                                due,
+                                a.pin as u8,
+                                esp_periph::AnalogSource::Const(volts),
+                            ));
+                        }
                     } else {
                         self.log_once(
                             "analog-unclaimed",
@@ -885,7 +964,7 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::AnalogWave(w)) => {
-                    let claimed = router.lock().unwrap().analog_claimed(idx, w.pin);
+                    let claimed = router.lock_poison().analog_claimed(idx, w.pin);
                     if !claimed {
                         self.log_once(
                             "analog-unclaimed",
@@ -898,7 +977,15 @@ impl PartRuntime {
                             "analog-wave-refused",
                             format!("AnalogWave from part {name} refused whole ({} voltages, period {} ns)", w.millivolts.len(), w.period_ns),
                         );
-                    } else if !w.millivolts.is_empty() {
+                    } else if !w.millivolts.is_empty()
+                        && self.admit(
+                            self.analog.len(),
+                            MAX_ANALOG,
+                            "analog-full",
+                            "analog drive",
+                            &name,
+                        )
+                    {
                         let samples: Vec<f32> = w
                             .millivolts
                             .iter()
@@ -924,8 +1011,16 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::EnDrive(e)) => {
-                    if router.lock().unwrap().en_claimed(idx) {
-                        self.en_queue.push((due, idx, e.level));
+                    if router.lock_poison().en_claimed(idx) {
+                        if self.admit(
+                            self.en_queue.len(),
+                            MAX_EN_QUEUE,
+                            "en-full",
+                            "EN drive",
+                            &name,
+                        ) {
+                            self.en_queue.push((due, idx, e.level));
+                        }
                     } else {
                         self.log_once(
                             "en-unclaimed",
@@ -934,7 +1029,24 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::I2sIn(i)) => {
-                    self.i2s_in.push((idx, i.pcm));
+                    let queued: usize = self.i2s_in.iter().map(|(_, pcm)| pcm.len()).sum();
+                    if self.admit(
+                        self.i2s_in.len(),
+                        MAX_I2S_PIECES,
+                        "i2s-full",
+                        "I2sIn",
+                        &name,
+                    ) && queued.saturating_add(i.pcm.len()) <= MAX_I2S_BYTES
+                    {
+                        self.i2s_in.push((idx, i.pcm));
+                    } else if queued.saturating_add(i.pcm.len()) > MAX_I2S_BYTES {
+                        self.log_once(
+                            "i2s-full",
+                            format!(
+                                "I2sIn backlog over {MAX_I2S_BYTES} bytes — piece from                                  part {name} dropped (further drops not logged)"
+                            ),
+                        );
+                    }
                 }
                 Some(Payload::CamFrame(f)) => {
                     if let Some(ch) = &state.channels {
@@ -942,13 +1054,12 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::TimeGrant(g)) => {
-                    let holds = router
-                        .lock()
-                        .unwrap()
-                        .parts_with("time")
-                        .contains(&idx);
+                    let holds = router.lock_poison().parts_with("time").contains(&idx);
                     if holds {
-                        *self.time_grants.entry(idx).or_insert(0) += g.advance_ns;
+                        // Saturating and capped: an advance_ns
+                        // of u64::MAX used to overflow here.
+                        let grant = self.time_grants.entry(idx).or_insert(0);
+                        *grant = grant.saturating_add(g.advance_ns).min(MAX_TIME_GRANT_NS);
                         self.time_waiting_sent.remove(&idx);
                     } else {
                         self.log_once(
@@ -961,27 +1072,84 @@ impl PartRuntime {
                     // Scheduled at its start-of-frame (proto
                     // TwaiRx); service_channels injects it
                     // into the resolved controller.
-                    self.twai_rx.push((due, idx, rx));
+                    if self.admit(
+                        self.twai_rx.len(),
+                        MAX_TWAI_RX,
+                        "twai-full",
+                        "TwaiRx",
+                        &name,
+                    ) {
+                        self.twai_rx.push((due, idx, rx));
+                    }
                 }
                 Some(Payload::SpiMasterTransfer(t)) => {
                     // Scheduled at its stamped start (proto
                     // SpiMasterTransfer); service_spi_master
                     // clocks it into the resolved slave and
-                    // answers every one.
-                    self.spi_pending.push((due, idx, t));
+                    // answers every one admitted.
+                    if t.tx.len() > MAX_TRANSFER_BYTES {
+                        self.log_once(
+                            "spi-oversize",
+                            format!(
+                                "SpiMasterTransfer from part {name} is {} bytes, over                                  the {MAX_TRANSFER_BYTES}-byte cap: dropped",
+                                t.tx.len()
+                            ),
+                        );
+                    } else if self.admit(
+                        self.spi_pending.len(),
+                        MAX_PENDING_TRANSFERS,
+                        "spi-full",
+                        "SpiMasterTransfer",
+                        &name,
+                    ) {
+                        self.spi_pending.push((due, idx, t));
+                    }
                 }
                 Some(Payload::UsbTransfer(t)) => {
                     // Scheduled at its stamped start (proto
                     // UsbTransfer); service_usb submits it to
-                    // the async queue and answers every one.
-                    self.usb_pending.push((due, idx, t));
+                    // the async queue and answers every one
+                    // admitted.
+                    if t.data.len() > MAX_TRANSFER_BYTES {
+                        self.log_once(
+                            "usb-oversize",
+                            format!(
+                                "UsbTransfer from part {name} is {} bytes, over                                  the {MAX_TRANSFER_BYTES}-byte cap: dropped",
+                                t.data.len()
+                            ),
+                        );
+                    } else if self.admit(
+                        self.usb_pending.len(),
+                        MAX_PENDING_TRANSFERS,
+                        "usb-full",
+                        "UsbTransfer",
+                        &name,
+                    ) {
+                        self.usb_pending.push((due, idx, t));
+                    }
                 }
                 Some(Payload::SdioHostTransfer(t)) => {
                     // Scheduled at its stamped start (proto
                     // SdioHostTransfer); service_sdio_host runs
                     // it against the chip's SDIO slave and
-                    // answers every one.
-                    self.sdio_pending.push((due, idx, t));
+                    // answers every one admitted.
+                    let bytes = t.transfer.as_ref().map_or(0, |x| x.data.len());
+                    if bytes > MAX_TRANSFER_BYTES {
+                        self.log_once(
+                            "sdio-oversize",
+                            format!(
+                                "SdioHostTransfer from part {name} is {bytes} bytes,                                  over the {MAX_TRANSFER_BYTES}-byte cap: dropped"
+                            ),
+                        );
+                    } else if self.admit(
+                        self.sdio_pending.len(),
+                        MAX_PENDING_TRANSFERS,
+                        "sdio-full",
+                        "SdioHostTransfer",
+                        &name,
+                    ) {
+                        self.sdio_pending.push((due, idx, t));
+                    }
                 }
                 Some(Payload::SdioInterrupt(i)) => {
                     // DAT1 from the sdio claimant (patch 0021).
@@ -992,9 +1160,7 @@ impl PartRuntime {
                     if !routed {
                         self.log_once(
                             "sdio-int-unclaimed",
-                            format!(
-                                "SdioInterrupt from part {name} without an SdioClaim dropped"
-                            ),
+                            format!("SdioInterrupt from part {name} without an SdioClaim dropped"),
                         );
                     }
                 }
@@ -1058,7 +1224,7 @@ impl PartRuntime {
                     }
                 );
                 if let Some(router) = &state.parts {
-                    router.lock().unwrap().broadcast_en(line, at);
+                    router.lock_poison().broadcast_en(line, at);
                 }
                 transition = Some(line);
             }
@@ -1091,7 +1257,7 @@ impl PartRuntime {
         for port in m.bus.i2s_ports() {
             let tx_part = (0..64u32).find_map(|pin| {
                 (port.dout_pins & (1u64 << pin) != 0)
-                    .then(|| router.lock().unwrap().i2s_out_part(pin))
+                    .then(|| router.lock_poison().i2s_out_part(pin))
                     .flatten()
             });
             if let Some(idx) = tx_part {
@@ -1110,12 +1276,12 @@ impl PartRuntime {
                                 format!(
                                     "I2S{} TX format to part {}: {rate} Hz {}ch {}bit",
                                     port.port,
-                                    router.lock().unwrap().parts[idx].board_name,
+                                    router.lock_poison().parts[idx].board_name,
                                     port.tx_channels,
                                     port.tx_bits
                                 ),
                             );
-                            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                            router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                                 sim_time_ns: now_ns,
                                 payload: Some(emulator_message::Payload::I2sFormat(format)),
                             });
@@ -1131,7 +1297,7 @@ impl PartRuntime {
                         format!(
                             "I2S{} TX PCM to part {} ({} bytes in first delivery)",
                             port.port,
-                            router.lock().unwrap().parts[idx].board_name,
+                            router.lock_poison().parts[idx].board_name,
                             bytes.len()
                         ),
                     );
@@ -1140,7 +1306,7 @@ impl PartRuntime {
                     let frame = ((port.tx_channels * port.tx_bits) / 8).max(1) as usize;
                     let piece = (4096 / frame).max(1) * frame;
                     for chunk in bytes.chunks(piece) {
-                        router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                        router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                             sim_time_ns: now_ns,
                             payload: Some(emulator_message::Payload::I2sOut(I2sOut {
                                 pcm: chunk.to_vec(),
@@ -1156,7 +1322,7 @@ impl PartRuntime {
                     // Bind first: a lock guard in the `if let`
                     // scrutinee would live through the block and
                     // deadlock the board_name lookup below.
-                    let rx_part = router.lock().unwrap().i2s_in_part(din as u32);
+                    let rx_part = router.lock_poison().i2s_in_part(din as u32);
                     if let Some(idx) = rx_part {
                         let format = I2sFormat {
                             receive: true,
@@ -1173,12 +1339,12 @@ impl PartRuntime {
                                 format!(
                                     "I2S{} RX format to part {}: {rate} Hz {}ch {}bit",
                                     port.port,
-                                    router.lock().unwrap().parts[idx].board_name,
+                                    router.lock_poison().parts[idx].board_name,
                                     port.rx_channels,
                                     port.rx_bits
                                 ),
                             );
-                            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                            router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                                 sim_time_ns: now_ns,
                                 payload: Some(emulator_message::Payload::I2sFormat(format)),
                             });
@@ -1237,17 +1403,17 @@ impl PartRuntime {
                 if capturing {
                     self.dvp_session += 1;
                 }
-                let dvp_idx = router.lock().unwrap().dvp_part();
+                let dvp_idx = router.lock_poison().dvp_part();
                 if let Some(idx) = dvp_idx {
                     self.log_once(
                         "dvp-format",
                         format!(
                             "DVP capturing={capturing} session {} to part {}",
                             self.dvp_session,
-                            router.lock().unwrap().parts[idx].board_name
+                            router.lock_poison().parts[idx].board_name
                         ),
                     );
-                    router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                         sim_time_ns: now_ns,
                         payload: Some(emulator_message::Payload::DvpFormat(DvpFormat {
                             capturing,
@@ -1274,17 +1440,17 @@ impl PartRuntime {
                 if capturing && !was_capturing {
                     self.csi_session += 1;
                 }
-                let csi_idx = router.lock().unwrap().csi_part();
+                let csi_idx = router.lock_poison().csi_part();
                 if let Some(idx) = csi_idx {
                     self.log_once(
                         "csi-format",
                         format!(
                             "CSI capturing={capturing} lanes={lanes} session {} to part {}",
                             self.csi_session,
-                            router.lock().unwrap().parts[idx].board_name
+                            router.lock_poison().parts[idx].board_name
                         ),
                     );
-                    router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                    router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                         sim_time_ns: now_ns,
                         payload: Some(emulator_message::Payload::CsiFormat(CsiFormat {
                             capturing,
@@ -1313,11 +1479,11 @@ impl PartRuntime {
         use esp_soc::usb_host::queue::{QueueEvent, QueueStatus, QueuedTransfer, UsbQueue};
         use esp_soc::SocBus;
         let Some(router) = &state.parts else { return };
-        let claim = router.lock().unwrap().usb_host_claim();
+        let claim = router.lock_poison().usb_host_claim();
         let Some((idx, port)) = claim else {
             // No claim: refuse whatever arrived.
             for (_, from, t) in std::mem::take(&mut self.usb_pending) {
-                router.lock().unwrap().parts[from].on_message(&EmulatorMessage {
+                router.lock_poison().parts[from].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::UsbResult(UsbResult {
                         id: t.id,
@@ -1338,7 +1504,7 @@ impl PartRuntime {
                     ),
                 );
                 for (_, from, t) in std::mem::take(&mut self.usb_pending) {
-                    router.lock().unwrap().parts[from].on_message(&EmulatorMessage {
+                    router.lock_poison().parts[from].on_message(&EmulatorMessage {
                         sim_time_ns: now_ns,
                         payload: Some(emulator_message::Payload::UsbResult(UsbResult {
                             id: t.id,
@@ -1354,7 +1520,7 @@ impl PartRuntime {
                 Ok(()) => {
                     eprintln!(
                         "[bridge] usb-host claim by part {}: cable attached on port 0, part enumerates the device",
-                        router.lock().unwrap().parts[idx].board_name
+                        router.lock_poison().parts[idx].board_name
                     );
                     self.usb = Some((idx, UsbQueue::new()));
                 }
@@ -1408,7 +1574,7 @@ impl PartRuntime {
                     eprintln!(
                         "[bridge] usb-host link {} ({speed:?}) to part {}",
                         if attached { "attached" } else { "detached" },
-                        router.lock().unwrap().parts[idx].board_name
+                        router.lock_poison().parts[idx].board_name
                     );
                     emulator_message::Payload::UsbLink(UsbLink {
                         attached,
@@ -1444,7 +1610,7 @@ impl PartRuntime {
                     })
                 }
             };
-            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+            router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                 sim_time_ns: now_ns,
                 payload: Some(payload),
             });
@@ -1479,7 +1645,7 @@ impl PartRuntime {
             }
         }
         self.spi_finish = waiting;
-        let claims = router.lock().unwrap().spi_master_claims();
+        let claims = router.lock_poison().spi_master_claims();
         if claims.is_empty() && self.spi_pending.is_empty() {
             self.spi_fast_chunks = false;
             return;
@@ -1539,13 +1705,15 @@ impl PartRuntime {
                     (false, Vec::new())
                 }
             };
-            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+            router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                 sim_time_ns: end,
-                payload: Some(emulator_message::Payload::SpiMasterResult(SpiMasterResult {
-                    id: t.id,
-                    selected,
-                    rx,
-                })),
+                payload: Some(emulator_message::Payload::SpiMasterResult(
+                    SpiMasterResult {
+                        id: t.id,
+                        selected,
+                        rx,
+                    },
+                )),
             });
         }
         self.spi_pending = pending;
@@ -1565,7 +1733,7 @@ impl PartRuntime {
         let mut waiting = Vec::new();
         for (due, idx, t) in std::mem::take(&mut self.sdio_pending) {
             if all || due <= now_ns {
-                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::SdioHostResult(SdioHostResult {
                         id: t.id,
@@ -1598,7 +1766,7 @@ impl PartRuntime {
         use esp_parts_host::proto::*;
         use esp_soc::SocBus;
         let Some(router) = &state.parts else { return };
-        let claimant = router.lock().unwrap().sdio_host_claim();
+        let claimant = router.lock_poison().sdio_host_claim();
         self.sdio_fast_chunks = claimant.is_some();
         if claimant.is_none() && self.sdio_pending.is_empty() {
             return;
@@ -1607,8 +1775,11 @@ impl PartRuntime {
         if let (Some(idx), Some(asserted)) = (claimant, level) {
             if self.sdio_irq_sent != Some(asserted) {
                 self.sdio_irq_sent = Some(asserted);
-                eprintln!("[bridge] SDIO DAT1 {}", if asserted { "asserted" } else { "released" });
-                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                eprintln!(
+                    "[bridge] SDIO DAT1 {}",
+                    if asserted { "asserted" } else { "released" }
+                );
+                router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::SdioInterrupt(SdioInterrupt {
                         asserted,
@@ -1678,7 +1849,7 @@ impl PartRuntime {
                     }
                 }
             };
-            router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+            router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                 sim_time_ns: now_ns,
                 payload: Some(emulator_message::Payload::SdioHostResult(SdioHostResult {
                     id: t.id,
@@ -1693,8 +1864,11 @@ impl PartRuntime {
         if let (Some(idx), Some(asserted)) = (claimant, m.bus.sdio_slave_interrupt()) {
             if self.sdio_irq_sent != Some(asserted) {
                 self.sdio_irq_sent = Some(asserted);
-                eprintln!("[bridge] SDIO DAT1 {}", if asserted { "asserted" } else { "released" });
-                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                eprintln!(
+                    "[bridge] SDIO DAT1 {}",
+                    if asserted { "asserted" } else { "released" }
+                );
+                router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::SdioInterrupt(SdioInterrupt {
                         asserted,
@@ -1725,7 +1899,7 @@ impl PartRuntime {
         use esp_parts_host::proto::*;
         use esp_soc::SocBus;
         let Some(router) = &state.parts else { return };
-        let claims = router.lock().unwrap().twai_claims();
+        let claims = router.lock_poison().twai_claims();
         if claims.is_empty() {
             return;
         }
@@ -1768,13 +1942,13 @@ impl PartRuntime {
                 self.twai_bus_sent.insert((*idx, rx_pin), bus);
                 eprintln!(
                     "[bridge] TWAI bus to part {}: controller {} online={} listen_only={} bitrate={}",
-                    router.lock().unwrap().parts[*idx].board_name,
+                    router.lock_poison().parts[*idx].board_name,
                     bus.controller,
                     bus.online,
                     bus.listen_only,
                     bus.bitrate
                 );
-                router.lock().unwrap().parts[*idx].on_message(&EmulatorMessage {
+                router.lock_poison().parts[*idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::TwaiBus(bus)),
                 });
@@ -1803,9 +1977,9 @@ impl PartRuntime {
                     frame.dlc,
                     frame.data,
                     acked,
-                    router.lock().unwrap().parts[*idx].board_name
+                    router.lock_poison().parts[*idx].board_name
                 );
-                router.lock().unwrap().parts[*idx].on_message(&EmulatorMessage {
+                router.lock_poison().parts[*idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
                         frame: Some(parts::channels::can_frame_to_proto(&frame)),
@@ -1819,7 +1993,7 @@ impl PartRuntime {
         self.twai_rx.sort_by_key(|(due, _, _)| *due);
         let mut waiting = Vec::new();
         for (due, idx, rx) in std::mem::take(&mut self.twai_rx) {
-            let claim = router.lock().unwrap().twai_claim(idx, rx.rx_pin);
+            let claim = router.lock_poison().twai_claim(idx, rx.rx_pin);
             let Some(claim) = claim else {
                 self.log_once(
                     "twai-rx-unclaimed",
@@ -1904,7 +2078,7 @@ impl PartRuntime {
     /// holder that has granted nothing stops the chip.
     fn time_budget_ns(&self, state: &BridgeState) -> Option<u64> {
         let router = state.parts.as_ref()?;
-        let holders = router.lock().unwrap().parts_with("time");
+        let holders = router.lock_poison().parts_with("time");
         if holders.is_empty() {
             return None;
         }
@@ -1921,12 +2095,12 @@ impl PartRuntime {
     fn time_waiting(&mut self, state: &BridgeState, now_ns: u64) {
         use esp_parts_host::proto::*;
         let Some(router) = &state.parts else { return };
-        let holders = router.lock().unwrap().parts_with("time");
+        let holders = router.lock_poison().parts_with("time");
         for idx in holders {
             if self.time_grants.get(&idx).copied().unwrap_or(0) == 0
                 && self.time_waiting_sent.insert(idx)
             {
-                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                     sim_time_ns: now_ns,
                     payload: Some(emulator_message::Payload::TimeWaiting(TimeWaiting {})),
                 });
@@ -1952,7 +2126,7 @@ impl PartRuntime {
             m.bus
                 .analog_set(pin, esp_periph::AnalogSource::Const(volts));
         }
-        state.panel_render_queue.lock().unwrap().clear();
+        state.panel_render_queue.lock_poison().clear();
         self.i2s_format_sent.clear();
         self.i2s_rx_route.clear();
         self.i2s_in.clear();
@@ -1978,13 +2152,15 @@ impl PartRuntime {
         if let Some(router) = &state.parts {
             use esp_parts_host::proto::*;
             for (_, idx, t) in std::mem::take(&mut self.spi_pending) {
-                router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                     sim_time_ns: 0,
-                    payload: Some(emulator_message::Payload::SpiMasterResult(SpiMasterResult {
-                        id: t.id,
-                        selected: false,
-                        rx: Vec::new(),
-                    })),
+                    payload: Some(emulator_message::Payload::SpiMasterResult(
+                        SpiMasterResult {
+                            id: t.id,
+                            selected: false,
+                            rx: Vec::new(),
+                        },
+                    )),
                 });
             }
         } else {
@@ -2024,7 +2200,7 @@ impl PartRuntime {
                                 sent,
                             }),
                         };
-                        router.lock().unwrap().parts[idx].on_message(&EmulatorMessage {
+                        router.lock_poison().parts[idx].on_message(&EmulatorMessage {
                             sim_time_ns: 0,
                             payload: Some(payload),
                         });
@@ -2035,11 +2211,11 @@ impl PartRuntime {
         self.twai_fast_chunks = state
             .parts
             .as_ref()
-            .is_some_and(|r| r.lock().unwrap().has_kind("twai"));
+            .is_some_and(|r| r.lock_poison().has_kind("twai"));
         if let Some(router) = &state.parts {
             let levels = m.bus.gpio_input();
             self.last_pin_levels = levels;
-            router.lock().unwrap().on_pins_all(levels, 0);
+            router.lock_poison().on_pins_all(levels, 0);
         }
     }
 }
@@ -2063,14 +2239,14 @@ fn run_machine<S: esp_soc::Soc>(
         ..Default::default()
     };
     if let Some(router) = &state.parts {
-        router.lock().unwrap().on_pins_all(m.bus.gpio_input(), 0);
-        if router.lock().unwrap().has_kind("i2s") {
+        router.lock_poison().on_pins_all(m.bus.gpio_input(), 0);
+        if router.lock_poison().has_kind("i2s") {
             // Keep raw TX frames for the claiming part (patch 0010).
             m.bus.i2s_capture(true);
         }
-        runtime.twai_fast_chunks = router.lock().unwrap().has_kind("twai");
-        runtime.spi_fast_chunks = router.lock().unwrap().has_kind("spi-master");
-        runtime.sdio_fast_chunks = router.lock().unwrap().has_kind("sdio-host");
+        runtime.twai_fast_chunks = router.lock_poison().has_kind("twai");
+        runtime.spi_fast_chunks = router.lock_poison().has_kind("spi-master");
+        runtime.sdio_fast_chunks = router.lock_poison().has_kind("sdio-host");
     }
     eprintln!(
         "[bridge] running {} (guest console follows)",
@@ -2098,7 +2274,7 @@ fn run_machine<S: esp_soc::Soc>(
                 TouchEvent::Tap(x, y) => format!("tap:{x},{y}"),
             };
             let routed = state.parts.as_ref().is_some_and(|router| {
-                let mut r = router.lock().unwrap();
+                let mut r = router.lock_poison();
                 match r.part_named("touch") {
                     Some(p) => {
                         p.on_input(&part_input);
@@ -2113,7 +2289,7 @@ fn run_machine<S: esp_soc::Soc>(
                         m.bus.touch_input(x, y, true);
                     }
                     TouchEvent::Up => {
-                        let (_, x, y) = *state.touch_state.lock().unwrap();
+                        let (_, x, y) = *state.touch_state.lock_poison();
                         m.bus.touch_input(x, y, false);
                     }
                     TouchEvent::Tap(x, y) => {
@@ -2124,9 +2300,9 @@ fn run_machine<S: esp_soc::Soc>(
         }
         if let Some(at) = pending_up {
             if Instant::now() >= at {
-                let (_, x, y) = *state.touch_state.lock().unwrap();
+                let (_, x, y) = *state.touch_state.lock_poison();
                 m.bus.touch_input(x, y, false);
-                state.touch_state.lock().unwrap().0 = false;
+                state.touch_state.lock_poison().0 = false;
                 pending_up = None;
             }
         }
@@ -2309,6 +2485,27 @@ mod tests {
             pending_up_after(&TouchEvent::Tap(1, 2), later),
             Some(later + Duration::from_millis(150))
         );
+    }
+
+    /// Audit high 7: far-future due times clamp to the
+    /// horizon instead of queueing forever; past times land
+    /// now, as before.
+    #[test]
+    fn due_times_clamped() {
+        assert_eq!(clamp_due(1_000, 500), 1_000);
+        assert_eq!(clamp_due(1_000, 2_000), 2_000);
+        assert_eq!(clamp_due(1_000, u64::MAX), 1_000 + MAX_DUE_AHEAD_NS);
+        assert_eq!(clamp_due(u64::MAX - 10, u64::MAX), u64::MAX);
+    }
+
+    /// Audit high 7: queue admission stops at the cap.
+    #[test]
+    fn queue_admission_caps() {
+        let mut rt = PartRuntime::default();
+        assert!(rt.admit(0, 4, "t-full", "test", "part"));
+        assert!(rt.admit(3, 4, "t-full", "test", "part"));
+        assert!(!rt.admit(4, 4, "t-full", "test", "part"));
+        assert!(!rt.admit(100, 4, "t-full", "test", "part"));
     }
 
     #[test]

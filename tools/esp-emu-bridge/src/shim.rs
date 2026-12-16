@@ -56,12 +56,26 @@ impl Chip {
     }
 }
 
+/// Largest flash / PSRAM the bridge will configure (audit
+/// high 9). Real boards top out at 32 MiB flash and 32 MiB
+/// PSRAM (muse/AGC); 64 MiB leaves headroom without letting a
+/// crafted HEX record or a `--flash-mb 100000` ask the host
+/// for gigabytes.
+pub const MAX_FLASH_MB: usize = 64;
+pub const MAX_PSRAM_MB: usize = 64;
+/// Largest raw firmware image accepted, and largest firmware
+/// file read at all (HEX text for a 64 MiB image is under
+/// 3x the raw size; the file cap is checked before reading).
+pub const MAX_IMAGE_BYTES: usize = MAX_FLASH_MB << 20;
+const MAX_FIRMWARE_FILE_BYTES: u64 = 256 << 20;
+
 /// Flash size for an image: image length rounded up to MiB, never
-/// below the board minimum. This is the sizing that keeps
-/// `write_flash` from panicking on our longer-than-default images.
+/// below the board minimum, never above the cap. This is the
+/// sizing that keeps `write_flash` from panicking on our
+/// longer-than-default images.
 pub fn flash_mb_for(chip: Chip, image_len: usize) -> usize {
     let need = image_len.div_ceil(1 << 20);
-    need.max(chip.min_flash_mb())
+    need.max(chip.min_flash_mb()).min(MAX_FLASH_MB)
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +89,15 @@ pub struct ShimArgs {
     /// GUI can pass it without argv exposure). Required for a
     /// non-loopback control bind (audit blocker 4).
     pub control_token: Option<String>,
+    /// cosim-tcp auth token (`--cosim-token`; the
+    /// `ESP_COSIM_TOKEN` env fallback is read in main).
+    /// Required for a non-loopback cosim bind; when set, the
+    /// consumer must send an `auth <token>` frame before its
+    /// Register (audit high 10). Separate from the control
+    /// token: the GUI sets that one per session and its cosim
+    /// client does not auth, so reusing it would break the
+    /// GUI-spawned bridge.
+    pub cosim_token: Option<String>,
     pub board: Option<String>,
     pub net: Option<String>,
     /// Explicit overrides (bridge-only flags, for bring-up/tests).
@@ -91,7 +114,7 @@ pub struct ShimArgs {
 pub const USAGE: &str =
     "usage: esp-emu-bridge --chip esp32s3|esp32p4 --firmware <merged.bin|.hex> \
 --cosim-tcp 127.0.0.1:5597 --control-tcp 127.0.0.1:5556 [--net user] [--cosim-board <board.json>] \
-[--flash-mb N] [--psram-mb N] [--unpaced] [--speed-limit X] [--control-token TOKEN]";
+[--flash-mb N] [--psram-mb N] [--unpaced] [--speed-limit X] [--control-token TOKEN] [--cosim-token TOKEN]";
 
 pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut chip = None;
@@ -105,6 +128,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut unpaced = false;
     let mut speed_limit = None;
     let mut control_token = None;
+    let mut cosim_token = None;
     let mut i = 0;
     let value = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
         *i += 1;
@@ -121,18 +145,29 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
             "--cosim-board" => board = Some(value(args, &mut i, "--cosim-board")?),
             "--net" => net = Some(value(args, &mut i, "--net")?),
             "--flash-mb" => {
-                flash_mb = Some(
-                    value(args, &mut i, "--flash-mb")?
-                        .parse()
-                        .map_err(|_| "--flash-mb needs a number".to_string())?,
-                )
+                let v: usize = value(args, &mut i, "--flash-mb")?
+                    .parse()
+                    .map_err(|_| "--flash-mb needs a number".to_string())?;
+                if !(1..=MAX_FLASH_MB).contains(&v) {
+                    return Err(format!("--flash-mb must be 1..={MAX_FLASH_MB}"));
+                }
+                flash_mb = Some(v);
             }
             "--psram-mb" => {
-                psram_mb = Some(
-                    value(args, &mut i, "--psram-mb")?
-                        .parse()
-                        .map_err(|_| "--psram-mb needs a number".to_string())?,
-                )
+                let v: usize = value(args, &mut i, "--psram-mb")?
+                    .parse()
+                    .map_err(|_| "--psram-mb needs a number".to_string())?;
+                if v > MAX_PSRAM_MB {
+                    return Err(format!("--psram-mb must be 0..={MAX_PSRAM_MB}"));
+                }
+                psram_mb = Some(v);
+            }
+            "--cosim-token" => {
+                let v = value(args, &mut i, "--cosim-token")?;
+                if v.is_empty() {
+                    return Err("--cosim-token must not be empty".to_string());
+                }
+                cosim_token = Some(v);
             }
             "--control-token" => {
                 let v = value(args, &mut i, "--control-token")?;
@@ -161,6 +196,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
         cosim_addr,
         control_addr,
         control_token,
+        cosim_token,
         board,
         net,
         flash_mb,
@@ -218,11 +254,24 @@ pub fn hex_to_raw(text: &[u8]) -> Result<Vec<u8>, String> {
         let data = &bytes[4..4 + count];
         match bytes[3] {
             0x00 => {
-                let at = base + addr;
-                if image.len() < at + count {
-                    image.resize(at + count, 0xFF);
+                // Cap before allocating (audit high 9): one
+                // record at a far extended-linear address used
+                // to resize the image to ~4 GiB.
+                let at = base
+                    .checked_add(addr)
+                    .ok_or_else(|| bad("data address overflows"))?;
+                let end = at
+                    .checked_add(count)
+                    .ok_or_else(|| bad("data address overflows"))?;
+                if end > MAX_IMAGE_BYTES {
+                    return Err(bad(&format!(
+                        "data ends at {end} bytes, over the {MAX_IMAGE_BYTES}-byte image cap"
+                    )));
                 }
-                image[at..at + count].copy_from_slice(data);
+                if image.len() < end {
+                    image.resize(end, 0xFF);
+                }
+                image[at..end].copy_from_slice(data);
             }
             0x01 => saw_eof = true,
             0x02 => {
@@ -250,9 +299,24 @@ pub fn hex_to_raw(text: &[u8]) -> Result<Vec<u8>, String> {
 /// Load the firmware image, converting HEX to raw when needed.
 /// Returns (raw image, was_hex).
 pub fn load_firmware(path: &str) -> Result<(Vec<u8>, bool), String> {
+    // Size first, so a huge file is refused before it is read
+    // into memory (audit high 9).
+    let len = std::fs::metadata(path)
+        .map_err(|e| format!("cannot read firmware {path}: {e}"))?
+        .len();
+    if len > MAX_FIRMWARE_FILE_BYTES {
+        return Err(format!(
+            "firmware {path} is {len} bytes, over the {MAX_FIRMWARE_FILE_BYTES}-byte cap"
+        ));
+    }
     let data = std::fs::read(path).map_err(|e| format!("cannot read firmware {path}: {e}"))?;
     if looks_like_hex(&data) {
         Ok((hex_to_raw(&data)?, true))
+    } else if data.len() > MAX_IMAGE_BYTES {
+        Err(format!(
+            "firmware image is {} bytes, over the {MAX_IMAGE_BYTES}-byte cap",
+            data.len()
+        ))
     } else {
         Ok((data, false))
     }
@@ -390,6 +454,57 @@ mod tests {
         assert_eq!(raw.len(), 0x10014);
         assert_eq!(&raw[..4], &[0xFF; 4]);
         assert_eq!(&raw[0x10010..], &[1, 2, 3, 4]);
+    }
+
+    /// Audit high 9: a tiny HEX naming a far address must be
+    /// refused, not resize the image to ~4 GiB.
+    #[test]
+    fn hex_to_raw_refuses_far_address() {
+        // Extended linear base 0xFFFF0000 + 16 data bytes.
+        let text = format!(
+            "{}\n{}\n",
+            hex_record(0, 4, &[0xFF, 0xFF]),
+            hex_record(0xFFF0, 0, &[0u8; 16]),
+        );
+        let err = hex_to_raw(text.as_bytes()).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+        // Just past the cap is refused too; exactly at it is
+        // the largest image the bridge configures flash for.
+        let base = ((MAX_IMAGE_BYTES >> 16) - 1) as u16;
+        let text = format!(
+            "{}\n{}\n",
+            hex_record(0, 4, &base.to_be_bytes()),
+            hex_record(0xFFF0, 0, &[0u8; 16]),
+        );
+        assert_eq!(hex_to_raw(text.as_bytes()).unwrap().len(), MAX_IMAGE_BYTES);
+    }
+
+    /// Audit high 9: flash/PSRAM overrides are capped at parse
+    /// time, so `flash_mb << 20` downstream cannot overflow or
+    /// ask for gigabytes.
+    #[test]
+    fn flash_psram_overrides_capped() {
+        let base = ["--chip", "esp32p4", "--firmware", "x.bin"];
+        let ok = parse_args(&args(
+            &[&base[..], &["--flash-mb", "64", "--psram-mb", "64"]].concat(),
+        ))
+        .unwrap();
+        assert_eq!((ok.flash_mb, ok.psram_mb), (Some(64), Some(64)));
+        for bad in [
+            vec!["--flash-mb", "0"],
+            vec!["--flash-mb", "65"],
+            vec!["--flash-mb", "100000"],
+            vec!["--psram-mb", "65"],
+            vec!["--psram-mb", "100000"],
+        ] {
+            let argv: Vec<&str> = base.iter().chain(bad.iter()).copied().collect();
+            assert!(parse_args(&args(&argv)).is_err(), "{bad:?}");
+        }
+        // PSRAM 0 stays legal (a board with none fitted).
+        let ok = parse_args(&args(&[&base[..], &["--psram-mb", "0"]].concat())).unwrap();
+        assert_eq!(ok.psram_mb, Some(0));
+        // flash_mb_for itself never exceeds the cap.
+        assert_eq!(flash_mb_for(Chip::Esp32p4, usize::MAX / 2), MAX_FLASH_MB);
     }
 
     #[test]

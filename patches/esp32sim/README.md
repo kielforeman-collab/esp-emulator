@@ -461,6 +461,21 @@ deliberately, re-apply, and re-run the firmware checks below.
   re-verified from a fresh clone (execution-risk approval
   needed), same caveat as 0011/0013-0021.
 
+- `0023-bus-fast-mem-safety-contract.patch` (1 file, +158/-5):
+  documents the safety contract of the safe `Bus` trait's raw
+  fast-memory pointers (`fast_mem`/`fast_cache`/`page_versions`)
+  in `emu-core/src/bus.rs` — validity window and bus-switch
+  obligations, aliasing, wrapping version semantics, wrapper
+  forward-or-refuse, TlbEntry/FastMem/FastCache extents — and
+  adds debug asserts at the `TlbEntry::with_span` choke point
+  (inverted live entry, flags, alignment, null base, version
+  index wrap) plus saturating span arithmetic. No API change;
+  sound-by-construction redesign deferred to upstream
+  discussion. Applies to pristine alone (no earlier patch
+  touches the file), so it is order-independent. Tests:
+  emu-core 5/5 (3 new), xtensa-lx7 jit_diff/jit_memory 4/4+4/4,
+  esp32s3 cache 15/15, clippy/doc `-D warnings` clean.
+
 ## What is modelled, what is not
 
 Modelled (register semantics from ESP-IDF headers, cited in the code):

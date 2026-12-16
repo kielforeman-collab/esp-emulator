@@ -1,0 +1,235 @@
+diff --git a/emu-core/src/bus.rs b/emu-core/src/bus.rs
+index 6a370eb..6b88c98 100644
+--- a/emu-core/src/bus.rs
++++ b/emu-core/src/bus.rs
+@@ -1,6 +1,12 @@
+ //! Memory bus abstraction between a core and the SoC. One trait for every core: the six
+ //! accessors and `fetch` are what an interpreter needs; the rest are hooks a block cache or a
+ //! JIT uses and a simple bus leaves at their defaults.
++//!
++//! [`Bus`] is a safe trait with one unsafe contract: `fast_mem`/`fast_cache` hand generated
++//! code raw pointers it dereferences without calling back, so an implementation that publishes
++//! a bad pointer causes memory unsafety from entirely safe code. The contract is spelled out
++//! on [`Bus`], [`TlbEntry`], [`FastMem`] and [`FastCache`]; a bus that cannot uphold it must
++//! leave those hooks at their `None` defaults, which is always sound and only slower.
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Fault {
+@@ -29,6 +35,37 @@ pub fn tlb_index(addr: u32) -> usize { (((addr >> TLB_INDEX_SHIFT) ^ (addr >> TL
+ /// sharing an entry never dereferences `base`; a JIT owner must separately keep its backing buffer
+ /// alive and unmoved, and serialize generated access to it.
+ ///
++/// Field contract for a live entry (`hi > lo`; [`TlbEntry::EMPTY`] has `lo > hi` and matches
++/// nothing). Generated code probes only slot `tlb_index(addr)`, checks the whole access lies
++/// in `[lo, hi)`, then accesses `base + (addr - lo)` directly: no accessor call, fault record,
++/// device side effect, tick or block-break runs for a hit. So publish only plain memory where
++/// a direct access is indistinguishable from `read*`/`write*` for every byte of the range:
++///
++/// - `lo` is 16-byte aligned; `base` points at the byte for `lo`, is non-null, preserves that
++///   alignment, and `[base, base + (hi - lo))` is one valid, readable allocation (writable
++///   throughout when `writable` is 1). It must not alias the TLB table, the version array, or
++///   any other live Rust object generated code or a helper could observe changing under it,
++///   except the guest memory the accessors themselves would expose.
++/// - `writable` and `code` are each 0 or 1. Stores hit only when `writable` is 1; a store
++///   through any live entry may increment a version counter (below), `code` or not, on
++///   backends that do not implement the EX110 skip.
++/// - `vbase` is the version index of the page at `lo`: a store at `addr` increments
++///   `page_ver[vbase + ((addr - lo) >> VPAGE_SHIFT)]` (wrapping, non-atomically), and on wasm
++///   also the previous index when the store lands in a page's first [`PREV_PAGE_BYTES`] bytes
++///   and that index exists. Every index a live writable entry can name must lie inside the
++///   array `fast_mem` publishes, in the same indexing `page_versions`/`code_page` use.
++/// - `off`/`src` are bus-private and generated code ignores them, except the experimental
++///   wasm cache probe, which reads them in the ESP32-S3 bus's encoding (source id, buffer
++///   offset) to form a cache tag; publish `fast_cache` only under that encoding.
++/// - The entry is reachable only from slot `tlb_index(addr)` for the addresses it should
++///   serve; an entry in any other slot is dead, and the slot's entry is the only mapping
++///   generated code will use for those addresses, stale or not. Replacing, clearing or
++///   repointing an entry (remap, reset, buffer resize) must happen while no generated code
++///   is running, or from a helper on the same dispatch before returning to it: fields are
++///   read non-atomically, so a torn entry can pair one mapping's bounds with another's
++///   `base`. Clearing to [`TlbEntry::EMPTY`] is always safe; the next access takes the
++///   helper path and the bus may refill the slot there.
++///
+ /// EX110: `code` is zero only when no decoded consumer depends on any byte this mapping covers,
+ /// nor on the pages `bump` would move with them, so a write through it needs no version
+ /// bookkeeping at all. A bus that cannot prove that must publish a nonzero `code`, and a bus that
+@@ -53,14 +90,25 @@ impl TlbEntry {
+         #[cfg(target_arch = "wasm32")] span: 0,
+     };
+     /// Publish the endpoints to generated code. An entry that never passes through this keeps
+-    /// `span` 0, which no access can satisfy, so it simply takes the slow path.
++    /// `span` 0, which no access can satisfy, so it simply takes the slow path. This is the
++    /// one choke point every publisher already passes through, so the cheap halves of the
++    /// entry contract are debug-asserted here; the pointer halves cannot be checked and
++    /// remain the publisher's obligation (see the type documentation).
+     #[inline(always)]
+     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+     pub fn with_span(mut self) -> TlbEntry {
+-        debug_assert!(self.hi >= self.lo);
+-        debug_assert!(self.lo.is_multiple_of(16));
++        // EMPTY (lo > hi, null base) passes through unchanged in effect: span saturates to
++        // 0 instead of wrapping to a range every wasm probe would accept.
++        debug_assert!(self.hi >= self.lo || self.base.is_null(), "inverted live TlbEntry");
++        debug_assert!(self.writable <= 1 && self.code <= 1, "TlbEntry flags are 0 or 1");
++        if self.hi > self.lo {
++            debug_assert!(self.lo.is_multiple_of(16), "live TlbEntry lo is 16-byte aligned");
++            debug_assert!(!self.base.is_null(), "live TlbEntry base is non-null");
++            debug_assert!(self.vbase.checked_add((self.hi - self.lo - 1) >> VPAGE_SHIFT).is_some(),
++                "TlbEntry version indices do not wrap");
++        }
+         #[cfg(target_arch = "wasm32")]
+-        { self.span = self.hi.wrapping_sub(self.lo); }
++        { self.span = self.hi.saturating_sub(self.lo); }
+         self
+     }
+ }
+@@ -81,12 +129,32 @@ unsafe impl Sync for TlbEntry {}
+ /// What generated code needs to access memory without calling back: the TLB and the
+ /// write-version counters. Both pointers, and every backing buffer named by a TLB entry, must stay
+ /// valid and unmoved while generated code can access them.
++///
++/// Extents: `tlb` names [`TLB_ENTRIES`] readable, correctly aligned entries; `page_ver`
++/// names a writable `u32` array covering every version index a live writable entry can
++/// name (see [`TlbEntry`]), the same array and indexing [`Bus::page_versions`] exposes.
++/// Neither pointer may be null. Generated code reads entries and increments counters with
++/// plain non-atomic accesses and may do so on every instruction, so no other thread, core
++/// or DMA engine may touch the table, the counters or a published backing buffer
++/// concurrently without synchronization the bus itself provides; multi-core machines must
++/// serialize dispatches or partition the published memory. Helpers called from generated
++/// code re-enter the bus with these pointers live: a helper path must not move, free or
++/// resize the table, counters or a backing buffer, and any remap it performs must clear or
++/// republish affected entries before returning (see [`TlbEntry`]).
+ #[derive(Clone, Copy)]
+ pub struct FastMem { pub tlb: *const TlbEntry, pub page_ver: *mut u32 }
+ 
+-/// Experimental generated-code view of a 32 KiB, 64-byte, four-way cache.
++/// Experimental generated-code view of a 32/64 KiB, 64-byte-line, eight-way cache.
+ /// The owner keeps both pointers live and unmoved during a generated call.
+ /// Only zero-cost hits are admitted; misses return through ordinary bus helpers.
++///
++/// Same contract shape as [`FastMem`]: `lines` names the whole line array for the geometry
++/// in use (sets x 8 ways; 512 lines at 32 KiB, 1024 at 64 KiB), readable and writable --
++/// generated code reads `tag`/`valid` and writes `dirty` -- and `hits` names one writable,
++/// 8-byte aligned `u64` it increments non-atomically. Neither may be null, alias the TLB,
++/// version array or guest backing buffers, or be touched concurrently unsynchronized.
++/// Only timing state lives here, so a wrong geometry misprices accesses rather than
++/// corrupting guest memory, but an out-of-extent `lines` is still a wild write.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+ pub struct FastCache { pub lines: *mut FastCacheLine, pub hits: *mut u64 }
+@@ -98,6 +166,46 @@ impl Default for FastCacheLine {
+     fn default() -> Self { Self { tag: u32::MAX, dirty: 0, valid: 0 } }
+ }
+ 
++/// The bus contract. The accessors and `fetch` are ordinary safe code. The generated-code
++/// hooks are not: `fast_mem` and `fast_cache` return raw pointers that JIT-compiled code
++/// dereferences directly, so despite the safe signature an implementation that publishes
++/// pointers violating the [`TlbEntry`]/[`FastMem`]/[`FastCache`] contract causes undefined
++/// behaviour, exactly as if the trait were `unsafe`. Making that sound by construction
++/// (lifetimes tying the view to the borrow, checked constructors) is an API break deferred
++/// to an upstream design discussion; until then the obligations below are the contract, and
++/// returning `None` -- the default -- is always sound.
++///
++/// Obligations on an implementation that publishes fast memory:
++///
++/// - Validity window: pointers returned by `fast_mem`/`fast_cache` are valid at return and
++///   stay valid, unmoved and describing this bus instance until the generated code they
++///   were handed to returns. The core obtains a fresh view for each dispatch and never
++///   caches one across dispatches or bus instances, and compiled code re-probes the current
++///   bus's table on every access; in exchange the bus must not let a view outlive a remap,
++///   reset or resize -- clear the entries or stop publishing (`None`) first. A core may
++///   also run code compiled against a fast bus on a bus publishing `None` (bus switch):
++///   the probe then runs against an all-[`TlbEntry::EMPTY`] table, always misses, and no
++///   version pointer is dereferenced, so `None` needs no other preparation.
++/// - Aliasing: while a view is live, the only accesses to the table, counters, cache lines
++///   and published backing buffers are generated code's and the bus's own helper paths on
++///   the same dispatch. In particular a `&mut self` method must not reallocate a published
++///   buffer (flash/PSRAM replacement, version-table rebuild) while a view naming it could
++///   still be handed out; do that at a stopped-machine boundary and clear every entry
++///   naming the old allocation before publishing again.
++/// - Version semantics: a counter changes (wrapping `u32`; consumers compare for equality
++///   only) whenever any write -- guest store through either path, DMA, host loader, or a
++///   remap changing which bytes an address names -- could have altered a byte a decoded
++///   consumer recorded under that index, subject to the `note_code_page`/`code` protocol
++///   below. Counters are never reset to a value a live consumer might still hold: replacing
++///   or zeroing the array must be paired with invalidation that makes every stale
++///   comparison fail (an epoch move, a bump of every affected counter), not merely with
++///   clearing the TLB.
++/// - Wrappers forward or refuse: a wrapper bus either forwards `fast_mem`/`fast_cache`
++///   unchanged (and then owes every obligation above for the inner bus's pointers,
++///   including not intercepting accesses generated code will now bypass) or returns
++///   `None`. Forwarding `page_versions` while refusing fast memory is fine; forwarding
++///   fast memory while recording, pricing or deferring accesses is not, because hits
++///   never reach the wrapper.
+ pub trait Bus {
+     fn read8(&mut self, addr: u32) -> Result<u8, Fault>;
+     fn read16(&mut self, addr: u32) -> Result<u16, Fault>;
+@@ -129,6 +237,12 @@ pub trait Bus {
+     /// instead of re-fetching and comparing the bytes; `code_page` is only called on a miss.
+     /// Pages must be at least 128 bytes: a block (`block::MAX_LEN` instructions) records the
+     /// versions of the pages holding its first and last byte and assumes there is no third.
++    /// The slice is the array `fast_mem`'s `page_ver` points into, with the same indexing:
++    /// it covers every index `code_page` can return and every index a live entry names, it
++    /// never shrinks below an index already handed to a decode cache, and its contents are
++    /// preserved if the allocation moves between dispatches (consumers remember indices
++    /// and values, and re-read the slice each dispatch; compiled transitions read it
++    /// unchecked, entered only while the current bus publishes every index they name).
+     fn page_versions(&self) -> &[u32] { &[] }
+     fn code_page(&mut self, pc: u32) -> u32 { let _ = pc; 0 }
+     /// shell-s2 (EX168 t5): `(lo, hi, epoch)`: every change to a page version with index in `lo..hi`
+@@ -172,11 +286,21 @@ pub trait Bus {
+     #[inline(always)]
+     fn deferred(&self) -> bool { false }
+     /// Direct memory access for generated code, if the bus has a `TlbEntry` table.
++    /// Called afresh for every dispatch and also merely probed (`is_some`) when deciding
++    /// whether to compile a fast block, so it must be cheap, idempotent, and free of side
++    /// effects that would invalidate a view it already returned; the answer may change
++    /// between calls (a cache model toggling, a remap) and both directions are handled --
++    /// compiled fast code on a `None` bus misses every probe, compiled slow code on a
++    /// `Some` bus just stays slow. `Some` asserts the full contract on [`Bus`],
++    /// [`FastMem`] and [`TlbEntry`]; when in doubt return `None`.
+     fn fast_mem(&mut self) -> Option<FastMem> { None }
+     /// Copy guest memory at `addr` into `out` in one piece when the whole range is plain
+     /// memory with no device behind it. `false` changes nothing and means the caller must use
+     /// the per-access reads, which also report where a fault is. A fast path for vector loads.
+     fn read_bulk(&mut self, addr: u32, out: &mut [u8]) -> bool { let _ = (addr, out); false }
++    /// Experimental inline cache view; same validity, aliasing and probing rules as
++    /// `fast_mem`, and only meaningful alongside a `Some` fast memory whose entries carry
++    /// the `src`/`off` encoding the probe expects (see [`TlbEntry`]). Default `None`.
+     fn fast_cache(&mut self) -> Option<FastCache> { None }
+     /// Drain provisional synchronous data-access penalties for a fast-path timing experiment.
+     /// The scheduler decides when to settle this batch; this does not imply access-level ordering.
+@@ -241,4 +365,33 @@ mod bounds_tests {
+         assert_eq!(ram.off(0x1010, 0), Ok(16));
+         assert_eq!(ram.off(0x1010, 1), Err(Fault::Unmapped));
+     }
++
++    #[test]
++    fn with_span_publishes_live_and_empty_entries() {
++        let mut mem = [0u8; 64];
++        let e = TlbEntry { lo: 0x1000, hi: 0x1040, base: mem.as_mut_ptr(), vbase: 3, writable: 1, code: 0, ..TlbEntry::EMPTY }.with_span();
++        assert_eq!((e.lo, e.hi, e.vbase), (0x1000, 0x1040, 3));
++        #[cfg(target_arch = "wasm32")]
++        assert_eq!(e.span, 0x40);
++        // EMPTY round-trips without acquiring a span a probe could accept.
++        let empty = TlbEntry::EMPTY.with_span();
++        assert!(empty.hi < empty.lo && empty.base.is_null());
++        #[cfg(target_arch = "wasm32")]
++        assert_eq!(empty.span, 0);
++    }
++
++    #[cfg(debug_assertions)]
++    #[test]
++    #[should_panic(expected = "live TlbEntry base is non-null")]
++    fn with_span_rejects_live_entry_without_backing() {
++        let _ = TlbEntry { lo: 0x1000, hi: 0x1040, ..TlbEntry::EMPTY }.with_span();
++    }
++
++    #[cfg(debug_assertions)]
++    #[test]
++    #[should_panic(expected = "inverted live TlbEntry")]
++    fn with_span_rejects_inverted_live_entry() {
++        let mut mem = [0u8; 64];
++        let _ = TlbEntry { lo: 0x1040, hi: 0x1000, base: mem.as_mut_ptr(), ..TlbEntry::EMPTY }.with_span();
++    }
+ }

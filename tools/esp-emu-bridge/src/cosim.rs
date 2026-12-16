@@ -17,27 +17,130 @@
 //! no changed rows emits nothing (content-frame semantics, as the
 //! GUI's assembler counts published content frames).
 //!
+//! Hardening (audit high 10): connection cap, 256 KiB frame
+//! cap read in chunks (no length-header preallocation),
+//! handshake timeout, write timeout, and the control-tcp
+//! bind policy — non-loopback refused without a cosim token
+//! (`--cosim-token` / `ESP_COSIM_TOKEN`), token consumers
+//! auth with an `auth <token>` frame before Register, so
+//! the stream cannot be stolen by another local process
+//! when a token is set. Loopback without a token (the GUI
+//! default) is unchanged.
+//!
 //! Stubbed, honestly: no `LcdEvent` (field 52) — RGB pixels flow
 //! over control-tcp `part display render` as before. `sim_time_ns`
 //! is not populated: the GUI's decoder does not read it and its
 //! field number is not in the freeze doc's extracted contract.
 
+use crate::control::{check_bind, token_matches};
 use crate::state::{BridgeState, DsiQueued, DsiWait};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub fn serve(addr: &str, state: Arc<BridgeState>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    eprintln!("[bridge] cosim-tcp listening on {addr} (Register handshake + DsiEvent stream)");
+/// Largest consumer->core frame accepted. Consumer messages
+/// are a Register and little else; the frozen wire limit is
+/// 256 KiB (see the DpiRows cap below). The old 16 MiB cap
+/// was preallocated from the length header alone (audit
+/// high 10).
+const MAX_FRAME: usize = 256 * 1024;
+/// Concurrent cosim connections; the GUI is one consumer,
+/// scripts a few. Past this, connections close at accept.
+const MAX_CLIENTS: usize = 16;
+/// Auth (when a token is set) + Register must arrive within
+/// this; after registration the stream is legitimately idle
+/// for as long as the GUI holds it, so no read timeout then.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct CosimConfig {
+    pub token: Option<String>,
+    pub max_clients: usize,
+    pub handshake_timeout: Duration,
+}
+
+impl Default for CosimConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            max_clients: MAX_CLIENTS,
+            handshake_timeout: HANDSHAKE_TIMEOUT,
+        }
+    }
+}
+
+/// Bind policy matches control-tcp (audit high 10): loopback
+/// without a token is the GUI default and unchanged; a
+/// non-loopback bind is refused unless a cosim token is set
+/// (`--cosim-token` / `ESP_COSIM_TOKEN`), and warned about
+/// loudly even then. With a token, the consumer's first
+/// frame must be the text `auth <token>` (not a protobuf
+/// Register) before it may register and claim the stream —
+/// so a second local process cannot steal the DSI stream
+/// from the GUI when the operator set a token. The token is
+/// deliberately not the control token: the GUI sets that
+/// per session for its bridge child, and its cosim client
+/// does not auth.
+pub fn serve(addr: &str, state: Arc<BridgeState>, token: Option<String>) -> std::io::Result<()> {
+    let resolved = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty address"))?;
+    let cfg = CosimConfig {
+        token,
+        ..Default::default()
+    };
+    match check_bind(
+        "cosim-tcp",
+        "--cosim-token or ESP_COSIM_TOKEN",
+        &resolved,
+        &cfg.token,
+    ) {
+        Ok(true) => eprintln!(
+            "[bridge] WARNING: cosim-tcp binding non-loopback {resolved}; \
+             token auth is on, but the channel is plaintext — anyone who \
+             learns the token can claim the DSI stream"
+        ),
+        Ok(false) => {}
+        Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)),
+    }
+    let listener = TcpListener::bind(resolved)?;
+    eprintln!(
+        "[bridge] cosim-tcp listening on {resolved} (Register handshake + DsiEvent stream{})",
+        if cfg.token.is_some() {
+            ", token auth"
+        } else {
+            ""
+        }
+    );
+    serve_on(listener, state, cfg)
+}
+
+fn serve_on(
+    listener: TcpListener,
+    state: Arc<BridgeState>,
+    cfg: CosimConfig,
+) -> std::io::Result<()> {
+    let clients = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                if clients.fetch_add(1, Ordering::SeqCst) >= cfg.max_clients {
+                    clients.fetch_sub(1, Ordering::SeqCst);
+                    eprintln!("[bridge] cosim-tcp: too many clients, refusing");
+                    continue; // stream drops: closed at accept
+                }
                 let _ = stream.set_nodelay(true);
                 let state = state.clone();
-                std::thread::spawn(move || handle(stream, state));
+                let cfg = cfg.clone();
+                let clients = clients.clone();
+                std::thread::spawn(move || {
+                    handle(stream, state, &cfg);
+                    clients.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(e) => eprintln!("[bridge] cosim-tcp accept error: {e}"),
         }
@@ -45,18 +148,44 @@ pub fn serve(addr: &str, state: Arc<BridgeState>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn read_exact(stream: &mut TcpStream, n: usize) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; n];
-    stream.read_exact(&mut buf).ok()?;
-    Some(buf)
+/// Read one length-prefixed frame into `buf` (cleared first,
+/// capacity reused). Returns false on EOF, timeout, or an
+/// oversized frame. The payload is appended in chunks as it
+/// arrives — the length header alone never sizes an
+/// allocation (audit high 10).
+fn read_frame(reader: &mut impl Read, buf: &mut Vec<u8>) -> bool {
+    let mut head = [0u8; 4];
+    if reader.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let n = u32::from_le_bytes(head) as usize;
+    if n > MAX_FRAME {
+        eprintln!("[bridge] cosim: refusing oversized frame ({n} bytes)");
+        return false;
+    }
+    buf.clear();
+    let mut left = n;
+    let mut chunk = [0u8; 8192];
+    while left > 0 {
+        let want = left.min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => return false,
+            Ok(got) => {
+                buf.extend_from_slice(&chunk[..got]);
+                left -= got;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
-fn handle(stream: TcpStream, state: Arc<BridgeState>) {
+fn handle(stream: TcpStream, state: Arc<BridgeState>, cfg: &CosimConfig) {
     let registered = Arc::new(AtomicBool::new(false));
     let alive = Arc::new(AtomicBool::new(true));
-    // Reader: Register -> ack (written by the writer thread so the
-    // socket has one writer); other consumer messages are read and
-    // dropped (no parts host until Phase 1b).
+    // Reader: optional auth frame, then Register -> ack
+    // (written by the writer thread so the socket has one
+    // writer); other consumer messages are read and dropped.
     {
         let mut reader = match stream.try_clone() {
             Ok(r) => r,
@@ -65,19 +194,34 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
         let registered = registered.clone();
         let alive = alive.clone();
         let reader_state = state.clone();
+        let token = cfg.token.clone();
+        let handshake_timeout = cfg.handshake_timeout;
         std::thread::spawn(move || {
-            while let Some(head) = read_exact(&mut reader, 4) {
-                let n = u32::from_le_bytes(head.try_into().unwrap()) as usize;
-                if n > 16 * 1024 * 1024 {
-                    eprintln!("[bridge] cosim: refusing oversized frame ({n} bytes)");
+            let peer: Option<SocketAddr> = reader.peer_addr().ok();
+            let _ = reader.set_read_timeout(Some(handshake_timeout));
+            let mut authed = token.is_none();
+            let mut msg = Vec::new();
+            while read_frame(&mut reader, &mut msg) {
+                if !authed {
+                    let given = std::str::from_utf8(&msg)
+                        .ok()
+                        .and_then(|t| t.trim().strip_prefix("auth "))
+                        .unwrap_or("");
+                    if token
+                        .as_deref()
+                        .is_some_and(|want| token_matches(given, want))
+                    {
+                        authed = true;
+                        continue;
+                    }
+                    eprintln!("[bridge] cosim-tcp: auth failed from {peer:?}, closing");
                     break;
                 }
-                let msg = match read_exact(&mut reader, n) {
-                    Some(m) => m,
-                    None => break,
-                };
                 if is_register(&msg) && !registered.swap(true, Ordering::SeqCst) {
                     eprintln!("[bridge] cosim: consumer registered, streaming DsiEvent");
+                    // Registered: the stream may idle
+                    // indefinitely; only the handshake is timed.
+                    let _ = reader.set_read_timeout(None);
                 }
             }
             alive.store(false, Ordering::SeqCst);
@@ -87,6 +231,7 @@ fn handle(stream: TcpStream, state: Arc<BridgeState>) {
     }
     // Writer: ack first once registered, then drain the DSI queue.
     let mut writer = stream;
+    let _ = writer.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut acked = false;
     let mut enc = DsiEncoder::new();
     let mut consumer = 0;
@@ -495,6 +640,149 @@ mod tests {
         assert!(!is_register(&[0xFF, 0xFF])); // truncated varint tag
     }
 
+    /// Spawn serve_on on an ephemeral loopback port.
+    fn spawn_server(cfg: CosimConfig) -> (SocketAddr, Arc<BridgeState>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(BridgeState::new("esp32p4"));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, st, cfg);
+        });
+        (addr, state)
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+    }
+
+    fn send_frame(stream: &mut TcpStream, payload: &[u8]) {
+        stream
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .unwrap();
+        stream.write_all(payload).unwrap();
+        stream.flush().unwrap();
+    }
+
+    /// Closed by the server: clean EOF, or RST when it closed
+    /// with our unread frame still in its receive buffer.
+    fn assert_closed(stream: &mut TcpStream) {
+        let mut head = [0u8; 4];
+        match stream.read(&mut head) {
+            Ok(0) => {}
+            Ok(n) => panic!("expected close, read {n} bytes"),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(e) => panic!("expected close, got {e}"),
+        }
+    }
+
+    fn recv_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut head = [0u8; 4];
+        stream.read_exact(&mut head).unwrap();
+        let n = u32::from_le_bytes(head) as usize;
+        let mut buf = vec![0u8; n];
+        stream.read_exact(&mut buf).unwrap();
+        buf
+    }
+
+    /// Audit high 10: the length header alone allocates
+    /// nothing; an oversized claim is refused outright.
+    #[test]
+    fn read_frame_no_prealloc_and_cap() {
+        // Header claims MAX_FRAME, then EOF: buffer stays
+        // small (chunked appends of what actually arrived).
+        let mut wire = (MAX_FRAME as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(&[0u8; 100]);
+        let mut buf = Vec::new();
+        assert!(!read_frame(&mut &wire[..], &mut buf));
+        assert!(buf.capacity() <= 8192, "capacity {}", buf.capacity());
+        // Over the cap: refused before reading the payload.
+        let wire = ((MAX_FRAME + 1) as u32).to_le_bytes();
+        assert!(!read_frame(&mut &wire[..], &mut buf));
+        // A well-formed frame round-trips.
+        let mut wire = 3u32.to_le_bytes().to_vec();
+        wire.extend_from_slice(b"abc");
+        assert!(read_frame(&mut &wire[..], &mut buf));
+        assert_eq!(buf, b"abc");
+    }
+
+    /// Audit high 10: non-loopback bind refused without a
+    /// cosim token, as control-tcp refuses without its own.
+    #[test]
+    fn non_loopback_bind_refused_without_token() {
+        let err = serve("0.0.0.0:0", Arc::new(BridgeState::new("esp32p4")), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("cosim-tcp"), "{err}");
+        assert!(err.to_string().contains("ESP_COSIM_TOKEN"), "{err}");
+    }
+
+    /// Audit high 10: with a token, Register before auth (or
+    /// with a wrong token) gets no ack and the connection
+    /// closes; auth then Register streams as before. Without
+    /// a token the GUI handshake is unchanged.
+    #[test]
+    fn token_auth_gates_register() {
+        let (addr, _state) = spawn_server(CosimConfig {
+            token: Some("s3cret".into()),
+            ..Default::default()
+        });
+        // Register first: closed, no ack.
+        let mut c = connect(addr);
+        send_frame(&mut c, &gui_register());
+        assert_closed(&mut c);
+        // Wrong token: closed.
+        let mut c = connect(addr);
+        send_frame(&mut c, b"auth wrong");
+        send_frame(&mut c, &gui_register());
+        assert_closed(&mut c);
+        // Correct token, then Register: ack as before.
+        let mut c = connect(addr);
+        send_frame(&mut c, b"auth s3cret");
+        send_frame(&mut c, &gui_register());
+        assert_eq!(recv_frame(&mut c), register_ack_frame()[4..]);
+        drop(c);
+        // No token configured: Register alone still works.
+        let (addr, _state) = spawn_server(CosimConfig::default());
+        let mut c = connect(addr);
+        send_frame(&mut c, &gui_register());
+        assert_eq!(recv_frame(&mut c), register_ack_frame()[4..]);
+    }
+
+    /// Audit high 10: connections past the cap close at
+    /// accept; the admitted consumer still registers.
+    #[test]
+    fn connection_cap_refuses_excess() {
+        let (addr, _state) = spawn_server(CosimConfig {
+            max_clients: 1,
+            ..Default::default()
+        });
+        let mut first = connect(addr);
+        send_frame(&mut first, &gui_register());
+        assert_eq!(recv_frame(&mut first), register_ack_frame()[4..]);
+        // Second connection: closed at accept.
+        let mut second = connect(addr);
+        assert_closed(&mut second);
+        // First consumer unaffected (still the stream owner).
+        drop(second);
+        drop(first);
+    }
+
+    /// Audit high 10: a connection that never registers is
+    /// reaped by the handshake timeout.
+    #[test]
+    fn handshake_timeout_reaps_idle() {
+        let (addr, _state) = spawn_server(CosimConfig {
+            handshake_timeout: Duration::from_millis(300),
+            ..Default::default()
+        });
+        let mut c = connect(addr);
+        assert_closed(&mut c);
+    }
+
     #[test]
     fn ack_frame_shape() {
         let frame = register_ack_frame();
@@ -690,7 +978,7 @@ mod tests {
         let state = std::sync::Arc::new(crate::state::BridgeState::new("bench"));
         let st = state.clone();
         std::thread::spawn(move || {
-            let _ = serve("127.0.0.1:18777", st);
+            let _ = serve("127.0.0.1:18777", st, None);
         });
         std::thread::sleep(std::time::Duration::from_millis(100));
         let mut client = std::net::TcpStream::connect("127.0.0.1:18777").unwrap();
