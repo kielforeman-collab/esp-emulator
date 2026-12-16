@@ -14,6 +14,14 @@ git -C ../esp32sim checkout 09d6678441d15be65fe33c1a1f292c8996dc0d6a
 git -C ../esp32sim apply "$PWD"/patches/esp32sim/*.patch
 ```
 
+Verified 2026-12-15: upstream `mikroverk/esp32sim` main is still
+exactly this pinned revision (`09d6678`, no commits since Dec 13),
+so the stack already sits on current upstream main — zero drift, no
+rebase changes needed. Fresh clone at that revision + patches
+0001–0024 applied clean (only the known 0009 blank-line-at-EOF
+warning); `cargo test --lib` esp-periph 173/173, esp32p4 72/72,
+esp32s3 174/174.
+
 The bridge (`tools/esp-emu-bridge`) builds against that checkout via
 path dependencies, so the patch state is always visible as a diff in
 the esp32sim tree, never silently fetched. Bump the pinned revision
