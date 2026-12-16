@@ -17,23 +17,127 @@
 //! - empty line -> no reply
 //! - anything else -> `err ...`
 //!
-//! Single-client semantics, matching the closed core as measured in
-//! Phase 0: connections are served one at a time, in order.
+//! Hardening (audit blocker 4): bounded line length, read/write
+//! timeouts, a cap on concurrent clients (thread per connection,
+//! so one idle or stuck client no longer locks out the GUI —
+//! a deliberate change from the closed core's single-client
+//! semantics), and optional token auth. Bind policy: loopback
+//! without a token is the GUI default and unchanged; a
+//! non-loopback bind is refused unless a token is set
+//! (`--control-token` / `ESP_CONTROL_TOKEN`), and warned about
+//! loudly even then. With a token, the first line on a
+//! connection must be `auth <token>` (`ok` / `err auth` +
+//! close); the GUI generates one per session and passes it to
+//! the bridge child via the environment, never argv.
 
 use crate::state::{BridgeState, TouchEvent};
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::sync::atomic::Ordering;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-pub fn serve(addr: &str, state: Arc<BridgeState>) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr)?;
-    eprintln!("[bridge] control-tcp listening on {addr}");
+/// Longest command line accepted; commands are short (the hex
+/// render replies are server-to-client). Longer = `err` + close.
+const MAX_LINE: usize = 64 * 1024;
+/// Concurrent control clients; the GUI is one, scripts a few.
+const MAX_CLIENTS: usize = 16;
+/// First line (auth) must arrive within this when a token is set.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle connections are reaped after this. Long because the GUI
+/// holds its connection across pauses; lockout is prevented by
+/// concurrency, this only reaps dead clients.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(3600);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone)]
+pub struct ControlConfig {
+    pub token: Option<String>,
+    pub idle_timeout: Duration,
+    pub auth_timeout: Duration,
+    pub max_line: usize,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            token: None,
+            idle_timeout: IDLE_TIMEOUT,
+            auth_timeout: AUTH_TIMEOUT,
+            max_line: MAX_LINE,
+        }
+    }
+}
+
+/// Bind policy, checked on the resolved address before binding:
+/// non-loopback requires a token. Returns Ok(true) when the
+/// caller should warn loudly (non-loopback with token).
+fn check_bind(addr: &SocketAddr, token: &Option<String>) -> Result<bool, String> {
+    if addr.ip().is_loopback() {
+        Ok(false)
+    } else if token.is_some() {
+        Ok(true)
+    } else {
+        Err(format!(
+            "control-tcp refusing non-loopback bind {addr} without a token: \
+             set --control-token or ESP_CONTROL_TOKEN, or bind 127.0.0.1"
+        ))
+    }
+}
+
+pub fn serve(addr: &str, state: Arc<BridgeState>, token: Option<String>) -> std::io::Result<()> {
+    let resolved = addr
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty address"))?;
+    let cfg = ControlConfig {
+        token,
+        ..Default::default()
+    };
+    match check_bind(&resolved, &cfg.token) {
+        Ok(true) => eprintln!(
+            "[bridge] WARNING: control-tcp binding non-loopback {resolved}; \
+             token auth is on, but the channel is plaintext — anyone who \
+             learns the token can reset the guest and drive parts"
+        ),
+        Ok(false) => {}
+        Err(e) => return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, e)),
+    }
+    let listener = TcpListener::bind(resolved)?;
+    eprintln!(
+        "[bridge] control-tcp listening on {resolved}{}",
+        if cfg.token.is_some() {
+            " (token auth)"
+        } else {
+            ""
+        }
+    );
+    serve_on(listener, state, cfg)
+}
+
+fn serve_on(
+    listener: TcpListener,
+    state: Arc<BridgeState>,
+    cfg: ControlConfig,
+) -> std::io::Result<()> {
+    let clients = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                handle(stream, &state);
+                if clients.fetch_add(1, Ordering::SeqCst) >= MAX_CLIENTS {
+                    clients.fetch_sub(1, Ordering::SeqCst);
+                    eprintln!("[bridge] control-tcp: too many clients, refusing");
+                    let mut stream = stream;
+                    let _ = stream.write_all(b"err too many clients\n");
+                    continue;
+                }
+                let state = state.clone();
+                let cfg = cfg.clone();
+                let clients = clients.clone();
+                std::thread::spawn(move || {
+                    handle(stream, &state, &cfg);
+                    clients.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(e) => eprintln!("[bridge] control-tcp accept error: {e}"),
         }
@@ -41,32 +145,116 @@ pub fn serve(addr: &str, state: Arc<BridgeState>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn handle(stream: std::net::TcpStream, state: &BridgeState) {
+/// Read one bounded line. Ok(None) = clean EOF; Err = reply
+/// this error line, then close (oversized / bad UTF-8). A read
+/// timeout surfaces as Err with an empty reply (close silently).
+fn read_line_bounded(
+    reader: &mut BufReader<std::net::TcpStream>,
+    max_line: usize,
+) -> Result<Option<String>, String> {
+    let mut line = String::new();
+    match reader
+        .by_ref()
+        .take(max_line as u64 + 1)
+        .read_line(&mut line)
+    {
+        Ok(0) => Ok(None),
+        Ok(_) if line.len() > max_line => Err("err line too long".to_string()),
+        Ok(_) => Ok(Some(line)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                || e.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            Err(String::new())
+        }
+        Err(_) => Err("err bad line".to_string()),
+    }
+}
+
+fn reply(writer: &mut std::net::TcpStream, text: &str) -> bool {
+    writer
+        .write_all(text.as_bytes())
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+        .is_ok()
+}
+
+/// Constant-time-ish token compare (length leak is fine here).
+fn token_matches(given: &str, want: &str) -> bool {
+    given.len() == want.len()
+        && given
+            .bytes()
+            .zip(want.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+fn handle(stream: std::net::TcpStream, state: &BridgeState, cfg: &ControlConfig) {
+    let peer = stream.peer_addr().ok();
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
     let mut writer = stream;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return, // GUI disconnected; accept the next
-            Ok(_) => {
-                // Empty line: no reply (audit L1, HOST-INTERFACES).
-                let Some(reply) = dispatch(line.trim(), state) else {
-                    continue;
-                };
-                if writer
-                    .write_all(reply.as_bytes())
-                    .and_then(|_| writer.write_all(b"\n"))
-                    .and_then(|_| writer.flush())
-                    .is_err()
-                {
+    // Auth phase: with a token, the first line must be
+    // `auth <token>` and arrive promptly.
+    if let Some(token) = &cfg.token {
+        let _ = writer.set_read_timeout(Some(cfg.auth_timeout));
+        match read_line_bounded(&mut reader, cfg.max_line) {
+            Ok(Some(line)) => {
+                let given = line.trim().strip_prefix("auth ").unwrap_or("");
+                if !token_matches(given, token) {
+                    eprintln!("[bridge] control-tcp: auth failed from {peer:?}, closing");
+                    reply(&mut writer, "err auth");
+                    return;
+                }
+                if !reply(&mut writer, "ok") {
                     return;
                 }
             }
-            Err(_) => return,
+            Ok(None) => return,
+            Err(e) => {
+                if !e.is_empty() {
+                    reply(&mut writer, &e);
+                }
+                return;
+            }
+        }
+    }
+    let _ = writer.set_read_timeout(Some(cfg.idle_timeout));
+    loop {
+        match read_line_bounded(&mut reader, cfg.max_line) {
+            Ok(None) => return, // client disconnected
+            Ok(Some(line)) => {
+                let cmd = line.trim();
+                // No token configured but the client authed
+                // anyway (GUI token vs manually started bridge):
+                // accept and say so, commands still work.
+                if cfg.token.is_none() && cmd.starts_with("auth ") {
+                    eprintln!(
+                        "[bridge] control-tcp: auth line from {peer:?} but no token configured; accepting"
+                    );
+                    if !reply(&mut writer, "ok") {
+                        return;
+                    }
+                    continue;
+                }
+                // Empty line: no reply (audit L1, HOST-INTERFACES).
+                let Some(text) = dispatch(cmd, state) else {
+                    continue;
+                };
+                if !reply(&mut writer, &text) {
+                    return;
+                }
+            }
+            Err(e) => {
+                if !e.is_empty() {
+                    reply(&mut writer, &e);
+                }
+                return;
+            }
         }
     }
 }
@@ -281,6 +469,121 @@ mod tests {
         let s = state();
         assert_eq!(d("reset", &s), "ok");
         assert!(s.reset_requested.load(Ordering::SeqCst));
+    }
+
+    /// Spawn serve_on on an ephemeral loopback port.
+    fn spawn_server(cfg: ControlConfig) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(state());
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, state, cfg);
+        });
+        addr
+    }
+
+    fn connect(
+        addr: std::net::SocketAddr,
+    ) -> (std::net::TcpStream, BufReader<std::net::TcpStream>) {
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        (stream, reader)
+    }
+
+    fn send(stream: &mut std::net::TcpStream, line: &str) {
+        stream.write_all(line.as_bytes()).unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn recv(reader: &mut BufReader<std::net::TcpStream>) -> String {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        line.trim().to_string()
+    }
+
+    /// Audit blocker 4: an oversized line is rejected and the
+    /// connection closed; the server keeps serving others.
+    #[test]
+    fn oversized_line_rejected_and_closed() {
+        let addr = spawn_server(ControlConfig {
+            max_line: 1024,
+            ..Default::default()
+        });
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, &"x".repeat(4096));
+        assert_eq!(recv(&mut r), "err line too long");
+        // Closed: next read is EOF.
+        let mut line = String::new();
+        assert_eq!(r.read_line(&mut line).unwrap(), 0);
+        // A fresh client is served normally.
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, "part list");
+        assert_eq!(recv(&mut r), "ok display touch");
+    }
+
+    /// Audit blocker 4: an idle client neither blocks a second
+    /// client nor holds its connection past the idle timeout.
+    #[test]
+    fn idle_client_timed_out_second_client_served() {
+        let addr = spawn_server(ControlConfig {
+            idle_timeout: Duration::from_millis(300),
+            ..Default::default()
+        });
+        let (_idle_w, mut idle_r) = connect(addr);
+        // Second client served while the first sits idle.
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, "part list");
+        assert_eq!(recv(&mut r), "ok display touch");
+        // Idle connection reaped: EOF within the test timeout.
+        let mut line = String::new();
+        assert_eq!(idle_r.read_line(&mut line).unwrap(), 0);
+    }
+
+    /// Audit blocker 4: non-loopback bind refused without a
+    /// token, allowed (with warning) with one; loopback as-is.
+    #[test]
+    fn non_loopback_bind_policy() {
+        let lo: SocketAddr = "127.0.0.1:5556".parse().unwrap();
+        let any: SocketAddr = "0.0.0.0:5556".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.10:5556".parse().unwrap();
+        assert_eq!(check_bind(&lo, &None), Ok(false));
+        assert_eq!(check_bind(&lo, &Some("t".into())), Ok(false));
+        assert!(check_bind(&any, &None).is_err());
+        assert!(check_bind(&lan, &None).is_err());
+        assert_eq!(check_bind(&any, &Some("t".into())), Ok(true));
+        // serve() itself refuses before binding.
+        let err = serve("0.0.0.0:0", Arc::new(state()), None).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    /// Audit blocker 4: token auth — wrong/absent auth is
+    /// `err auth` + close; correct auth then commands work.
+    #[test]
+    fn token_auth_required_when_configured() {
+        let addr = spawn_server(ControlConfig {
+            token: Some("s3cret".into()),
+            ..Default::default()
+        });
+        // Command before auth: refused.
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, "part list");
+        assert_eq!(recv(&mut r), "err auth");
+        // Wrong token: refused.
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, "auth wrong");
+        assert_eq!(recv(&mut r), "err auth");
+        let mut line = String::new();
+        assert_eq!(r.read_line(&mut line).unwrap(), 0);
+        // Correct token: ok, then the contract as before.
+        let (mut w, mut r) = connect(addr);
+        send(&mut w, "auth s3cret");
+        assert_eq!(recv(&mut r), "ok");
+        send(&mut w, "part list");
+        assert_eq!(recv(&mut r), "ok display touch");
     }
 
     #[test]

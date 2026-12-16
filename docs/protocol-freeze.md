@@ -69,9 +69,16 @@ Wire framing (`cosim.rs`):
 ## control-tcp (input + queries)
 
 Line-based, one command per line, `ok …` replies (`control.rs`,
-`rgb.rs`). The server is effectively single-client: a second
-connection's query is not answered while the GUI holds the first
-(measured Dec 13). Commands the GUI sends:
+`rgb.rs`). The closed core is effectively single-client (measured
+Dec 13); the bridge serves clients concurrently (thread per
+connection, capped, bounded 64 KiB lines, idle timeout) since the
+Dec 15 audit blocker-4 fix. Bridge token auth: with
+`--control-token` / `ESP_CONTROL_TOKEN` set, the first line must
+be `auth <token>`; a non-loopback control bind is refused without
+a token. The GUI generates a per-session token for its bridge
+child (env, not argv) and auths on connect; loopback without a
+token (manual bridge, closed core) is unchanged. Commands the
+GUI sends:
 
 - `part <touch> input down:X,Y` / `move:X,Y` / `up` / `tap:X,Y` —
   GT911 touch input to the named board part.

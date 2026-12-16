@@ -1,7 +1,8 @@
 diff --git a/xtensa-lx7/src/block.rs b/xtensa-lx7/src/block.rs
+index 4df6ec8..d043aa1 100644
 --- a/xtensa-lx7/src/block.rs
 +++ b/xtensa-lx7/src/block.rs
-@@ -158,7 +158,7 @@
+@@ -158,7 +158,7 @@ impl BlockCache {
                       alias_hits: 0,
                       #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
                       profile_entry: 0,
@@ -10,7 +11,7 @@ diff --git a/xtensa-lx7/src/block.rs b/xtensa-lx7/src/block.rs
      }
      pub fn flush(&mut self) {
          for e in self.entries.iter_mut() { *e = Entry::EMPTY; }
-@@ -331,14 +331,14 @@
+@@ -331,14 +331,14 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16)
  /// (review T1: speculative head recovery must not enter an exception for a PC it is not at).
  fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u32, u16)> {
      let mut bytes = bus.fetch(pc0).ok()?;
@@ -31,10 +32,130 @@ diff --git a/xtensa-lx7/src/block.rs b/xtensa-lx7/src/block.rs
      )))]
      let code_short = false;
      if cpu.blocks.arena.len() + MAX_LEN > ARENA_MAX || code_short { cpu.blocks.flush(); }
+@@ -799,7 +799,7 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
+ #[cfg(any(test, feature = "wasm-jit-tests"))]
+ pub(crate) mod ownership_tests {
+     use super::*;
+-    use crate::bus::{FastMem, TlbEntry, TLB_ENTRIES};
++    use crate::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
+     use crate::{Fault, FlatRam};
+ 
+     // Distinct Bus types with deliberately identical layout: the regression observes wrong
+@@ -868,4 +868,87 @@ pub(crate) mod ownership_tests {
+         assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
+         assert_eq!(cpu.get_ar(3), 11);
+     }
++
++    /// A bus whose data page is fast-mapped (version index 1) while its code page is
++    /// version index 0, or the same shape with no fast memory and only the code
++    /// version. Switching a core between the two keeps the decoded entry valid.
++    struct FastBus { mem: Vec<u8>, vers: Vec<u32>, tlb: Vec<TlbEntry>, fast: bool }
++    const FAST_BASE: u32 = 0x4037_0000;
++    const FAST_DATA: u32 = FAST_BASE + 0x40;
++    impl FastBus {
++        fn new(fast: bool, value: u32) -> FastBus {
++            let mut mem = vec![0u8; 0x80];
++            // l32i.n a3, a4, 0; s32i.n a3, a4, 4; j FAST_BASE
++            mem[..7].copy_from_slice(&[0x38, 0x04, 0x39, 0x14, 0x06, 0xfe, 0x0f]);
++            mem[0x40..0x44].copy_from_slice(&value.to_le_bytes());
++            let mut tlb = vec![TlbEntry::EMPTY; TLB_ENTRIES];
++            tlb[tlb_index(FAST_DATA)] = TlbEntry {
++                lo: FAST_DATA, hi: FAST_DATA + 0x40,
++                // SAFETY: the heap buffer does not move when the Vec does, and it is
++                // never resized; the entry is only read while this bus is borrowed.
++                base: unsafe { mem.as_mut_ptr().add(0x40) },
++                vbase: 1, writable: 1, ..TlbEntry::EMPTY
++            }.with_span();
++            FastBus { mem, vers: if fast { vec![0, 0] } else { vec![0] }, tlb, fast }
++        }
++        fn off(&self, a: u32, n: usize) -> Result<usize, Fault> {
++            let o = a.wrapping_sub(FAST_BASE) as usize;
++            if o.checked_add(n).is_some_and(|end| end <= self.mem.len()) { Ok(o) } else { Err(Fault::Unmapped) }
++        }
++        fn word(&self, a: u32) -> u32 { u32::from_le_bytes(self.mem[self.off(a, 4).unwrap()..][..4].try_into().unwrap()) }
++    }
++    impl Bus for FastBus {
++        fn note_code_page(&mut self, _vidx: u32) {} // Writes to the code page bump its version below.
++        fn read8(&mut self, a: u32) -> Result<u8, Fault> { Ok(self.mem[self.off(a, 1)?]) }
++        fn read16(&mut self, a: u32) -> Result<u16, Fault> { let o = self.off(a, 2)?; Ok(u16::from_le_bytes(self.mem[o..o + 2].try_into().unwrap())) }
++        fn read32(&mut self, a: u32) -> Result<u32, Fault> { let o = self.off(a, 4)?; Ok(u32::from_le_bytes(self.mem[o..o + 4].try_into().unwrap())) }
++        fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { let o = self.off(a, 1)?; self.mem[o] = v; if a < FAST_DATA { self.vers[0] += 1; } Ok(()) }
++        fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { let o = self.off(a, 2)?; self.mem[o..o + 2].copy_from_slice(&v.to_le_bytes()); if a < FAST_DATA { self.vers[0] += 1; } Ok(()) }
++        fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { let o = self.off(a, 4)?; self.mem[o..o + 4].copy_from_slice(&v.to_le_bytes()); if a < FAST_DATA { self.vers[0] += 1; } Ok(()) }
++        fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
++            let o = self.off(pc, 1)?;
++            let mut b = [0u8; 4];
++            for (i, byte) in b.iter_mut().enumerate() { if o + i < self.mem.len() { *byte = self.mem[o + i]; } }
++            Ok(b)
++        }
++        fn page_versions(&self) -> &[u32] { &self.vers }
++        fn fast_mem(&mut self) -> Option<FastMem> {
++            self.fast.then_some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.vers.as_mut_ptr() })
++        }
++    }
++
++    /// A block compiled against a fast bus must not probe a null TLB (or bump a
++    /// version past the end) when the same core, its entry still valid, runs on a
++    /// bus with no fast memory and a shorter version array: its loads and stores
++    /// take the helper path and see the new bus's memory.
++    #[cfg_attr(test, test)]
++    pub(crate) fn compiled_fast_block_runs_on_bus_without_fast_mem() {
++        let mut cpu = Cpu::new(0);
++        cpu.ps = 0;
++        cpu.set_ar(4, FAST_DATA);
++        let mut fast = FastBus::new(true, 0x1234_5678);
++        let mut plain = FastBus::new(false, 0x9abc_def0);
++        for _ in 0..40 {
++            cpu.pc = FAST_BASE;
++            assert_eq!(run_block(&mut cpu, &mut fast, 3), (3, None));
++            assert_eq!(cpu.get_ar(3), 0x1234_5678);
++            assert_eq!(fast.word(FAST_DATA + 4), 0x1234_5678);
++        }
++        let compiled = cpu.blocks.jit_instructions;
++        if crate::jit::AVAILABLE { assert!(compiled > 0, "must exercise compiled fast accesses"); }
++        for round in 1..=2 {
++            cpu.pc = FAST_BASE;
++            assert_eq!(run_block(&mut cpu, &mut plain, 3), (3, None));
++            assert_eq!(cpu.get_ar(3), 0x9abc_def0);
++            assert_eq!(plain.word(FAST_DATA + 4), 0x9abc_def0);
++            if crate::jit::AVAILABLE {
++                assert_eq!(cpu.blocks.jit_instructions, compiled + 3 * round, "the compiled block itself must run");
++            }
++        }
++        // And back: the fast bus still gets its fast path.
++        cpu.pc = FAST_BASE;
++        assert_eq!(run_block(&mut cpu, &mut fast, 3), (3, None));
++        assert_eq!(cpu.get_ar(3), 0x1234_5678);
++        assert_eq!(fast.word(FAST_DATA + 4), 0x1234_5678);
++    }
+ }
 diff --git a/xtensa-lx7/src/jit/mod.rs b/xtensa-lx7/src/jit/mod.rs
+index e2c8f37..53f5245 100644
 --- a/xtensa-lx7/src/jit/mod.rs
 +++ b/xtensa-lx7/src/jit/mod.rs
-@@ -630,7 +630,11 @@
+@@ -616,13 +616,18 @@ mod native {
+     /// The owning cache must remain alive and cannot reset or overwrite the code until return. `h` must have been created by
+     /// `Helpers::new::<B>()`. The backing `BlockInsn` slice passed to `compile` must remain alive
+     /// and unmoved until `code` can no longer run because fallback paths embed pointers into it.
+-    /// Code compiled with `fast = true` requires `Some(fm)`; it must describe `bus`, including
+-    /// valid unmoved backing buffers for its TLB entries, and remain valid for this call.
++    /// `Some(fm)` must describe `bus`, including valid unmoved backing buffers for its TLB
++    /// entries and a `page_ver` covering every version index they name, and remain valid for
++    /// this call. `fm` may be `None` even for code compiled with `fast = true` (the core
++    /// switched to a bus without fast memory): the probe then runs against an all-EMPTY
++    /// table, always misses, and the access takes the helper path, so the null version
++    /// pointer is never dereferenced.
+     pub unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, h: &Helpers, budget: u32, entry: u32, fm: Option<FastMem>) -> u32 {
++        static NO_FAST_MEM: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
+         // SAFETY: The caller guarantees that `code` names a live compiled entry point in this
+         // cache with the declared ABI and concrete bus type.
+         let f: extern "C" fn(*mut Cpu, *mut B, *const Helpers, u32, u32, *const crate::bus::TlbEntry, *mut u32) -> u32 = unsafe { std::mem::transmute(code) };
+-        let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (std::ptr::null(), std::ptr::null_mut()) };
++        let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (NO_FAST_MEM.as_ptr(), std::ptr::null_mut()) };
+         f(cpu, bus, h, budget, entry, tlb, pv)
+     }
+     pub const CODE_END: u32 = EXIT_END; pub const CODE_LEFT: u32 = EXIT_LEFT; pub const CODE_TRAP: u32 = EXIT_TRAP;
+@@ -630,7 +635,11 @@ mod native {
      #[allow(dead_code)] fn _uses(_: Label, _: Trap) {}
  }
  
@@ -47,11 +168,26 @@ diff --git a/xtensa-lx7/src/jit/mod.rs b/xtensa-lx7/src/jit/mod.rs
  mod native {
      use crate::block::BlockInsn;
      use crate::bus::Bus;
+diff --git a/xtensa-lx7/src/jit/wasm_tests.rs b/xtensa-lx7/src/jit/wasm_tests.rs
+index 7e75b24..96bd12b 100644
+--- a/xtensa-lx7/src/jit/wasm_tests.rs
++++ b/xtensa-lx7/src/jit/wasm_tests.rs
+@@ -432,7 +432,8 @@ pub fn run_tests() -> u32 {
+     loops::hardware_loop_scheduler();
+     tests += 1;
+     crate::block::ownership_tests::compiled_helpers_follow_the_current_bus_type();
+-    tests += 1;
++    crate::block::ownership_tests::compiled_fast_block_runs_on_bus_without_fast_mem();
++    tests += 2;
+     tests + arithmetic::integer_ops() + float::floating_point() + float::floating_point_guard_proof() + float::fma_halfway_fallback()
+         + loops::hardware_loops() + loops::store_runs() + control::window_masks() + control::window_quads() + control::terminal_helpers()
+         + control::special_register_blocks() + control::ps_terminals() + control::windowed_return() + control::whole_block_guards()
 diff --git a/xtensa-lx7/src/jit/x64.rs b/xtensa-lx7/src/jit/x64.rs
 new file mode 100644
+index 0000000..e8b37e5
 --- /dev/null
 +++ b/xtensa-lx7/src/jit/x64.rs
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,867 @@
 +//! x86-64 Linux backend: the AArch64 module's structure and exit rules with a direct
 +//! byte emitter (mirroring the RV32 x86-64 backend). Guest registers stay in `Cpu::ar`;
 +//! native instructions load/compute/store through eax/edx, loads/stores probe the same
@@ -905,17 +1041,23 @@ new file mode 100644
 +/// # Safety
 +/// Same contract as the AArch64 backend: `code`/`entry` from a live `compile` in a
 +/// cache that stays alive and unreset, the `BlockInsn` slice unmoved, `h` built for
-+/// `B`, and `fast = true` code requires `Some(fm)` describing `bus`.
++/// `B`, and `Some(fm)` describing `bus`, its `page_ver` covering every version
++/// index its TLB entries name. `fm` may be `None` even for `fast = true` code
++/// (the core switched to a bus without fast memory): the probe then runs against
++/// an all-EMPTY table, always misses, and the access takes the helper path, so
++/// the null version pointer is never dereferenced.
 +pub unsafe fn run<B: Bus>(code: *const u8, cpu: &mut Cpu, bus: &mut B, h: &Helpers, budget: u32, entry: u32, fm: Option<FastMem>) -> u32 {
++    static NO_FAST_MEM: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
 +    // SAFETY: caller guarantees the compiled entry point and ABI.
 +    let f: extern "C" fn(*mut Cpu, *mut B, *const Helpers, u32, u32, *const TlbEntry, *mut u32) -> u32 =
 +        unsafe { std::mem::transmute(code) };
-+    let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (std::ptr::null(), std::ptr::null_mut()) };
++    let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (NO_FAST_MEM.as_ptr(), std::ptr::null_mut()) };
 +    f(cpu, bus, h, budget, entry, tlb, pv)
 +}
 +#[allow(dead_code)] fn _uses(_: Trap) {}
 diff --git a/xtensa-lx7/tests/jit_diff.rs b/xtensa-lx7/tests/jit_diff.rs
 new file mode 100644
+index 0000000..5b07ce2
 --- /dev/null
 +++ b/xtensa-lx7/tests/jit_diff.rs
 @@ -0,0 +1,292 @@
@@ -1212,6 +1354,7 @@ new file mode 100644
 +    }
 +}
 diff --git a/xtensa-lx7/tests/jit_divide.rs b/xtensa-lx7/tests/jit_divide.rs
+index fd60280..69434ae 100644
 --- a/xtensa-lx7/tests/jit_divide.rs
 +++ b/xtensa-lx7/tests/jit_divide.rs
 @@ -1,6 +1,6 @@
@@ -1223,6 +1366,7 @@ diff --git a/xtensa-lx7/tests/jit_divide.rs b/xtensa-lx7/tests/jit_divide.rs
  use xtensa_lx7::block::run_block;
  use xtensa_lx7::state::exc;
 diff --git a/xtensa-lx7/tests/jit_memory.rs b/xtensa-lx7/tests/jit_memory.rs
+index e49cfe9..1cda5f0 100644
 --- a/xtensa-lx7/tests/jit_memory.rs
 +++ b/xtensa-lx7/tests/jit_memory.rs
 @@ -1,5 +1,5 @@
@@ -1233,6 +1377,7 @@ diff --git a/xtensa-lx7/tests/jit_memory.rs b/xtensa-lx7/tests/jit_memory.rs
  use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
  use xtensa_lx7::block::run_block;
 diff --git a/xtensa-lx7/tests/jit_retw.rs b/xtensa-lx7/tests/jit_retw.rs
+index 3b31284..6ba28e1 100644
 --- a/xtensa-lx7/tests/jit_retw.rs
 +++ b/xtensa-lx7/tests/jit_retw.rs
 @@ -1,5 +1,5 @@

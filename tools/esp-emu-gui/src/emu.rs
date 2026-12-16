@@ -19,6 +19,10 @@ pub(crate) struct EmuConfig {
     pub(crate) chip: String,
     pub(crate) cosim_addr: String,
     pub(crate) control_addr: String,
+    /// control-tcp auth token for the bridge child (audit
+    /// blocker 4): passed via ESP_CONTROL_TOKEN env, never
+    /// argv. None for the closed core, which has no auth.
+    pub(crate) control_token: Option<String>,
     pub(crate) log_path: String,
     /// Core controls (GUI B v2): RV32 JIT, pacing, speed limit.
     pub(crate) jit: bool,
@@ -67,6 +71,25 @@ fn spawn_tee_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
+/// Per-session control-tcp token: 16 bytes from /dev/urandom
+/// as hex; time+pid fallback where urandom is unavailable.
+pub(crate) fn generate_control_token() -> String {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_err()
+    {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let x = t ^ ((std::process::id() as u128) << 64);
+        buf = x.to_le_bytes();
+    }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Spawn the emulator with piped stdout/stderr. The caller owns
 /// the returned `Child` (in `EmuProc`); the pipes are owned by
 /// the tee-reader threads.
@@ -99,6 +122,9 @@ pub(crate) fn spawn_emu(
     if is_bridge {
         cmd.env("RV32_JIT", if cfg.jit { "1" } else { "0" });
         cmd.env("XTENSA_JIT", if cfg.jit { "1" } else { "0" });
+        if let Some(token) = &cfg.control_token {
+            cmd.env("ESP_CONTROL_TOKEN", token);
+        }
     }
     cmd.arg("--chip")
         .arg(&cfg.chip)
@@ -390,6 +416,7 @@ mod tests {
             chip: "esp32p4".to_string(),
             cosim_addr: "127.0.0.1:5597".to_string(),
             control_addr: "127.0.0.1:5556".to_string(),
+            control_token: None,
             log_path: fx.log_path.clone(),
             jit: true,
             pacing: true,

@@ -61,7 +61,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   `BoardModel::dsi_frame_owned` moves it to the board with no
   copy; default forwards to `dsi_frame`. One new unit test.
 
-- `0005-rv32-x86_64-jit.patch` (1 file, +535/−6): Phase 4 x86_64
+- `0005-rv32-x86_64-jit.patch` (2 files, +708/−40; amended Dec 15 audit: region entry gated on current bus page-version length, WASM helpers built per call for the current bus type, bus-switch regression tests): Phase 4 x86_64
   JIT (`docs/core-speed-phase4-report.md`). An x86-64 Linux backend
   for the `riscv-rv32` region JIT, mirroring the AArch64 module's
   structure and semantics (same front end, helpers and counters;
@@ -95,7 +95,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
   tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
 
-- `0008-xtensa-x86_64-jit.patch` (7 files, +1169/−11): ESP32-S3 Xtensa
+- `0008-xtensa-x86_64-jit.patch` (8 files, +1268/−16; amended Dec 15 audit: fast-compiled blocks run against an all-EMPTY TLB when the current bus has no fast memory instead of a null TLB, bus-switch regression test): ESP32-S3 Xtensa
   LX7 x86_64 JIT (`xtensa-lx7/src/jit/x64.rs`, new), mirroring the
   existing AArch64 backend's contract (same block layer, budget cut,
   window-overflow pre-check, TLB probe, helper fallback) with a direct
@@ -333,7 +333,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016.
 
-- `0018-esp32p4-adc-i2s0-rx.patch` (7 files, +408/−52): P4
+- `0018-esp32p4-adc-i2s0-rx.patch` (9 files, +416/−55; amended Dec 15 audit: P4 ADC coefficient Apache-2.0 attribution in README, LICENSE-ADC and sar_adc.rs): P4
   ADC + I2S receive. New `esp32p4/src/adc.rs` models LP_ADC
   (0x50127000), the RTC SAR controller stock `adc_oneshot`
   drives: meas/atten/reader registers for both units, ADC1

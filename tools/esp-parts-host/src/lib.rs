@@ -7,7 +7,16 @@
 //!   not 1; shared-buffer protocol exactly as PART_ABI.md states
 //!   (host asks `part_buffer`/`part_buffer_len` before every use,
 //!   never writes more than the buffer holds, a return longer
-//!   than the buffer reads as 0, memory capped at 64 MiB).
+//!   than the buffer reads as 0, one memory capped at 64 MiB
+//!   in aggregate — initial size checked at load, growth via
+//!   StoreLimits, plus table/instance caps).
+//! - Every entry point runs under a wasmi fuel budget (audit
+//!   blocker 3): a part that loops traps out-of-fuel and fails
+//!   by name instead of hanging the emulator under the router
+//!   mutex. Budgets are per public call, shared by the buffer
+//!   helper calls inside it and across a whole poll/render
+//!   drain; `ESP_PARTS_FUEL=<n>` overrides every budget and
+//!   `ESP_PARTS_FUEL_DEBUG=1` logs fuel used per call.
 //! - Claim router: every claim kind is conflict-checked at
 //!   registration (exclusive pads/ports/channels named on
 //!   refusal) and malformed claims are refused at load. The
@@ -38,6 +47,59 @@ use wasmi::{Engine, Linker, Memory, Module, Store, TypedFunc};
 
 /// PART_ABI.md: the command-line host caps part memory at 64 MiB.
 const MEMORY_CAP: usize = 64 << 20;
+/// Aggregate store caps (audit high 6): one instance, one
+/// memory (so MEMORY_CAP is the aggregate, not per-memory),
+/// a handful of tables with bounded elements. A Rust part
+/// has one table sized by its function count (thousands).
+const MAX_TABLES: usize = 4;
+const MAX_TABLE_ELEMENTS: usize = 65_536;
+/// Fuel budgets per entry point (audit blocker 3). Sized from
+/// measured legit use (`ESP_PARTS_FUEL_DEBUG=1`, channel_proof
+/// over every board + panel_bench 1280x800, Dec 15 2026):
+/// load max 3.06M (panel framebuffer init), configure 118k,
+/// register 23k, on_bus 22k, on_pins/on_input/state <3k,
+/// on_message 1.56M, poll drain 0.91M, render drain 29.5M
+/// (full-frame RGB565->RGBA, ~26 fuel/pixel — the binding
+/// case, hence FUEL_MESSAGE). Release wasmi burns ~400M
+/// simple-loop fuel/s, so the worst-case stall under the
+/// router mutex is ~0.25 s once, then the part is failed.
+/// One budget covers a whole public call (buffer helpers
+/// included) and a whole poll/render drain.
+const FUEL_LOAD: u64 = 20_000_000;
+const FUEL_CALL: u64 = 5_000_000;
+const FUEL_MESSAGE: u64 = 100_000_000;
+
+/// `ESP_PARTS_FUEL` overrides every budget (escape hatch for a
+/// legit part that outgrows them; 0 is ignored, never "off").
+#[cfg(test)]
+thread_local! {
+    /// Test-only budget override: debug wasmi burns ~3M
+    /// fuel/s, so trapping at the real FUEL_MESSAGE budget
+    /// would take ~30 s+ in a debug test run.
+    static TEST_FUEL: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn fuel_budget(default: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(v) = TEST_FUEL.with(|c| c.get()) {
+        return v;
+    }
+    use std::sync::OnceLock;
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let v = OVERRIDE.get_or_init(|| {
+        std::env::var("ESP_PARTS_FUEL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    });
+    v.unwrap_or(default)
+}
+
+fn fuel_debug() -> bool {
+    use std::sync::OnceLock;
+    static DEBUG: OnceLock<bool> = OnceLock::new();
+    *DEBUG.get_or_init(|| std::env::var_os("ESP_PARTS_FUEL_DEBUG").is_some())
+}
 /// PART_ABI.md: `part_poll` is called again until 0, at most 256.
 const POLL_MAX: usize = 256;
 
@@ -58,6 +120,9 @@ pub struct Part {
     pub name: String,
     pub claims: Vec<Claim>,
     failed: Option<String>,
+    /// Budget of the in-flight/last call, for fuel-debug logs.
+    fuel_set: u64,
+    fuel_what: &'static str,
     store: Store<Limiter>,
     memory: Memory,
     f_buffer: F0,
@@ -77,20 +142,44 @@ impl Part {
     /// Load, check exports + ABI version, configure, register.
     /// `config` is the board's wiring for this part.
     pub fn load(board_name: &str, wasm: &[u8], config: &PartConfig) -> Result<Part, String> {
-        let engine = Engine::default();
+        // Fuel on, eager translation: lazy translation charges
+        // translation fuel to whichever call first touches a
+        // function, making budgets depend on call history.
+        let mut config_engine = wasmi::Config::default();
+        config_engine.consume_fuel(true);
+        config_engine.compilation_mode(wasmi::CompilationMode::Eager);
+        let engine = Engine::new(&config_engine);
         let module = Module::new(&engine, wasm)
             .map_err(|e| format!("part {board_name}: bad wasm module: {e}"))?;
+        // The limiter caps growth, not the declared initial
+        // size: refuse an exported memory already over the cap
+        // before instantiation allocates it.
+        if let Some(wasmi::ExternType::Memory(ty)) = module.get_export("memory") {
+            let initial = ty.minimum().saturating_mul(65_536);
+            if initial > MEMORY_CAP as u64 {
+                return Err(format!(
+                    "part {board_name}: memory declares {initial} bytes, over the {MEMORY_CAP}-byte cap; refused at load"
+                ));
+            }
+        }
         let mut store = Store::new(
             &engine,
             wasmi::StoreLimitsBuilder::new()
                 .memory_size(MEMORY_CAP)
+                .memories(1)
+                .tables(MAX_TABLES)
+                .table_elements(MAX_TABLE_ELEMENTS)
+                .instances(1)
                 .build(),
         );
         store.limiter(|l| l as &mut dyn wasmi::ResourceLimiter);
+        // Instantiation runs the start function: budget it.
+        let _ = store.set_fuel(fuel_budget(FUEL_LOAD));
         let linker = Linker::<Limiter>::new(&engine);
         let instance = linker
             .instantiate_and_start(&mut store, &module)
             .map_err(|e| format!("part {board_name}: instantiate failed: {e}"))?;
+        let _ = store.set_fuel(fuel_budget(FUEL_LOAD));
         let memory = instance
             .get_memory(&store, "memory")
             .ok_or_else(|| format!("part {board_name}: missing required export \"memory\""))?;
@@ -114,6 +203,8 @@ impl Part {
             name: String::new(),
             claims: Vec::new(),
             failed: None,
+            fuel_set: fuel_budget(FUEL_LOAD),
+            fuel_what: "load",
             memory,
             f_buffer: get(&mut store, "part_buffer")?,
             f_buffer_len: get(&mut store, "part_buffer_len")?,
@@ -159,8 +250,10 @@ impl Part {
                 part.buffer_len()?
             ));
         }
+        part.set_fuel(FUEL_LOAD, "part_configure");
         part.write_buffer(&cfg)?;
         part.call1(part.f_configure, cfg.len() as i32, "part_configure")?;
+        part.set_fuel(FUEL_LOAD, "part_register");
         let reg_bytes = part.call0_bytes(part.f_register, "part_register")?;
         if reg_bytes.is_empty() {
             return Err(format!("part {board_name}: part_register returned nothing"));
@@ -178,6 +271,7 @@ impl Part {
         part.claims = register.claims;
         // A part claiming a bus must export part_on_bus; a part
         // claiming a one-way channel must export part_on_message.
+        part.set_fuel(FUEL_LOAD, "part_buffer_len");
         let buffer_len = part.buffer_len()?;
         for claim in &part.claims {
             match &claim.what {
@@ -228,6 +322,25 @@ impl Part {
             self.failed = Some(msg.clone());
         }
         msg
+    }
+
+    /// Arm the fuel budget for one public call. The buffer
+    /// helpers and call1/call0_bytes deliberately do not reset
+    /// it: one budget bounds the whole call, drain included.
+    fn set_fuel(&mut self, default: u64, what: &'static str) {
+        if fuel_debug() && self.fuel_set > 0 {
+            let left = self.store.get_fuel().unwrap_or(0);
+            eprintln!(
+                "[parts-host] part {} {} used {} fuel (budget {})",
+                self.board_name,
+                self.fuel_what,
+                self.fuel_set.saturating_sub(left),
+                self.fuel_set
+            );
+        }
+        self.fuel_set = fuel_budget(default);
+        self.fuel_what = what;
+        let _ = self.store.set_fuel(self.fuel_set);
     }
 
     fn buffer(&mut self) -> Result<(usize, usize), String> {
@@ -295,6 +408,7 @@ impl Part {
         if self.failed.is_some() {
             return;
         }
+        self.set_fuel(FUEL_CALL, "part_on_pins");
         if let Err(e) = self
             .f_on_pins
             .call(&mut self.store, (levels as i64, now_ns as i64))
@@ -325,6 +439,7 @@ impl Part {
         let Some(f) = self.f_on_bus else {
             return Err(format!("part {} has no part_on_bus", self.board_name));
         };
+        self.set_fuel(FUEL_CALL, "part_on_bus");
         let bytes = request.encode_to_vec();
         self.write_buffer(&bytes)?;
         let n = f
@@ -349,6 +464,7 @@ impl Part {
             return;
         }
         let Some(f) = self.f_on_message else { return };
+        self.set_fuel(FUEL_MESSAGE, "part_on_message");
         let bytes = msg.encode_to_vec();
         if self.write_buffer(&bytes).is_err() {
             eprintln!(
@@ -368,6 +484,8 @@ impl Part {
         if self.failed.is_some() {
             return out;
         }
+        // One budget for the whole drain, not per message.
+        self.set_fuel(FUEL_MESSAGE, "part_poll");
         for _ in 0..POLL_MAX {
             let n = match self.f_poll.call(&mut self.store, now_ns as i64) {
                 Ok(n) => n,
@@ -397,6 +515,7 @@ impl Part {
         if self.failed.is_some() {
             return;
         }
+        self.set_fuel(FUEL_CALL, "part_on_input");
         if self.write_buffer(name.as_bytes()).is_ok() {
             let f = self.f_on_input;
             let _ = self.call1(f, name.len() as i32, "part_on_input");
@@ -408,6 +527,7 @@ impl Part {
         if self.failed.is_some() {
             return None;
         }
+        self.set_fuel(FUEL_CALL, "part_state");
         let bytes = self.call0_bytes(f, "part_state").ok()?;
         if bytes.is_empty() {
             return None;
@@ -416,6 +536,13 @@ impl Part {
     }
 
     pub fn render(&mut self) -> Vec<u8> {
+        self.set_fuel(FUEL_MESSAGE, "part_render");
+        self.render_inner()
+    }
+
+    /// One render band under the caller's already-armed budget
+    /// (Router::render_bands arms once for the whole drain).
+    fn render_inner(&mut self) -> Vec<u8> {
         let Some(f) = self.f_render else {
             return Vec::new();
         };
@@ -879,8 +1006,10 @@ impl Router {
         let Some(p) = self.parts.get_mut(part) else {
             return out;
         };
+        // One budget for the whole drain, not per band.
+        p.set_fuel(FUEL_MESSAGE, "part_render");
         for _ in 0..256 {
-            let band = p.render();
+            let band = p.render_inner();
             if band.is_empty() {
                 break;
             }
@@ -1058,6 +1187,12 @@ mod tests {
     }
 
     fn wat_part_claims(claims: Vec<Claim>) -> Vec<u8> {
+        wat_part_bodies(claims, "", "i32.const 0")
+    }
+
+    /// wat_part_claims with custom part_configure / part_poll
+    /// bodies (poll body must leave an i32).
+    fn wat_part_bodies(claims: Vec<Claim>, configure: &str, poll: &str) -> Vec<u8> {
         let register = Register {
             proto_version: 1,
             name: "t".into(),
@@ -1080,7 +1215,7 @@ mod tests {
               (func (export "part_abi_version") (result i32) i32.const 1)
               (func (export "part_buffer") (result i32) i32.const 1024)
               (func (export "part_buffer_len") (result i32) i32.const 512)
-              (func (export "part_configure") (param i32))
+              (func (export "part_configure") (param i32) {configure})
               (func (export "part_register") (result i32)
                 (memory.copy (i32.const 1024) (i32.const 2048) (i32.const {}))
                 i32.const {})
@@ -1088,7 +1223,7 @@ mod tests {
               (func (export "part_on_bus") (param i32) (result i32)
                 (memory.copy (i32.const 1024) (i32.const 3072) (i32.const {}))
                 i32.const {})
-              (func (export "part_poll") (param i64) (result i32) i32.const 0)
+              (func (export "part_poll") (param i64) (result i32) {poll})
               (func (export "part_on_message") (param i32))
               (func (export "part_on_input") (param i32))
             )"#,
@@ -1097,7 +1232,9 @@ mod tests {
             register.len(),
             register.len(),
             reply.len(),
-            reply.len()
+            reply.len(),
+            configure = configure,
+            poll = poll
         );
         wat::parse_str(wat).expect("wat")
     }
@@ -1462,6 +1599,94 @@ mod tests {
             .add(Part::load("t2", &time, &PartConfig::default()).unwrap())
             .unwrap();
         assert_eq!(router.parts_with("time"), [0, 1]);
+    }
+
+    struct FuelGuard;
+    impl FuelGuard {
+        fn set(v: u64) -> Self {
+            TEST_FUEL.with(|c| c.set(Some(v)));
+            FuelGuard
+        }
+    }
+    impl Drop for FuelGuard {
+        fn drop(&mut self) {
+            TEST_FUEL.with(|c| c.set(None));
+        }
+    }
+
+    /// Audit blocker 3 regression: a part that loops forever in
+    /// an entry point traps out-of-fuel and fails by name in
+    /// bounded time instead of hanging the host; afterwards it
+    /// is not called again and a legit part still works.
+    #[test]
+    fn looping_part_fails_by_name_within_fuel_budget() {
+        let _fuel = FuelGuard::set(2_000_000);
+        let wasm = wat_part_bodies(vec![], "", "(loop (br 0)) i32.const 0");
+        let mut part = Part::load("looper", &wasm, &PartConfig::default()).unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(part.poll(0).is_empty());
+        let elapsed = t0.elapsed();
+        let failed = part.failed().expect("looping part must fail");
+        assert!(failed.contains("looper"), "{failed}");
+        assert!(failed.contains("part_poll"), "{failed}");
+        assert!(failed.to_lowercase().contains("fuel"), "{failed}");
+        // At the real FUEL_MESSAGE budget a release build
+        // traps in ~0.25 s (~400M simple-loop fuel/s measured);
+        // this test's 2M override traps in well under 5 s in
+        // either profile.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "out-of-fuel trap took {elapsed:?}"
+        );
+        // Failed part is not called again (returns at once).
+        let t0 = std::time::Instant::now();
+        assert!(part.poll(0).is_empty());
+        part.on_pins(u64::MAX, 0);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        // A legit part on the same board is unaffected.
+        let mut good = Part::load("touch", &wat_part(), &PartConfig::default()).unwrap();
+        assert!(good.poll(0).is_empty());
+        assert!(good.failed().is_none());
+    }
+
+    /// Looping in part_configure is refused at load, by name.
+    #[test]
+    fn looping_configure_refused_at_load() {
+        let _fuel = FuelGuard::set(2_000_000);
+        let wasm = wat_part_bodies(vec![], "(loop (br 0))", "i32.const 0");
+        let t0 = std::time::Instant::now();
+        let err = Part::load("looper", &wasm, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("looper"), "{err}");
+        assert!(err.to_lowercase().contains("fuel"), "{err}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// Audit high 6: aggregate caps — a memory declaring over
+    /// 64 MiB initially, and a table over the element cap, are
+    /// refused at load instead of allocating first.
+    #[test]
+    fn oversized_memory_and_table_refused_at_load() {
+        let big_mem = wat::parse_str(
+            r#"(module (memory (export "memory") 2048)
+                 (func (export "part_abi_version") (result i32) i32.const 1))"#,
+        )
+        .unwrap();
+        let err = Part::load("big", &big_mem, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("cap"), "{err}");
+        let big_table = wat::parse_str(
+            r#"(module (memory (export "memory") 1)
+                 (table 100000 funcref)
+                 (func (export "part_abi_version") (result i32) i32.const 1))"#,
+        )
+        .unwrap();
+        let err = Part::load("big", &big_table, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("instantiate"), "{err}");
     }
 
     #[test]
