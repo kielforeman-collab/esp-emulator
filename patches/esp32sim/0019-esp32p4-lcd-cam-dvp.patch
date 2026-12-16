@@ -1,83 +1,8 @@
---- a/esp32p4/src/lib.rs
-+++ b/esp32p4/src/lib.rs
-@@ -17,6 +17,7 @@
- pub mod csi;
- pub mod dsi;
- pub mod emac;
-+pub mod lcd_cam;
- pub mod periph;
- pub mod soc;
- 
---- a/esp32p4/src/periph.rs
-+++ b/esp32p4/src/periph.rs
-@@ -64,6 +64,8 @@
-     pub const ETH_MAC: usize = 92;
-     /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
-     pub const TWAI0: usize = 40;
-+    /// ETS_LCD_CAM_INTR_SOURCE (same header, after UART4 35, before ADC 37 / PWM0 38)
-+    pub const LCD_CAM: usize = 36;
-     pub const COUNT: usize = 128;
-     /// The name IDF gives a source, for diagnostics.
-     pub fn name(s: usize) -> &'static str {
-@@ -72,7 +74,7 @@
-             I2S0 => "I2S0", I2S1 => "I2S1", LP_ADC => "LP_ADC", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
-             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
-             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
--            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
-+            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", LCD_CAM => "LCD_CAM", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
-         }
-     }
- }
-@@ -229,6 +231,10 @@
-     }
-     /// Core 1 runs once its clock is on and its global reset released (hal/esp32p4/include/hal/cpu_utility_ll.h).
-     pub fn core1_released(&self) -> bool { self.ram.read(Self::SOC_CLK_CTRL0) & (1 << 4) != 0 && self.ram.read(Self::HP_RST_EN0) & (1 << 8) == 0 }
-+    /// The LCD_CAM module clock: PERI_CLK_CTRL119 (0x8c) REG_CAM_CLK_EN
-+    /// bit 29 (register/hw_ver3/soc/hp_sys_clkrst_reg.h;
-+    /// cam_ll_enable_clk in hal/esp32p4/include/hal/cam_ll.h).
-+    pub fn cam_clk_en(&self) -> bool { self.ram.read(0x8c) & (1 << 29) != 0 }
- }
- impl Device for HpClkRst {
-     fn read(&mut self, off: u32) -> u32 {
-@@ -615,6 +621,10 @@
-     /// the shared classic-CAN model on the 40 MHz XTAL source
-     /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
-     pub twai: [esp_periph::Twai; 3],
-+    /// LCD_CAM (0x500DC000, DR_REG_LCDCAM_BASE = HPPERIPH1 + 0x1C000;
-+    /// IDF v5.5.5 register/hw_ver3/soc/reg_base.h): the DVP camera
-+    /// receiver (`crate::lcd_cam`); the LCD side is register RAM.
-+    pub lcd_cam: crate::lcd_cam::LcdCam,
-     pub assist_debug: AssistDebug,
-     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
-     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
-@@ -679,6 +689,7 @@
-     0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
-     0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
-     0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
-+    0x500dc "LCD_CAM" (lcd_cam) => [src::LCD_CAM];
-     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
-     0x500e1 "IO_MUX" (io_mux) => [];
-     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
-@@ -713,6 +724,7 @@
-             self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
-         }
-         if block == 0x50127 { self.adc.now_cycles = self.cycle_base + self.clock.cycles(); }
-+        if block == 0x500dc { let en = self.hp_clkrst.cam_clk_en(); self.lcd_cam.set_clock_enabled(en); }
-         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
-         // CDETECT and WRTPRT read the card-detect and write-protect signals of the GPIO matrix.
-         if block == 0x50083 && (off == 0x50 || off == 0x54) && !write {
-@@ -737,7 +749,7 @@
-             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
-             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-             twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
--            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
-+            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), lcd_cam: crate::lcd_cam::LcdCam::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
-             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
-         }
-     }
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 930819d7..f0b64f5d 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -688,6 +688,74 @@
+@@ -688,6 +688,74 @@ impl SocBus {
          if before != self.periph.pcnt.irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x500c9); self.irq_dirty = true; }
      }
  
@@ -152,7 +77,7 @@
      /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
      /// period: a started channel completes when its due cycle arrives, following its
      /// LLI chain (each item's `llp` field, until `ctl1` shadowreg_or_lli_last or a
-@@ -1042,6 +1110,7 @@
+@@ -1042,6 +1110,7 @@ impl SocBus {
              || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
              || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
              || p.emac.net.is_some() || p.emac.tx_wake || p.emac.rx_wake
@@ -160,7 +85,7 @@
              || self.board.uses_gpio_edges()
      }
  
-@@ -1131,6 +1200,7 @@
+@@ -1131,6 +1200,7 @@ impl SocBus {
              }
          }
          self.dw_gdma_pump();
@@ -168,7 +93,7 @@
          self.emac_pump();
          if self.periph.usb_otg.pending() { self.run_usb(); }
          if self.periph.sdmmc.timed { self.sd_time(); }
-@@ -1949,6 +2019,47 @@
+@@ -1949,6 +2019,47 @@ mod tests {
          assert_eq!(b.periph.csi.frames_total, 1);
      }
  
@@ -216,29 +141,23 @@
      #[test]
      fn byte_writes_merge_into_clic_control_words() {
          let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
---- a/esp32p4/src/soc.rs
-+++ b/esp32p4/src/soc.rs
-@@ -338,6 +338,8 @@
-         }
-     }
-     fn csi_capturing(&self) -> Option<(bool, u32)> { Some((self.periph.csi.capturing(), self.periph.csi.lanes())) }
-+    fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
-+    fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }
-     fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
-     fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
-         self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
---- a/esp32p4/src/lcd_cam.rs
+diff --git a/esp32p4/src/lcd_cam.rs b/esp32p4/src/lcd_cam.rs
+new file mode 100644
+index 00000000..68069bd6
+--- /dev/null
 +++ b/esp32p4/src/lcd_cam.rs
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,252 @@
 +//! ESP32-P4 LCD_CAM camera receiver (0x500DC000): the DVP side.
 +//!
-+//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! Register layout and field semantics are from ESP-IDF v5.5.5 (Apache-2.0):
 +//! components/soc/esp32p4/register/hw_ver3/soc/lcd_cam_reg.h (the CAM
 +//! offsets and bits match the ESP32-S3's lcd_cam_reg.h) and
-+//! components/hal/esp32p4/include/hal/cam_ll.h; the driver flow
-+//! (clock enable in HP_SYS_CLKRST, VS_EOF generation, AXI-GDMA trigger
-+//! 0, frame-done on GDMA EOF) is components/hal/cam_hal.c and
-+//! components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_{cam,gdma}.c.
++//! components/hal/esp32p4/include/hal/cam_ll.h; the base above is
++//! DR_REG_LCDCAM_BASE in register/hw_ver3/soc/reg_base.h (same version).
++//! The driver flow (clock enable in HP_SYS_CLKRST, VS_EOF generation,
++//! AXI-GDMA trigger 0, frame-done on GDMA EOF) is components/hal/cam_hal.c
++//! and components/esp_driver_cam/dvp/src/esp_cam_ctlr_dvp_{cam,gdma}.c
++//! (same version).
 +//!
 +//! Modelled: CAM_CTRL/CAM_CTRL1 with self-clearing CAM_UPDATE,
 +//! CAM_RESET and CAM_AFIFO_RESET, the LC_DMA interrupt raw/enable/
@@ -263,7 +182,7 @@
 +
 +use crate::periph::CPU_HZ;
 +
-+// CAM register offsets (lcd_cam_reg.h).
++// CAM register offsets (ESP-IDF v5.5.5 lcd_cam_reg.h, header above).
 +const CAM_CTRL: u32 = 0x04;
 +const CAM_CTRL1: u32 = 0x08;
 +const INT_ENA: u32 = 0x64;
@@ -298,7 +217,8 @@
 +    int_ena: u32,
 +    running: bool,
 +    /// Module clock on: HP_SYS_CLKRST PERI_CLK_CTRL119 REG_CAM_CLK_EN
-+    /// (cam_ll_enable_clk), sampled by the bus. The APB bus clock
++    /// (ESP-IDF v5.5.5 register/hw_ver3/soc/hp_sys_clkrst_reg.h;
++    /// cam_ll_enable_clk), sampled by the bus. The APB bus clock
 +    /// (SOC_CLK_CTRL3 REG_LCDCAM_APB_CLK_EN) gates register access on
 +    /// silicon; the model answers regardless, as the other P4 blocks
 +    /// do, so only the module clock gates capture.
@@ -479,3 +399,101 @@
 +        assert!(c.frame_due(1));
 +    }
 +}
+diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
+index b8819104..8f6ea6cd 100644
+--- a/esp32p4/src/lib.rs
++++ b/esp32p4/src/lib.rs
+@@ -17,6 +17,7 @@ pub mod coproc;
+ pub mod csi;
+ pub mod dsi;
+ pub mod emac;
++pub mod lcd_cam;
+ pub mod periph;
+ pub mod soc;
+ 
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index bbd0c4ec..72bc3eda 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -69,6 +69,10 @@ pub mod src {
+     pub const ETH_MAC: usize = 92;
+     /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
+     pub const TWAI0: usize = 40;
++    /// ETS_LCD_CAM_INTR_SOURCE (ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/interrupts.h, after UART4 35,
++    /// before ADC 37 / PWM0 38)
++    pub const LCD_CAM: usize = 36;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -77,7 +81,7 @@ pub mod src {
+             I2S0 => "I2S0", I2S1 => "I2S1", LP_ADC => "LP_ADC", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", LCD_CAM => "LCD_CAM", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
+         }
+     }
+ }
+@@ -234,6 +238,11 @@ impl HpClkRst {
+     }
+     /// Core 1 runs once its clock is on and its global reset released (hal/esp32p4/include/hal/cpu_utility_ll.h).
+     pub fn core1_released(&self) -> bool { self.ram.read(Self::SOC_CLK_CTRL0) & (1 << 4) != 0 && self.ram.read(Self::HP_RST_EN0) & (1 << 8) == 0 }
++    /// The LCD_CAM module clock: PERI_CLK_CTRL119 (0x8c) REG_CAM_CLK_EN
++    /// bit 29 (ESP-IDF v5.5.5 components/soc/esp32p4/register/hw_ver3/soc/
++    /// hp_sys_clkrst_reg.h; cam_ll_enable_clk in
++    /// components/hal/esp32p4/include/hal/cam_ll.h, same version).
++    pub fn cam_clk_en(&self) -> bool { self.ram.read(0x8c) & (1 << 29) != 0 }
+ }
+ impl Device for HpClkRst {
+     fn read(&mut self, off: u32) -> u32 {
+@@ -622,6 +631,11 @@ pub struct Peripherals {
+     /// the shared classic-CAN model on the 40 MHz XTAL source
+     /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
+     pub twai: [esp_periph::Twai; 3],
++    /// LCD_CAM (0x500DC000, DR_REG_LCDCAM_BASE = HPPERIPH1 + 0x1C000;
++    /// ESP-IDF v5.5.5 components/soc/esp32p4/register/hw_ver3/soc/reg_base.h):
++    /// the DVP camera
++    /// receiver (`crate::lcd_cam`); the LCD side is register RAM.
++    pub lcd_cam: crate::lcd_cam::LcdCam,
+     pub assist_debug: AssistDebug,
+     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
+     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
+@@ -686,6 +700,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+     0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
+     0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
+     0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
++    0x500dc "LCD_CAM" (lcd_cam) => [src::LCD_CAM];
+     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
+     0x500e1 "IO_MUX" (io_mux) => [];
+     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
+@@ -720,6 +735,7 @@ impl DeviceSet for Peripherals {
+             self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
+         }
+         if block == 0x50127 { self.adc.now_cycles = self.cycle_base + self.clock.cycles(); }
++        if block == 0x500dc { let en = self.hp_clkrst.cam_clk_en(); self.lcd_cam.set_clock_enabled(en); }
+         if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
+         // CDETECT and WRTPRT read the card-detect and write-protect signals of the GPIO matrix.
+         if block == 0x50083 && (off == 0x50 || off == 0x54) && !write {
+@@ -744,7 +760,7 @@ impl Peripherals {
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
+             twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
+-            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
++            dsi: crate::dsi::Dsi::new(), csi: crate::csi::Csi::new(), lcd_cam: crate::lcd_cam::LcdCam::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s0: esp_periph::I2s::new_v2_p4(CPU_HZ), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), adc: crate::adc::LpAdc::new(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+     }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 80cd6a36..dc21dc37 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -338,6 +338,8 @@ impl esp_soc::SocBus for SocBus {
+         }
+     }
+     fn csi_capturing(&self) -> Option<(bool, u32)> { Some((self.periph.csi.capturing(), self.periph.csi.lanes())) }
++    fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
++    fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }
+     fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
+     fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
+         self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())

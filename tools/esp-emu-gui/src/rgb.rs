@@ -12,7 +12,7 @@
 //! geometry from `board.json`, reply parsing, band application.
 //! The with-emitter half is untested, not passed (see PHASE3.md).
 
-use crate::frame::{Frame, SharedFrame};
+use crate::frame::{rgba_len, valid_geometry, Frame, SharedFrame};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -62,10 +62,13 @@ pub fn chip_for_board(display: &BoardDisplay) -> &'static str {
 }
 
 fn pin_u32(pins: &serde_json::Value, name: &str, fallback: u32) -> u32 {
+    // Checked narrowing + geometry bound (audit medium 20):
+    // a board W/H past the cap falls back, never truncates
+    // into a plausible geometry or sizes an allocation.
     pins.get(name)
         .and_then(|v| v.as_u64())
-        .map(|v| v as u32)
-        .filter(|v| *v > 0)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0 && *v <= 8192)
         .unwrap_or(fallback)
 }
 
@@ -167,6 +170,15 @@ pub fn parse_render_reply(reply: &str) -> Result<Option<RenderBand>, String> {
     if rows == 0 {
         return Ok(None);
     }
+    // Geometry validation (audit medium 20): nonzero, under
+    // the allocation cap, and the band inside the frame.
+    if !valid_geometry(width as u32, height as u32)
+        || first_row as u32 + rows as u32 > height as u32
+    {
+        return Err(format!(
+            "render reply implausible geometry: first_row={first_row} rows={rows} width={width} height={height}"
+        ));
+    }
     let want = 8usize + rows as usize * width as usize * 4;
     if bytes.len() != want {
         return Err(format!(
@@ -203,7 +215,12 @@ pub struct RgbPoller {
 
 impl RgbPoller {
     pub fn new(shared: Arc<SharedFrame>, width: u32, height: u32) -> Self {
-        let work = vec![0u8; (width * height * 4) as usize];
+        let (width, height) = if valid_geometry(width, height) {
+            (width, height)
+        } else {
+            (800, 480)
+        };
+        let work = vec![0u8; rgba_len(width, height).unwrap_or(800 * 480 * 4)];
         shared.publish(Arc::new(Frame {
             width,
             height,
@@ -242,7 +259,8 @@ impl RgbPoller {
         if band.width as u32 != self.width || band.height as u32 != self.height {
             self.width = band.width as u32;
             self.height = band.height as u32;
-            self.work = vec![0u8; (self.width * self.height * 4) as usize];
+            // parse_render_reply validated the geometry.
+            self.work = vec![0u8; rgba_len(self.width, self.height).unwrap_or(0)];
             self.shared.publish(Arc::new(Frame {
                 width: self.width,
                 height: self.height,
@@ -316,6 +334,25 @@ mod tests {
 
     fn hex_of(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn render_reply_implausible_geometry_refused() {
+        // Audit medium 20.
+        let hex_of = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        // width 0, rows 1: length matches, geometry does not.
+        let raw = vec![0u8, 0, 1, 0, 0, 0, 1, 0];
+        assert!(parse_render_reply(&format!("ok {}", hex_of(&raw))).is_err());
+        // Band past the frame bottom.
+        let mut raw = vec![1u8, 0, 1, 0, 2, 0, 1, 0];
+        raw.extend([0u8; 8]);
+        assert!(parse_render_reply(&format!("ok {}", hex_of(&raw))).is_err());
+        // Board geometry past the cap falls back, not truncates.
+        let b = parse_board_text(
+            r#"{"parts":{"display":{"module":"rgb_panel.wasm","pins":{"W":4294967296,"H":99999}}}}"#,
+        )
+        .unwrap();
+        assert_eq!((b.width, b.height), (800, 480));
     }
 
     #[test]

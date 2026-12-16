@@ -13,7 +13,7 @@
 use crate::chrome::{Chrome, ConsoleLog, HudData, Screen, TouchPoint};
 use crate::control::{send_input, ControlQuery, ControlStats, GuiInput, PartInfo};
 use crate::cosim::CosimStats;
-use crate::emu::{poll_core_died, restart_emu, set_paused, stop_emu, EmuConfig, EmuProc};
+use crate::emu::{poll_core_died, restart_emu, set_paused, stop_emu, EmuConfig, EmuPid, EmuProc};
 use crate::frame::{Frame, SharedFrame};
 use crate::input::window_to_guest;
 use crate::library;
@@ -21,7 +21,7 @@ use crate::settings::{self, BindingAction};
 use pixels::Pixels;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -270,7 +270,7 @@ pub(crate) struct App {
     pub(crate) control_stats: Arc<ControlStats>,
     pub(crate) part_info: Arc<PartInfo>,
     pub(crate) emu: Arc<Mutex<EmuProc>>,
-    pub(crate) emu_pid: Arc<AtomicU32>,
+    pub(crate) emu_pid: EmuPid,
     /// Shared with the control thread (audit L9): set while
     /// the child is SIGSTOP-paused, so input is held there
     /// instead of transacted against a stopped process.

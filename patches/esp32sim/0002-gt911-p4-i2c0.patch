@@ -1,12 +1,14 @@
 diff --git a/esp-soc/src/devices/gt911.rs b/esp-soc/src/devices/gt911.rs
 new file mode 100644
-index 0000000..9629273
+index 00000000..1ecee48e
 --- /dev/null
 +++ b/esp-soc/src/devices/gt911.rs
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,113 @@
 +//! Goodix GT911 capacitive touch controller (I2C 0x5D or 0x14, chosen by the INT strap at
-+//! reset): 16-bit register addresses, product ID at 0x8140, config at 0x8047.., status +
-+//! up to 5 points at 0x814E... (GT911 datasheet register map).
++//! reset): 16-bit register addresses, product ID at 0x8140, config at 0x8047.. with its
++//! checksum at 0x80FF, command at 0x8040, status + up to 5 points at 0x814E...
++//! (Goodix GT911 datasheet, register map and config/checksum description; no ESP-IDF
++//! header describes this part, so no IDF version applies).
 +//!
 +//! One contact is reported. The status register always reads buffer-ready with the current
 +//! count, so a polling driver sees press and release without an interrupt line; a tap that
@@ -116,7 +118,7 @@ index 0000000..9629273
 +    }
 +}
 diff --git a/esp-soc/src/devices/mod.rs b/esp-soc/src/devices/mod.rs
-index bfb6df9..dd78115 100644
+index bfb6df9e..dd78115d 100644
 --- a/esp-soc/src/devices/mod.rs
 +++ b/esp-soc/src/devices/mod.rs
 @@ -23,6 +23,7 @@ pub mod dcs_panel;
@@ -136,7 +138,7 @@ index bfb6df9..dd78115 100644
  pub use icm20948::{Icm20948, Icm20948Input, Icm20948Pose, ICM20948_ADDRESS};
  pub use ina219::{Ina219, Ina219Input, Ina219Shared};
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index c891ef4..f961718 100644
+index c891ef41..f961718c 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -385,10 +385,15 @@ impl SocBus {
@@ -158,18 +160,21 @@ index c891ef4..f961718 100644
          for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
      }
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index 1f8fba2..b1882bb 100644
+index be92a6bd..356dce40 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -24,6 +24,7 @@ pub mod src {
+@@ -24,6 +24,10 @@ pub mod src {
      pub const USB_SERIAL_JTAG: usize = 22;
      /// ETS_SPI2_INTR_SOURCE: GPSPI2
      pub const GPSPI2: usize = 25;
++    /// ETS_I2C0_INTR_SOURCE / ETS_I2C1_INTR_SOURCE (ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/interrupts.h; same numbering as the
++    /// v5.5.3 header above).
 +    pub const I2C0: usize = 44;
      pub const I2C1: usize = 45;
      pub const LEDC: usize = 52;
      /// IDF v5.5.4 components/soc/esp32p4/include/soc/interrupts.h, ETS_PCNT_INTR_SOURCE.
-@@ -57,7 +58,7 @@ pub mod src {
+@@ -57,7 +61,7 @@ pub mod src {
      /// The name IDF gives a source, for diagnostics.
      pub fn name(s: usize) -> &'static str {
          match s {
@@ -178,17 +183,19 @@ index 1f8fba2..b1882bb 100644
              I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
              TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
              GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
-@@ -564,6 +565,9 @@ pub struct Peripherals {
+@@ -564,6 +568,11 @@ pub struct Peripherals {
      /// I2C1 (0x500C5000), the bus Waveshare's BSP puts its touch controller and codec on: the
      /// shared model, the C6's register map less CLK_CONF, which is HP_SYS_CLKRST's here
      pub i2c1: esp_periph::i2c::I2c,
-+    /// I2C0 (0x500C4000): same shared model as I2C1. Its HP_SYS_CLKRST clock fields are not
-+    /// decoded yet, so bus timing uses the model's default clock.
++    /// I2C0 (0x500C4000, DR_REG_I2C0_BASE in ESP-IDF v5.5.5
++    /// components/soc/esp32p4/register/hw_ver3/soc/reg_base.h): same shared model as
++    /// I2C1. Its HP_SYS_CLKRST clock fields are not decoded yet, so bus timing uses
++    /// the model's default clock.
 +    pub i2c0: esp_periph::i2c::I2c,
      /// AXI-GDMA: GPSPI2's DMA
      pub axi_dma: AxiDma,
      /// AHB-GDMA: the I2S controllers' DMA
-@@ -625,6 +629,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+@@ -625,6 +634,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
      0x5008f "PSRAM_MSPI1" (psram1) => [];
      0x50091 "SHA" (sha) => [];
      0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1];
@@ -196,7 +203,7 @@ index 1f8fba2..b1882bb 100644
      0x500c5 "I2C1" (i2c1) => [src::I2C1];
      0x500c7 "I2S1" (i2s1) => [src::I2S1];
      0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1];
-@@ -693,7 +698,7 @@ impl Peripherals {
+@@ -693,7 +703,7 @@ impl Peripherals {
              spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
              sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
              lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
@@ -206,7 +213,7 @@ index 1f8fba2..b1882bb 100644
          }
      }
 diff --git a/esp32s3/src/i2c.rs b/esp32s3/src/i2c.rs
-index 1845b8c..6007b1f 100644
+index 1845b8ce..6007b1f3 100644
 --- a/esp32s3/src/i2c.rs
 +++ b/esp32s3/src/i2c.rs
 @@ -57,31 +57,7 @@ impl I2cDevice for Tca9554 {

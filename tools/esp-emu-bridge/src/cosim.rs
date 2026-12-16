@@ -400,10 +400,12 @@ impl DsiEncoder {
             _ => return,
         };
         let bpp = if format == 1 { 2usize } else { 3 };
-        let row_bytes = width as usize * bpp;
-        if row_bytes == 0 || wire.len() < row_bytes * height as usize {
+        // Guest geometry validated with checked products
+        // (audit medium 20) before any row arithmetic.
+        if !crate::frame::valid_frame_geometry(width, height, bpp, wire.len()) {
             return;
         }
+        let row_bytes = width as usize * bpp;
         if self.announced != Some((width, height, format)) {
             self.announced = Some((width, height, format));
             self.last = std::sync::Arc::from([] as [u8; 0]); // first frame whole

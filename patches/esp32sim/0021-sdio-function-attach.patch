@@ -1,12 +1,16 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index bf460dd6..fe19a0c0 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -63,6 +63,13 @@
+@@ -63,6 +63,15 @@ pub trait BoardModel {
      fn gpio_events(&self) -> u64 { 0 }
      /// Devices on the I2C buses: (bus, 7-bit address, device).
      fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> { Vec::new() }
 +    /// SDIO functions on the SD/MMC host's bus, fresh after every reset as
 +    /// `i2c_devices` are. The P4 wires them at the ESP-Hosted slot-1 pins
-+    /// (CLK 18, CMD 19, D0-D3 14-17); the S3 routes them to whichever slot's
++    /// (CLK 18, CMD 19, D0-D3 14-17: board wiring, the esp_hosted 2.12.13
++    /// Kconfig defaults ESP_HOSTED_PRIV_SDIO_PIN_*_SLOT_1, not an ESP-IDF
++    /// register value); the S3 routes them to whichever slot's
 +    /// clock the firmware puts on a pad, as its SD card socket does. Empty
 +    /// on a board with no SDIO function; a board that returns one replaces
 +    /// any SD card in the socket.
@@ -14,9 +18,11 @@
      /// Give the board's camera a picture to look at (RGB888).
      fn set_camera_picture(&mut self, _p: crate::picture::Picture) -> Result<(), &'static str> { Err("no camera on this board") }
      /// Next camera frame in the sensor's register-selected wire format, with its size.
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 43de698e..d16ec9be 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -455,6 +455,7 @@
+@@ -455,6 +455,7 @@ impl SocBus {
                  _ => {}
              }
          }
@@ -24,7 +30,7 @@
          for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
          self.refresh_tick_budget();
      }
-@@ -1221,6 +1222,9 @@
+@@ -1221,6 +1222,9 @@ impl SocBus {
          let edges = self.board.uses_gpio_edges();
          if edges { self.board.advance_to(self.cycles); }
          self.irq_dirty |= self.periph.tick(cycles as u64);
@@ -34,9 +40,62 @@
          if self.uart_busy { self.pace_uart_input(cycles); }
          if self.uart_pins {
              let routes = [0, 1, 2, 3, 4].map(|port| self.periph.uart_route(port));
+@@ -2100,6 +2104,50 @@ mod tests {
+         assert!(dw0 & 1 << 30 != 0, "SUC_EOF in the descriptor");
+     }
+ 
++    /// A board SDIO function attaches at the ESP-Hosted pins and its DAT1
++    /// interrupt reaches the D1 pad's input level on sync (SDIO Simplified
++    /// Specification v3.00 §8.1.2); a board with none attaches nothing.
++    #[test]
++    fn board_sdio_function_attaches_at_hosted_pins_and_drives_dat1() {
++        struct Func;
++        impl esp_periph::sdmmc::SdDevice for Func {
++            fn command(&mut self, _now: u64, _cmd: u8, _arg: u32)
++                -> Result<esp_periph::sdmmc::SdResponse, esp_periph::sdmmc::SdCmdError> {
++                Err(esp_periph::sdmmc::SdCmdError::NoResponse)
++            }
++            fn read_data(&mut self, _now: u64, _buf: &mut [u8])
++                -> Result<(), esp_periph::sdmmc::SdDataError> {
++                Err(esp_periph::sdmmc::SdDataError::Timeout)
++            }
++            fn write_data(&mut self, _now: u64, _data: &[u8])
++                -> Result<(), esp_periph::sdmmc::SdDataError> {
++                Err(esp_periph::sdmmc::SdDataError::Timeout)
++            }
++            fn interrupt(&self) -> bool { true }
++            fn io(&self) -> bool { true }
++            fn name(&self) -> &str { "test-sdio-func" }
++        }
++        struct SdioBoard;
++        impl esp_soc::BoardModel for SdioBoard {
++            fn name(&self) -> &'static str { "sdio-test" }
++            fn sdio_devices(&mut self) -> Vec<Box<dyn esp_periph::sdmmc::SdDevice>> {
++                vec![Box::new(Func)]
++            }
++        }
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.attach_board_devices();                                     // NoBoard: nothing
++        assert!(!b.periph.has_sdio && b.periph.sd_pins.is_empty());
++        b.board = Box::new(SdioBoard);
++        b.attach_board_devices();
++        assert!(b.periph.has_sdio);
++        assert_eq!(b.periph.sd_pins, vec![crate::periph::SdPins::HOSTED]);
++        assert_eq!(b.periph.sdmmc.devices.len(), 1);
++        let d1 = crate::periph::SdPins::HOSTED.data[1];
++        b.periph.gpio.g.set_input(d1, true);
++        b.sync_sdio();
++        assert_eq!(b.periph.gpio.g.input >> d1 & 1, 0, "DAT1 low while interrupting");
++    }
++
+     #[test]
+     fn byte_writes_merge_into_clic_control_words() {
+         let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+diff --git a/esp32s3/src/bus.rs b/esp32s3/src/bus.rs
+index 8b9cd09b..30353ed6 100644
 --- a/esp32s3/src/bus.rs
 +++ b/esp32s3/src/bus.rs
-@@ -341,6 +341,13 @@
+@@ -341,6 +341,13 @@ impl SocBus {
          for (bus, address, device) in self.board.i2c_devices() {
              self.periph.i2c[bus as usize].attach(address, device);
          }
@@ -50,7 +109,7 @@
          for (pin, level) in self.board.input_levels() {
              self.irq_dirty |= self.periph.gpio.set_input(pin, level);
          }
-@@ -991,6 +998,13 @@
+@@ -991,6 +998,13 @@ impl SocBus {
          // Reads may flush before the periodic backstop. Refresh for either edge
          // of a clocked source, without breaking every block that polls MMIO.
          self.irq_dirty |= self.periph.tick(cycles as u64);

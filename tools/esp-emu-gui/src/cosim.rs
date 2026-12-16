@@ -21,7 +21,13 @@
 //! claiming vc 0 would fight this consumer (one consumer per virtual
 //! channel).
 
-use crate::frame::{Frame, SharedFrame};
+use crate::frame::{valid_geometry, Frame, SharedFrame};
+
+/// Largest cosim frame the GUI reads (audit medium 20): the
+/// ack and every later frame share this cap, checked from
+/// the length header before any allocation. A 64 KiB-rows
+/// DpiRows message is far under it.
+const MAX_COSIM_FRAME: usize = 16 * 1024 * 1024;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -221,8 +227,20 @@ fn parse_dpi_format(ev: &[u8]) -> DpiFormat {
     for (num, _w, v) in decode(ev) {
         match num {
             1 => f.streaming = varint_value(&v) != 0,
-            2 => f.width = varint_value(&v) as usize,
-            3 => f.height = varint_value(&v) as usize,
+            // Checked narrowing: a width past u32 is invalid
+            // geometry (0), never a truncated plausible one.
+            2 => {
+                f.width = usize::try_from(varint_value(&v))
+                    .ok()
+                    .filter(|w| *w <= 8192)
+                    .unwrap_or(0)
+            }
+            3 => {
+                f.height = usize::try_from(varint_value(&v))
+                    .ok()
+                    .filter(|h| *h <= 8192)
+                    .unwrap_or(0)
+            }
             4 => f.format = varint_value(&v),
             _ => {}
         }
@@ -416,10 +434,19 @@ impl FrameAssembler {
     /// so the GUI resizes its buffer. Any in-progress frame of
     /// the old geometry is dropped, never published stale.
     fn set_geometry(&mut self, width: usize, height: usize, bpp: usize) -> Frame {
+        // Caller validates; refuse here too rather than
+        // allocate from wire geometry (audit medium 20).
+        if !valid_geometry(width as u32, height as u32)
+            || width > u32::MAX as usize
+            || height > u32::MAX as usize
+            || !(2..=3).contains(&bpp)
+        {
+            return Frame::blank(self.width as u32, self.height as u32);
+        }
         self.width = width;
         self.height = height;
         self.bpp = bpp;
-        self.work = vec![0u8; width * height * 4];
+        self.work = vec![0u8; width * height * 4]; // valid_geometry bounds this
         self.covered = vec![false; height];
         self.covered_rows = 0;
         self.current = None;
@@ -558,6 +585,10 @@ pub fn run_cosim(
         }
     };
     let n = u32::from_le_bytes(head.try_into().unwrap()) as usize;
+    if n == 0 || n > MAX_COSIM_FRAME {
+        log_warn!("cosim: implausible ack length {n}, stopping");
+        return;
+    }
     let payload = match read_exact(&mut stream, n) {
         Ok(p) => p,
         Err(_) => {
@@ -615,7 +646,7 @@ pub fn run_cosim(
             Err(_) => break,
         };
         let n = u32::from_le_bytes(head.try_into().unwrap()) as usize;
-        if n == 0 || n > 16 * 1024 * 1024 {
+        if n == 0 || n > MAX_COSIM_FRAME {
             log_error!("cosim: implausible frame length {n}, stopping");
             break;
         }
@@ -648,6 +679,17 @@ pub fn run_cosim(
                         let (streaming, fmt, new_bpp) = (f.streaming, f.format, f.bpp);
                         if new_bpp == 0 {
                             log_error!("cosim: unknown pixel format {fmt}, stopping");
+                            return;
+                        }
+                        if !valid_geometry(f.width as u32, f.height as u32)
+                            || f.width > u32::MAX as usize
+                            || f.height > u32::MAX as usize
+                        {
+                            log_error!(
+                                "cosim: implausible geometry {}x{}, stopping",
+                                f.width,
+                                f.height
+                            );
                             return;
                         }
                         stats.format.store(fmt, Ordering::Relaxed);
@@ -723,6 +765,26 @@ mod tests {
         let blank = a.set_geometry(2, 4, 2);
         assert!(!blank.content);
         a
+    }
+
+    #[test]
+    fn implausible_geometry_refused() {
+        // Audit medium 20: wire geometry must not size
+        // allocations; ack/frame lengths share the cap.
+        let mut a = FrameAssembler::new();
+        let blank = a.set_geometry(usize::MAX, usize::MAX, 2);
+        assert_eq!((blank.width, blank.height), (2, 2));
+        assert_eq!((a.width, a.height), (0, 0), "geometry not adopted");
+        let _ = a.set_geometry(8192, 8192, 2);
+        assert_eq!((a.width, a.height), (0, 0));
+        // DpiFormat with a width past u32 parses as invalid (0).
+        let mut ev = field(1, 1);
+        ev.extend(field(2, u64::from(u32::MAX) + 1));
+        ev.extend(field(3, 800));
+        ev.extend(field(4, 1));
+        let f = parse_dpi_format(&ev);
+        assert_eq!(f.width, 0);
+        assert!(!valid_geometry(f.width as u32, f.height as u32));
     }
 
     #[test]

@@ -1,3 +1,5 @@
+diff --git a/esp-periph/src/usb_otg/link.rs b/esp-periph/src/usb_otg/link.rs
+index 12dba9ab..bc4cfda3 100644
 --- a/esp-periph/src/usb_otg/link.rs
 +++ b/esp-periph/src/usb_otg/link.rs
 @@ -1,6 +1,8 @@
@@ -6,11 +8,11 @@
 -//! a bus reset, suspend and resume, a control or bulk transfer); the link carries it out as the
 +//! a bus reset, suspend and resume, a control or bulk transfer), or, through
 +//! `submit_tagged`, one transfer per endpoint at once for the async queue a
-+//! part drives (`esp_soc::usb_host::queue`); the link carries each out as the
++//! consumer drives (`esp_soc::usb_host::queue`); the link carries each out as the
  //! packets and bus states a host controller would put on the wire, each at its own emulated
  //! time, against the device side (`UsbFunction`), and keeps the result until the software
  //! collects it.
-@@ -92,16 +94,22 @@
+@@ -92,16 +94,22 @@ pub enum Outcome {
      Stall(Vec<u8>),
      /// the device more than the host asked for, or a packet over the packet size
      Babble(Vec<u8>),
@@ -37,7 +39,7 @@
      pub outcome: Outcome,
      /// when the last packet or bus state ended
      pub at_ns: u64,
-@@ -164,7 +172,18 @@
+@@ -164,7 +172,18 @@ enum Port { Off, Idle, Reset { until: u64 }, Running { speed: Speed }, Suspended
  enum Stage { Setup, In, Out, StatusIn, StatusOut }
  
  #[derive(Debug)]
@@ -57,7 +59,7 @@
  
  pub struct UsbLink {
      pub timing: UsbTiming,
-@@ -178,9 +197,11 @@
+@@ -178,9 +197,11 @@ pub struct UsbLink {
      port_op: Option<Request>,
      /// a request in progress: the port state change it waits for, or a transfer
      waiting: Option<Request>,
@@ -72,7 +74,7 @@
      timer: Option<u64>,
      poke: bool,
      /// (frame index, payload bytes moved in it)
-@@ -197,8 +218,8 @@
+@@ -197,8 +218,8 @@ pub struct UsbLink {
  impl UsbLink {
      /// A host on a device clock of `hz` ticks per second, the port unpowered, at time `now`.
      pub fn new(timing: UsbTiming, hz: u64, now: u64) -> Self {
@@ -83,7 +85,7 @@
      }
  
      pub fn ns_to_ticks(&self, ns: u64) -> u64 { (ns as u128 * self.hz as u128).div_ceil(1_000_000_000) as u64 }
-@@ -207,7 +228,7 @@
+@@ -207,7 +228,7 @@ impl UsbLink {
  
      /// When the link next needs `service`, in ticks.
      pub fn wake_at(&self) -> Option<u64> {
@@ -92,7 +94,7 @@
          let soon = (self.poke || self.port_op.is_some()).then_some(self.now);
          [xact, self.timer, soon, self.fault.map(|f| f.0)].into_iter().flatten().min()
      }
-@@ -215,32 +236,71 @@
+@@ -215,32 +236,71 @@ impl UsbLink {
      /// Advance to `now`; true when work is due.
      pub fn tick_to(&mut self, now: u64) -> bool { self.now = now; self.wake_at().is_some_and(|t| t <= now) }
  
@@ -177,7 +179,7 @@
      pub fn port(&self) -> PortStatus {
          let (enabled, suspended, speed) = match self.port {
              Port::Running { speed } => (true, false, Some(speed)),
-@@ -267,7 +327,7 @@
+@@ -267,7 +327,7 @@ impl UsbLink {
                  self.port = Port::Off;
                  self.timer = None;
                  dev.vbus(t, false);
@@ -186,7 +188,7 @@
              }
          }
      }
-@@ -288,7 +348,6 @@
+@@ -288,7 +348,6 @@ impl UsbLink {
              if self.poke { self.poke = false; self.connection(t, dev); continue; }
              if self.timer.is_some_and(|x| x <= t) { self.timer = None; self.port_timer(t, dev); continue; }
              if let Some(r) = self.port_op.take() { self.port_request(t, r, dev); continue; }
@@ -194,7 +196,7 @@
              self.transact(t, dev, mem);
          }
      }
-@@ -310,7 +369,15 @@
+@@ -310,7 +369,15 @@ impl UsbLink {
              self.timer = None;
              if self.log { eprintln!("[usb-link] t={} device disconnected", self.ticks_to_ns(t)); }
          }
@@ -211,7 +213,7 @@
      }
  
      fn port_request(&mut self, t: u64, r: Request, dev: &mut dyn UsbFunction) {
-@@ -330,7 +397,7 @@
+@@ -330,7 +397,7 @@ impl UsbLink {
                  self.finish_with(t, Outcome::Done(Vec::new()), None);
              }
              Request::Reset => {
@@ -220,7 +222,7 @@
                  if matches!(self.port, Port::Running { .. }) { dev.bus_event(t, BusEvent::SofStop); }
                  let until = t + self.ns_to_ticks(self.timing.reset_ns);
                  self.port = Port::Reset { until };
-@@ -390,17 +457,22 @@
+@@ -390,17 +457,22 @@ impl UsbLink {
      }
  
      fn finish_with(&mut self, t: u64, outcome: Outcome, x: Option<&Xfer>) {
@@ -248,7 +250,7 @@
          };
          let frame = self.frame_ticks(speed);
          let k = t / frame;
-@@ -409,7 +481,7 @@
+@@ -409,7 +481,7 @@ impl UsbLink {
          let payload = match x.stage { Stage::Setup => 8, Stage::Out => (x.data.len() - x.pos).min(x.mps), Stage::StatusOut => 0, _ => x.mps };
          let dur = self.wire_ticks(speed, payload);
          let over_budget = self.timing.frame_budget.is_some_and(|b| self.budget.1 > 0 && self.budget.1 + payload as u32 > b);
@@ -257,7 +259,7 @@
          self.stats.transactions += 1;
          let end = t + dur;
          let outcome = match x.stage {
-@@ -427,7 +499,7 @@
+@@ -427,7 +499,7 @@ impl UsbLink {
                  // a status stage is DATA1 whatever the data stage left (USB 2.0 §8.5.3)
                  let expect = if x.stage == Stage::StatusIn { true } else if control { x.toggle } else { self.toggles[1][x.ep as usize & 15] };
                  match dev.token_in(mem, x.ep, x.mps) {
@@ -266,7 +268,7 @@
                      InReply::Stall => { self.stats.stalls += 1; Some(Outcome::Stall(std::mem::take(&mut x.data))) }
                      InReply::Data(d, pid) => {
                          x.packets += 1;
-@@ -460,7 +532,7 @@
+@@ -460,7 +532,7 @@ impl UsbLink {
                      (if control { x.toggle } else { self.toggles[0][x.ep as usize & 15] }, x.pos..x.pos + payload)
                  };
                  match dev.token_out(mem, x.ep, pid, &x.data[chunk]) {
@@ -275,7 +277,7 @@
                      Handshake::Stall => { self.stats.stalls += 1; Some(Outcome::Stall(Vec::new())) }
                      Handshake::Ack => {
                          x.packets += 1;
-@@ -478,15 +550,26 @@
+@@ -478,15 +550,26 @@ impl UsbLink {
                  }
              }
          };
@@ -304,7 +306,7 @@
          let (stage, ep, mps, want, data, zlp) = match &req {
              Request::Control { setup, data, mps } => {
                  let wlen = u16::from_le_bytes([setup[6], setup[7]]) as usize;
-@@ -497,7 +580,7 @@
+@@ -497,7 +580,7 @@ impl Xfer {
              Request::BulkIn { ep, len, mps } => (Stage::In, *ep & 15, *mps as usize, *len, Vec::new(), false),
              _ => unreachable!(),
          };
@@ -313,9 +315,11 @@
      }
  }
  
+diff --git a/esp-periph/src/usb_otg/tests.rs b/esp-periph/src/usb_otg/tests.rs
+index 11b8510f..32c81749 100644
 --- a/esp-periph/src/usb_otg/tests.rs
 +++ b/esp-periph/src/usb_otg/tests.rs
-@@ -470,11 +470,11 @@
+@@ -470,11 +470,11 @@ fn soft_disconnect_and_vbus_loss() {
      b.advance_us(300);
      b.wr(reg::DCTL, dctl::SDIS);
      let c = b.complete(10);
@@ -329,7 +333,7 @@
      b.wr(reg::DCTL, 0);
      assert!(b.link().port().connected, "connected again");
      b.submit(Request::Detach);
-@@ -618,7 +618,7 @@
+@@ -618,7 +618,7 @@ fn an_injected_vbus_loss_ends_a_transfer_in_flight() {
      let at = b.link().ticks_to_ns(now) + 300_000;
      b.link().inject(at, LinkFault::VbusOff);
      let c = b.complete(1000);
@@ -338,13 +342,15 @@
      let now = b.d.now;
      assert!(b.link().ticks_to_ns(now) >= at);
      let p = b.link().port();
+diff --git a/esp-soc/src/usb_host.rs b/esp-soc/src/usb_host.rs
+index 8d8befb4..64d65306 100644
 --- a/esp-soc/src/usb_host.rs
 +++ b/esp-soc/src/usb_host.rs
 @@ -6,12 +6,14 @@
  //! enumerates it (USB 2.0 §9.1.2, chapter 9 requests), then moves control and bulk transfers.
  //! `msc::Msc` runs SCSI over bulk-only transport on top, `fat32` writes and reads files on the
  //! volume the device presents, `script` drives all of it from a command file (`--usb-host`).
-+//! `queue` is the async alternative a part drives as the host itself, transfer by transfer.
++//! `queue` is the async alternative a consumer drives as the host itself, transfer by transfer.
  //!
  //! Time: the host learns that a request finished at the next microframe boundary after it did
  //! (the one-microframe interrupt threshold Linux's EHCI driver programs, USBCMD.ITC) and submits
@@ -355,7 +361,7 @@
  pub mod msc;
  pub mod script;
  #[cfg(test)]
-@@ -234,9 +236,9 @@
+@@ -234,9 +236,9 @@ impl<'p> UsbHost<'p> {
              Outcome::Done(d) => Ok(d),
              Outcome::Stall(d) => Err(UsbError::Stall(d)),
              Outcome::Babble(_) => Err(UsbError::Babble),
@@ -367,15 +373,17 @@
          }
      }
  
+diff --git a/esp-soc/src/usb_host/queue.rs b/esp-soc/src/usb_host/queue.rs
+new file mode 100644
+index 00000000..53a74250
 --- /dev/null
 +++ b/esp-soc/src/usb_host/queue.rs
-@@ -0,0 +1,713 @@
-+//! The async transfer queue a part drives as the USB host on a port
-+//! (proto `UsbHostClaim`/`UsbTransfer`/`UsbResult`/`UsbLink` in
-+//! esp-emulator): the part enumerates the chip-as-device itself, so
+@@ -0,0 +1,719 @@
++//! The async transfer queue a consumer drives as the USB host on a port:
++//! the consumer enumerates the chip-as-device itself, so
 +//! nothing here knows a class or a descriptor's meaning beyond the
 +//! endpoint packet sizes a host must use, which are snooped from the
-+//! descriptors the part reads. The synchronous script host
++//! descriptors the consumer reads. The synchronous script host
 +//! (`super::UsbHost`) is the other consumer of the same cable; a port
 +//! has one or the other, never both.
 +//!
@@ -384,13 +392,20 @@
 +//! the reset ended in. Transfers then run through
 +//! `UsbLink::submit_tagged`, one per endpoint at a time, different
 +//! endpoints side by side, in the order sent on each endpoint. The
-+//! caller (the bridge) services the queue between run chunks; it
++//! caller services the queue between run chunks; it
 +//! never blocks, and every transfer is answered exactly once.
++//!
++//! The behaviour follows the USB 2.0 specification: attach debounce
++//! (§7.1.7.3), bus reset and speed detection (§7.1.7.5), control
++//! transfers (§8.5.3), and the data-toggle resets on SET_CONFIGURATION
++//! and CLEAR_FEATURE(ENDPOINT_HALT) (§9.1.1.5, §9.4.5) that the snoop
++//! below applies. No device register values are introduced here; the
++//! device end is `esp_periph::usb_otg`'s model.
 +
 +use esp_periph::usb_otg::{Outcome, Request, Speed, UsbLink};
 +use std::collections::{HashMap, VecDeque};
 +
-+/// One transfer the consumer runs as the host (proto `UsbTransfer`).
++/// One transfer the consumer runs as the host.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct QueuedTransfer {
 +    pub id: u64,
@@ -464,10 +479,10 @@
 +    active: HashMap<u64, Active>,
 +    next_tag: u64,
 +    /// Endpoint 0's packet size: 64 until the device descriptor the
-+    /// part reads says otherwise (a full-speed device may take less).
++    /// consumer reads says otherwise (a full-speed device may take less).
 +    mps0: u16,
 +    /// Bulk/interrupt packet sizes by endpoint address, from the
-+    /// configuration descriptor the part reads.
++    /// configuration descriptor the consumer reads.
 +    ep_mps: HashMap<u8, u16>,
 +    pub log: bool,
 +}
@@ -505,7 +520,7 @@
 +
 +    /// Queue a transfer. An immediately-refused or no-device transfer
 +    /// comes back as its result at once; otherwise the result arrives
-+    /// from `service`. Validation is the proto's: a malformed
++    /// from `service`. Validation is this queue's: a malformed
 +    /// endpoint or SETUP, a duplicate in-flight id, and more than 64
 +    /// waiting are refused, never silently dropped.
 +    pub fn submit(&mut self, mut t: QueuedTransfer, now_ns: u64) -> Option<QueueEvent> {
@@ -794,7 +809,7 @@
 +        }
 +    }
 +
-+    /// Learn what a host must know from the enumeration the part
++    /// Learn what a host must know from the enumeration the consumer
 +    /// itself runs: EP0's packet size and the endpoints' from the
 +    /// descriptors it reads, and the data-toggle resets its
 +    /// SET_CONFIGURATION / CLEAR_FEATURE(ENDPOINT_HALT) imply
@@ -949,7 +964,7 @@
 +        }
 +        /// Run emulated time forward in 100 µs steps, servicing the
 +        /// link (as the device tick does) and the queue (as the
-+        /// bridge does between chunks).
++        /// caller does between run chunks).
 +        fn run_ms(&mut self, ms: u64) {
 +            for _ in 0..ms * 10 {
 +                self.now += HZ / 10_000;

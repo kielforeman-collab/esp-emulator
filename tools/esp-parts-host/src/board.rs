@@ -149,6 +149,16 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
     let parts_dir = std::env::var_os("ESP_PARTS_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+    // Part-count cap before any module is read or loaded
+    // (audit medium 20); Router::add enforces it again.
+    if board.parts.len() > crate::MAX_PARTS {
+        return Err(format!(
+            "board {}: {} parts, over the {}-part cap",
+            path.display(),
+            board.parts.len(),
+            crate::MAX_PARTS
+        ));
+    }
     let mut router = Router::default();
     for (name, entry) in &board.parts {
         let module_path = resolve_module(board_dir, parts_dir.as_deref(), &entry.module)

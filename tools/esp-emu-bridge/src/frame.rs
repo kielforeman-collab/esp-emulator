@@ -14,7 +14,30 @@
 //! `parse_render_reply`.
 
 use crate::lock::LockPoison;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Frame geometry a guest may program (audit medium 20):
+/// nonzero, each axis fits the u16 render-reply header, the
+/// checked byte size is under the panel-frame cap, and the
+/// pixel slice actually holds the frame. Anything else is
+/// dropped whole, never truncated into a plausible frame.
+pub fn valid_frame_geometry(width: u32, height: u32, bpp: usize, pixels_len: usize) -> bool {
+    if width == 0 || height == 0 || width > u16::MAX as u32 || height > u16::MAX as u32 {
+        return false;
+    }
+    if bpp == 0 || bpp > 4 {
+        return false;
+    }
+    // Cap on pixels (the 32 MiB panel cap at RGB565), so the
+    // RGBA form of a cap-sized frame still validates.
+    match (width as usize).checked_mul(height as usize) {
+        Some(px) => {
+            px <= esp_parts_host::MAX_PANEL_FRAME_BYTES / 2
+                && px.checked_mul(bpp).is_some_and(|bytes| pixels_len >= bytes)
+        }
+        None => false,
+    }
+}
 use std::sync::{Arc, Mutex};
 
 /// Latest raw frame, RGB565 LE, shared with the cosim queue.
@@ -44,6 +67,8 @@ pub struct FrameTap {
     sent: Mutex<Option<Frame>>,
     redraw: Mutex<bool>,
     pub frames: AtomicU64,
+    /// Invalid-geometry drop already named (once).
+    geometry_logged: AtomicBool,
 }
 
 impl Default for FrameTap {
@@ -59,6 +84,7 @@ impl FrameTap {
             sent: Mutex::new(None),
             redraw: Mutex::new(false),
             frames: AtomicU64::new(0),
+            geometry_logged: AtomicBool::new(false),
         }
     }
 
@@ -70,6 +96,15 @@ impl FrameTap {
     /// Owned/shared entry (DSI scanout): no copy, no conversion
     /// until a render poll asks for pixels.
     pub fn push_rgb565_shared(&self, width: u32, height: u32, rgb565: Arc<[u8]>) {
+        if !valid_frame_geometry(width, height, 2, rgb565.len()) {
+            if !self.geometry_logged.swap(true, Ordering::SeqCst) {
+                eprintln!(
+                    "[bridge] frame {width}x{height} with {} pixel bytes refused:                      implausible geometry (further drops not logged)",
+                    rgb565.len()
+                );
+            }
+            return;
+        }
         let seq = self.frames.fetch_add(1, Ordering::SeqCst) + 1;
         *self.latest.lock_poison() = Some(RawFrame {
             width,
@@ -137,15 +172,26 @@ pub fn dirty_band(
     next: &Frame,
     force_full: bool,
 ) -> Option<(u16, u16, Vec<u8>)> {
+    // Header fields are u16: refuse geometry that would
+    // truncate, and frames whose RGBA does not match it.
+    let (width16, height16) = (
+        u16::try_from(next.width).ok()?,
+        u16::try_from(next.height).ok()?,
+    );
+    if !valid_frame_geometry(next.width, next.height, 4, next.rgba.len())
+        || next.rgba.len() != next.width as usize * next.height as usize * 4
+    {
+        return None;
+    }
     let row_bytes = next.width as usize * 4;
     let full = |next: &Frame| {
         let mut out = Vec::with_capacity(8 + next.rgba.len());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&(next.height as u16).to_le_bytes());
-        out.extend_from_slice(&(next.width as u16).to_le_bytes());
-        out.extend_from_slice(&(next.height as u16).to_le_bytes());
+        out.extend_from_slice(&height16.to_le_bytes());
+        out.extend_from_slice(&width16.to_le_bytes());
+        out.extend_from_slice(&height16.to_le_bytes());
         out.extend_from_slice(&next.rgba);
-        Some((0, next.height as u16, out))
+        Some((0, height16, out))
     };
     if force_full {
         return full(next);
@@ -168,13 +214,14 @@ pub fn dirty_band(
     }
     let first = first?;
     let rows = last - first + 1;
+    let (first16, rows16) = (u16::try_from(first).ok()?, u16::try_from(rows).ok()?);
     let mut out = Vec::with_capacity(8 + rows * row_bytes);
-    out.extend_from_slice(&(first as u16).to_le_bytes());
-    out.extend_from_slice(&(rows as u16).to_le_bytes());
-    out.extend_from_slice(&(next.width as u16).to_le_bytes());
-    out.extend_from_slice(&(next.height as u16).to_le_bytes());
+    out.extend_from_slice(&first16.to_le_bytes());
+    out.extend_from_slice(&rows16.to_le_bytes());
+    out.extend_from_slice(&width16.to_le_bytes());
+    out.extend_from_slice(&height16.to_le_bytes());
     out.extend_from_slice(&next.rgba[first * row_bytes..(last + 1) * row_bytes]);
-    Some((first as u16, rows as u16, out))
+    Some((first16, rows16, out))
 }
 
 /// RGBA8 byte length for a `width`x`height` frame, or `None` on
@@ -186,7 +233,12 @@ fn rgba_len(width: u32, height: u32) -> Option<usize> {
 }
 
 pub fn rgb565_to_rgba(width: u32, height: u32, rgb565: &[u8]) -> Vec<u8> {
-    let len = rgba_len(width, height).expect("frame geometry overflows usize");
+    // Invalid geometry converts to nothing, never a panic or
+    // a guest-sized allocation (audit medium 20).
+    if !valid_frame_geometry(width, height, 2, rgb565.len()) {
+        return Vec::new();
+    }
+    let len = rgba_len(width, height).unwrap_or(0);
     let mut out = vec![0u8; len];
     rgb565_to_rgba_into(rgb565, &mut out);
     out
@@ -328,6 +380,33 @@ mod tests {
         assert_eq!(rgba_len(1280, 800), Some(1280 * 800 * 4));
         assert_eq!(rgba_len(0, 800), Some(0));
         assert_eq!(rgba_len(u32::MAX, u32::MAX), None);
+    }
+
+    #[test]
+    fn implausible_geometry_refused() {
+        // Audit medium 20.
+        assert!(valid_frame_geometry(1280, 800, 2, 1280 * 800 * 2));
+        assert!(!valid_frame_geometry(0, 800, 2, 0));
+        assert!(!valid_frame_geometry(1280, 0, 2, 0));
+        assert!(!valid_frame_geometry(u32::MAX, u32::MAX, 2, 16));
+        assert!(!valid_frame_geometry(70_000, 2, 2, 70_000 * 2 * 2));
+        assert!(
+            !valid_frame_geometry(1280, 800, 2, 100),
+            "short pixel slice"
+        );
+        assert!(
+            !valid_frame_geometry(8192, 8192, 2, 8192 * 8192 * 2),
+            "over cap"
+        );
+        assert!(rgb565_to_rgba(u32::MAX, u32::MAX, &[0; 4]).is_empty());
+        let tap = FrameTap::new();
+        tap.push_rgb565(u32::MAX, 2, &[0; 8]);
+        assert_eq!(tap.render_reply(), "ok");
+        assert_eq!(tap.frames.load(Ordering::SeqCst), 0);
+        // dirty_band refuses a frame whose RGBA mismatches.
+        let mut bad = frame(2, 2, 0, 1);
+        bad.rgba.truncate(4);
+        assert!(dirty_band(None, &bad, true).is_none());
     }
 
     #[test]

@@ -24,6 +24,16 @@ use std::sync::{Arc, Mutex};
 pub type SharedRouter = Arc<Mutex<Router>>;
 
 const READ_CHUNK: u32 = 64;
+/// Guest-sized allocation caps (audit medium 20). I2C write
+/// assembly: a guest clocking bytes forever must not grow
+/// host memory; 64 KiB is far past any register-file write,
+/// excess bytes NACK. SDIO CMD53: block size is guest-written
+/// CCCR state (spec max 2048) and count is 9 bits, so an
+/// uncapped total resized a reply to ~33 MiB; 1 MiB bounds
+/// the transfer the bridge buffers whole.
+const MAX_I2C_WRITE_BYTES: usize = 64 * 1024;
+const MAX_SDIO_BLOCK_SIZE: u16 = 2048;
+const MAX_SDIO_TRANSFER_BYTES: u32 = 1 << 20;
 static CORRELATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Byte-level adapter: one claimed I2C address of one part.
@@ -88,6 +98,9 @@ impl esp_periph::i2c::I2cDevice for PartI2cDevice {
         true
     }
     fn write(&mut self, b: u8) -> bool {
+        if self.write.len() >= MAX_I2C_WRITE_BYTES {
+            return false; // NACK: assembly cap (audit medium 20)
+        }
         self.write.push(b);
         true
     }
@@ -97,7 +110,11 @@ impl esp_periph::i2c::I2cDevice for PartI2cDevice {
             self.read_started = true;
             self.dispatched_write = true;
             match self.dispatch(READ_CHUNK, continues) {
-                Some(reply) if reply.ack => self.read_buf.extend(reply.data),
+                // A reply longer than asked is truncated to a
+                // bounded chunk, not buffered whole.
+                Some(reply) if reply.ack => {
+                    self.read_buf.extend(reply.data.iter().take(4096).copied())
+                }
                 _ => self.read_buf.extend([0xFF; READ_CHUNK as usize]),
             }
         }
@@ -141,10 +158,13 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
             .collect()
     };
     for (part, addr) in claims {
+        let Ok(addr8) = u8::try_from(addr) else {
+            continue;
+        };
         for bus in [0u8, 1] {
             out.push((
                 bus,
-                addr as u8,
+                addr8,
                 Box::new(PartI2cDevice::new(router.clone(), part, addr)),
             ));
         }
@@ -290,10 +310,18 @@ impl PartSdioDevice {
                 }
             }
             0x07 => self.bus_ctrl = v & 0xe3,
-            0x10 => self.blksz[0] = (self.blksz[0] & 0xff00) | v as u16,
-            0x11 => self.blksz[0] = (self.blksz[0] & 0x00ff) | (v as u16) << 8,
-            0x110 => self.blksz[1] = (self.blksz[1] & 0xff00) | v as u16,
-            0x111 => self.blksz[1] = (self.blksz[1] & 0x00ff) | (v as u16) << 8,
+            // Block size clamps to the SDIO spec maximum: it
+            // is guest-written and sizes CMD53 buffering.
+            0x10 => self.blksz[0] = ((self.blksz[0] & 0xff00) | v as u16).min(MAX_SDIO_BLOCK_SIZE),
+            0x11 => {
+                self.blksz[0] =
+                    ((self.blksz[0] & 0x00ff) | (v as u16) << 8).min(MAX_SDIO_BLOCK_SIZE)
+            }
+            0x110 => self.blksz[1] = ((self.blksz[1] & 0xff00) | v as u16).min(MAX_SDIO_BLOCK_SIZE),
+            0x111 => {
+                self.blksz[1] =
+                    ((self.blksz[1] & 0x00ff) | (v as u16) << 8).min(MAX_SDIO_BLOCK_SIZE)
+            }
             _ => {}
         }
     }
@@ -358,7 +386,7 @@ impl PartSdioDevice {
         } else {
             count
         };
-        if total == 0 {
+        if total == 0 || total > MAX_SDIO_TRANSFER_BYTES {
             return R5_CMD | R5_RANGE;
         }
         self.xfer = Some(SdioXfer {
@@ -501,7 +529,10 @@ impl esp_periph::sdmmc::SdDevice for PartSdioDevice {
         if !x.write {
             return Err(SdDataError::NoCrcStatus);
         }
-        x.data.extend_from_slice(data);
+        // Never buffer past the declared total (a data phase
+        // chunk may overshoot it).
+        let room = (x.total as usize).saturating_sub(x.data.len());
+        x.data.extend_from_slice(&data[..data.len().min(room)]);
         if (x.data.len() as u32) < x.total {
             return Ok(());
         }
@@ -784,6 +815,20 @@ pub mod channels {
                 return false;
             }
             self.pieces.extend_from_slice(&frame.data);
+            if frame.end_of_frame
+                && (frame.width == 0
+                    || frame.height == 0
+                    || frame.width > 16_384
+                    || frame.height > 16_384
+                    || (frame.width as u64) * (frame.height as u64) > 64_000_000)
+            {
+                // Implausible sensor geometry (audit medium
+                // 20): drop the assembled frame whole. Byte
+                // count is not checked against geometry — a
+                // JPEG frame is legitimately smaller.
+                self.pieces.clear();
+                return false;
+            }
             if frame.end_of_frame {
                 let data = Arc::new(std::mem::take(&mut self.pieces));
                 if self.frames.len() >= MAX_CAM_FRAMES {
@@ -960,7 +1005,12 @@ pub mod channels {
             };
             let dropped = {
                 let mut inner = self.inner.lock_poison();
-                push_uart_rx(&mut inner.uart_rx, rx_pin as u8, baud, data)
+                // Claim pads are load-validated <64; checked
+                // narrowing at the u8 boundary regardless.
+                match u8::try_from(rx_pin) {
+                    Ok(pin) => push_uart_rx(&mut inner.uart_rx, pin, baud, data),
+                    Err(_) => data.len(),
+                }
             };
             if dropped > 0 {
                 self.log_once(
@@ -982,6 +1032,9 @@ pub mod channels {
             tx: &[u8],
             rx_len: usize,
         ) -> Vec<u8> {
+            // rx_len is guest-programmed; cap the reply alloc
+            // (audit medium 20, same cap as main's fallback).
+            let rx_len = rx_len.min(crate::MAX_SPI_RX_BYTES);
             let undriven = vec![0xFF; rx_len];
             let r = self.router.lock_poison();
             let claims: Vec<(usize, u32)> = r
@@ -1343,6 +1396,50 @@ pub mod channels {
             let queued: usize = q.iter().map(|(_, _, d)| d.len()).sum();
             assert!(queued <= MAX_UART_RX_BYTES, "{queued}");
             assert!(q.iter().all(|(_, _, d)| d.len() <= 128));
+        }
+
+        #[test]
+        fn cam_geometry_and_guest_alloc_caps() {
+            // Audit medium 20.
+            let mut a = CamAssembler::default();
+            let mut bad = cam_piece(vec![1, 2, 3], true);
+            bad.width = u32::MAX;
+            assert!(!a.push(&bad), "implausible geometry drops whole");
+            assert!(a.pop().is_none());
+            assert!(a.push(&cam_piece(vec![9], true)), "next frame fine");
+            assert!(a.pop().is_some());
+
+            // SDIO: guest-written block size clamps, CMD53
+            // total over the cap is a range error, not a
+            // multi-megabyte reply resize.
+            let router: SharedRouter = Arc::new(Mutex::new(Router::default()));
+            let mut sdio = PartSdioDevice::new(
+                router.clone(),
+                0,
+                1,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            sdio.cccr_write(0x110, 0xff);
+            sdio.cccr_write(0x111, 0xff);
+            assert_eq!(sdio.blksz[1], MAX_SDIO_BLOCK_SIZE);
+            // CMD53 read, func 1, block mode, max count 511:
+            // the clamped block size bounds the total under
+            // the cap (511*2048 < 1 MiB), where the unclamped
+            // 0xffff block size resized replies to ~33 MiB.
+            let arg = (1 << 28) | (1 << 27) | 511;
+            assert_eq!(sdio.cmd53(arg), R5_TRN);
+            assert!(sdio.xfer.as_ref().unwrap().total <= MAX_SDIO_TRANSFER_BYTES);
+
+            // I2C write assembly NACKs past the cap.
+            let mut dev = PartI2cDevice::new(router, 0, 0x5d);
+            for _ in 0..MAX_I2C_WRITE_BYTES {
+                assert!(<PartI2cDevice as esp_periph::i2c::I2cDevice>::write(
+                    &mut dev, 0
+                ));
+            }
+            assert!(!<PartI2cDevice as esp_periph::i2c::I2cDevice>::write(
+                &mut dev, 0
+            ));
         }
 
         #[test]

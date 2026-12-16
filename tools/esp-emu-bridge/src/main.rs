@@ -61,6 +61,47 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// DVP wiring from a claim, pads checked (audit medium 20):
+/// a pad at/past GPIO64 refuses the wiring, never truncates
+/// onto a real pad. Load-time validation already refuses
+/// such claims; this is the second gate at the narrowing.
+fn dvp_pins(d: &esp_parts_host::proto::DvpClaim) -> Option<[u8; 11]> {
+    if d.data_pins.len() != 8 {
+        return None;
+    }
+    let pad = |p: u32| (p < esp_parts_host::MAX_GPIO_PIN).then_some(p as u8);
+    let mut pins = [0u8; 11];
+    for (i, pin) in d.data_pins.iter().enumerate() {
+        pins[i] = pad(*pin)?;
+    }
+    pins[8] = pad(d.pclk_pin)?;
+    pins[9] = pad(d.de_pin.unwrap_or(0))?;
+    pins[10] = pad(d.vsync_pin)?;
+    Some(pins)
+}
+
+/// Guest-sized SPI receive cap (audit medium 20): rx_len is
+/// guest-programmed DMA length; an undriven reply is that
+/// many 0xFF bytes of host allocation. 4 MiB is far past a
+/// panel frame push over SPI; past it the reply truncates.
+const MAX_SPI_RX_BYTES: usize = 4 << 20;
+fn undriven_spi(rx_len: usize) -> Vec<u8> {
+    vec![0xFF; rx_len.min(MAX_SPI_RX_BYTES)]
+}
+
+/// Display-frame gate shared by LCD/DSI board callbacks:
+/// guest geometry validated before tap, part feed, or the
+/// cosim queue see it (audit medium 20).
+fn valid_display_frame(w: u32, h: u32, raw_type: u32, pixels_len: usize) -> bool {
+    let bpp = match raw_type {
+        2 => 2,           // RGB565
+        0 => 3,           // RGB888
+        12 => 1,          // GRAY8
+        _ => return true, // unknown format: existing paths drop it
+    };
+    crate::frame::valid_frame_geometry(w, h, bpp, pixels_len)
+}
+
 /// CrowPanel board model: LCD_CAM frame tap + GT911 touch.
 /// Geometry is whatever the firmware scans out (800x480 on the
 /// real panel); the tap records it per frame.
@@ -83,6 +124,9 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     }
 
     fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) {
+        if !valid_display_frame(w, h, 2, rgb565.len()) {
+            return;
+        }
         self.state.tap.push_rgb565(w, h, rgb565);
         if let Some(router) = &self.router {
             self.lcd_frame_no += 1;
@@ -101,7 +145,7 @@ impl esp_soc::BoardModel for CrowPanelBoard {
     ) -> Vec<u8> {
         match &self.channels {
             Some(c) => c.spi_transfer_pins(host, pins, tx, rx_len),
-            None => vec![0xFF; rx_len],
+            None => undriven_spi(rx_len),
         }
     }
     fn uses_uart_pins(&self) -> bool {
@@ -137,16 +181,7 @@ impl esp_soc::BoardModel for CrowPanelBoard {
         let r = router.lock_poison();
         let idx = r.dvp_part()?;
         r.parts[idx].claims.iter().find_map(|c| match &c.what {
-            Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
-                let mut pins = [0u8; 11];
-                for (i, pin) in d.data_pins.iter().enumerate() {
-                    pins[i] = *pin as u8;
-                }
-                pins[8] = d.pclk_pin as u8;
-                pins[9] = d.de_pin.unwrap_or(0) as u8;
-                pins[10] = d.vsync_pin as u8;
-                Some(pins)
-            }
+            Some(esp_parts_host::proto::claim::What::Dvp(d)) => dvp_pins(d),
             _ => None,
         })
     }
@@ -230,6 +265,9 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         raw_type: u32,
         pixels: Vec<u8>,
     ) -> Option<Vec<u8>> {
+        if !valid_display_frame(w, h, raw_type, pixels.len()) {
+            return Some(pixels);
+        }
         // One allocation, shared between cosim queue and the
         // control-tcp render tap; conversion is lazy (frame.rs).
         let pixels: Arc<[u8]> = Arc::from(pixels);
@@ -271,7 +309,7 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         // Patch 0010: P4 GPSPI2 pin decode (CS signals 62..67).
         match &self.channels {
             Some(c) => c.spi_transfer_pins(host, pins, tx, rx_len),
-            None => vec![0xFF; rx_len],
+            None => undriven_spi(rx_len),
         }
     }
     fn uses_uart_pins(&self) -> bool {
@@ -307,16 +345,7 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         let r = router.lock_poison();
         let idx = r.dvp_part()?;
         r.parts[idx].claims.iter().find_map(|c| match &c.what {
-            Some(esp_parts_host::proto::claim::What::Dvp(d)) if d.data_pins.len() == 8 => {
-                let mut pins = [0u8; 11];
-                for (i, pin) in d.data_pins.iter().enumerate() {
-                    pins[i] = *pin as u8;
-                }
-                pins[8] = d.pclk_pin as u8;
-                pins[9] = d.de_pin.unwrap_or(0) as u8;
-                pins[10] = d.vsync_pin as u8;
-                Some(pins)
-            }
+            Some(esp_parts_host::proto::claim::What::Dvp(d)) => dvp_pins(d),
             _ => None,
         })
     }
@@ -906,7 +935,15 @@ impl PartRuntime {
             let due = clamp_due(now_ns, msg.sim_time_ns);
             match msg.payload {
                 Some(Payload::GpioDrive(d)) => {
-                    if self.admit(
+                    // Claim-checked like analog/EN/time (audit
+                    // medium 20): only drive_pins pads, and the
+                    // pad narrows checked, never truncates.
+                    if !router.lock_poison().gpio_claimed(idx, d.pin) {
+                        self.log_once(
+                            "gpio-unclaimed",
+                            format!("GpioDrive on GPIO{} from part {name} without that pad in GpioClaim.drive_pins dropped", d.pin),
+                        );
+                    } else if self.admit(
                         self.edges.len(),
                         MAX_EDGES,
                         "edges-full",
@@ -921,7 +958,12 @@ impl PartRuntime {
                     // like due times, so a width run cannot
                     // schedule past the horizon or overflow.
                     let edges = 1 + p.widths_ns.len().min(512);
-                    if self.edges.len() + edges <= MAX_EDGES {
+                    if !router.lock_poison().gpio_claimed(idx, p.pin) {
+                        self.log_once(
+                            "gpio-unclaimed",
+                            format!("PulseDrive on GPIO{} from part {name} without that pad in GpioClaim.drive_pins dropped", p.pin),
+                        );
+                    } else if self.edges.len() + edges <= MAX_EDGES {
                         let mut at = due;
                         let mut level = p.first_level;
                         self.edges.push((at, p.pin as u8, level));
@@ -949,12 +991,13 @@ impl PartRuntime {
                             &name,
                         ) {
                             let volts = parts::channels::analog_volts(a.millivolts);
-                            self.last_analog.insert(a.pin as u8, volts);
-                            self.analog.push((
-                                due,
-                                a.pin as u8,
-                                esp_periph::AnalogSource::Const(volts),
-                            ));
+                            // analog_claimed matched a validated
+                            // claim pad (<64), so this cannot
+                            // truncate; checked anyway.
+                            let pin = u8::try_from(a.pin).unwrap_or(0);
+                            self.last_analog.insert(pin, volts);
+                            self.analog
+                                .push((due, pin, esp_periph::AnalogSource::Const(volts)));
                         }
                     } else {
                         self.log_once(
@@ -991,12 +1034,13 @@ impl PartRuntime {
                             .iter()
                             .map(|mv| parts::channels::analog_volts(*mv))
                             .collect();
+                        let pin = u8::try_from(w.pin).unwrap_or(0);
                         if let Some(last) = samples.last() {
-                            self.last_analog.insert(w.pin as u8, *last);
+                            self.last_analog.insert(pin, *last);
                         }
                         self.analog.push((
                             due,
-                            w.pin as u8,
+                            pin,
                             esp_periph::AnalogSource::Wave {
                                 samples: Arc::new(samples),
                                 rate_hz: if w.period_ns == 0 {
@@ -1029,6 +1073,15 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::I2sIn(i)) => {
+                    if !router.lock_poison().i2s_in_claimed(idx) {
+                        self.log_once(
+                            "i2s-in-unclaimed",
+                            format!(
+                                "I2sIn from part {name} without an I2sClaim data-in pad dropped"
+                            ),
+                        );
+                        continue;
+                    }
                     let queued: usize = self.i2s_in.iter().map(|(_, pcm)| pcm.len()).sum();
                     if self.admit(
                         self.i2s_in.len(),
@@ -1069,10 +1122,16 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::TwaiRx(rx)) => {
-                    // Scheduled at its start-of-frame (proto
-                    // TwaiRx); service_channels injects it
-                    // into the resolved controller.
-                    if self.admit(
+                    // Claim-checked at admission like the other
+                    // one-way channels (audit medium 20);
+                    // service_twai still resolves the controller
+                    // and drops unresolved claims there.
+                    if router.lock_poison().twai_claim(idx, rx.rx_pin).is_none() {
+                        self.log_once(
+                            "twai-rx-unclaimed",
+                            format!("TwaiRx from part {name} without a matching TwaiClaim dropped"),
+                        );
+                    } else if self.admit(
                         self.twai_rx.len(),
                         MAX_TWAI_RX,
                         "twai-full",
@@ -1082,6 +1141,10 @@ impl PartRuntime {
                         self.twai_rx.push((due, idx, rx));
                     }
                 }
+                // SPI-master/USB/SDIO-host transfers are queued
+                // even unclaimed on purpose: the proto answers
+                // every admitted transfer (Refused), unlike the
+                // one-way drives above which drop unclaimed.
                 Some(Payload::SpiMasterTransfer(t)) => {
                     // Scheduled at its stamped start (proto
                     // SpiMasterTransfer); service_spi_master
@@ -2465,6 +2528,36 @@ fn run_machine<S: esp_soc::Soc>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dvp_pins_checked_and_spi_reply_capped() {
+        // Audit medium 20: pin truncation + guest-sized alloc.
+        let good = esp_parts_host::proto::DvpClaim {
+            pclk_pin: 12,
+            vsync_pin: 13,
+            de_pin: Some(14),
+            data_pins: (4..12).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            dvp_pins(&good),
+            Some([4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 13])
+        );
+        let mut bad = good.clone();
+        bad.data_pins[0] = 256;
+        assert_eq!(dvp_pins(&bad), None, "256 must not truncate to GPIO0");
+        let mut bad = good.clone();
+        bad.pclk_pin = 64;
+        assert_eq!(dvp_pins(&bad), None);
+        assert_eq!(undriven_spi(4), [0xFF; 4]);
+        assert_eq!(undriven_spi(usize::MAX).len(), MAX_SPI_RX_BYTES);
+        assert!(valid_display_frame(1280, 800, 2, 1280 * 800 * 2));
+        assert!(!valid_display_frame(u32::MAX, u32::MAX, 2, 16));
+        assert!(
+            !valid_display_frame(1280, 800, 0, 1280 * 800 * 2),
+            "RGB888 needs 3bpp"
+        );
+    }
 
     #[test]
     fn tap_timer_cancelled_by_down_move_up() {

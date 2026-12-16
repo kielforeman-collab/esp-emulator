@@ -8,6 +8,29 @@
 
 use std::sync::{Arc, Mutex};
 
+/// Geometry the GUI will allocate for (audit medium 20):
+/// nonzero, each axis at most 8192, at most 16 Mpx (the
+/// bridge's 32 MiB RGB565 panel cap), checked products.
+/// Guest/board/wire geometry outside this is refused, never
+/// truncated or allocated from.
+pub fn valid_geometry(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= 8192
+        && height <= 8192
+        && (width as u64) * (height as u64) <= 16_000_000
+}
+
+/// RGBA byte length for valid geometry.
+pub fn rgba_len(width: u32, height: u32) -> Option<usize> {
+    if !valid_geometry(width, height) {
+        return None;
+    }
+    (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)
+}
+
 /// One complete guest frame, RGBA8, row-major.
 #[derive(Clone)]
 pub struct Frame {
@@ -26,10 +49,19 @@ pub struct Frame {
 
 impl Frame {
     pub fn blank(width: u32, height: u32) -> Self {
+        // Implausible geometry falls back to a small blank
+        // rather than allocating from it (audit medium 20);
+        // callers that parse wire geometry refuse earlier
+        // and log, this is the last gate.
+        let (width, height) = if valid_geometry(width, height) {
+            (width, height)
+        } else {
+            (2, 2)
+        };
         Self {
             width,
             height,
-            rgba: vec![0u8; (width * height * 4) as usize],
+            rgba: vec![0u8; rgba_len(width, height).unwrap_or(16)],
             content: false,
         }
     }
@@ -115,6 +147,17 @@ impl SharedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implausible_geometry_never_allocates() {
+        assert!(valid_geometry(1280, 800));
+        assert!(!valid_geometry(0, 800));
+        assert!(!valid_geometry(u32::MAX, u32::MAX));
+        assert!(!valid_geometry(8192, 8192));
+        assert_eq!(rgba_len(u32::MAX, 2), None);
+        let f = Frame::blank(u32::MAX, u32::MAX);
+        assert_eq!((f.width, f.height, f.rgba.len()), (2, 2, 16));
+    }
 
     #[test]
     fn blank_gen_tracks_blank_publishes() {

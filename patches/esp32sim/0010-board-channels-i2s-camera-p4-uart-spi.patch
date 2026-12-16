@@ -1,5 +1,5 @@
 diff --git a/esp-periph/src/i2s.rs b/esp-periph/src/i2s.rs
-index f7e21a8..8ff2fcc 100644
+index f7e21a87..8ff2fcc8 100644
 --- a/esp-periph/src/i2s.rs
 +++ b/esp-periph/src/i2s.rs
 @@ -31,6 +31,9 @@ pub struct I2s {
@@ -80,7 +80,7 @@ index f7e21a8..8ff2fcc 100644
  
      /// 16 kHz, 16-bit stereo from XTAL as IDF programs it on the S31: MCLK = 256 fs = 40 MHz /
 diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
-index b75a4d1..cf7e504 100644
+index b75a4d19..cf7e504a 100644
 --- a/esp-soc/src/lib.rs
 +++ b/esp-soc/src/lib.rs
 @@ -38,4 +38,4 @@ pub use debug::DebugFlags;
@@ -90,7 +90,7 @@ index b75a4d1..cf7e504 100644
 -pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop};
 +pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop};
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 315d3b5..9cf92e4 100644
+index 315d3b56..9cf92e45 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
 @@ -115,6 +115,27 @@ impl GpioState {
@@ -146,7 +146,7 @@ index 315d3b5..9cf92e4 100644
      /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
      fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 6004a21..48d0ccd 100644
+index 6004a218..48d0ccd8 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -209,6 +209,9 @@ pub struct SocBus {
@@ -229,10 +229,10 @@ index 6004a21..48d0ccd 100644
          if edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio.g, &mut self.gpio_events, self.cycles); }
          if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index b1882bb..45ecb6c 100644
+index 356dce40..95fe57b8 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -797,6 +797,88 @@ impl Peripherals {
+@@ -802,6 +802,93 @@ impl Peripherals {
          r
      }
  
@@ -252,10 +252,12 @@ index b1882bb..45ecb6c 100644
 +        }
 +    }
 +
-+    /// UART `port`'s board route. TX/RX signals are 10 + 3*port (UART0_TXD_PAD
-+    /// 10, UART1_TXD_PAD 13; IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h);
-+    /// UART0 also reaches its IO_MUX pads GPIO37 (TX, function 0) and GPIO38
-+    /// (RX, function 0; soc/esp32p4/include/soc/uart_pins.h). The baud comes
++    /// UART `port`'s board route. TX/RX signals are 10 + 3*port
++    /// (UART0_TXD_PAD_OUT_IDX 10, UART1_TXD_PAD_OUT_IDX 13, ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/gpio_sig_map.h); UART0 also reaches
++    /// its IO_MUX pads GPIO37 (TX, function 0) and GPIO38 (RX, function 0;
++    /// U0TXD_GPIO_NUM/U0RXD_GPIO_NUM, ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/uart_pins.h). The baud comes
 +    /// from CLKDIV on the 40 MHz XTAL source, as `pace_uart_input` prices it:
 +    /// the HP_SYS_CLKRST clock select is not decoded.
 +    pub fn uart_route(&self, port: usize) -> esp_soc::uart::UartRoute {
@@ -270,7 +272,9 @@ index b1882bb..45ecb6c 100644
 +    }
 +
 +    /// GPSPI2's physical routes for a board device: CS0..5 signals 62..67,
-+    /// CK 53, D (MOSI) 55, Q (MISO) 54 (gpio_sig_map.h, as above). The selected-CS
++    /// CK 53, D (MOSI) 55, Q (MISO) 54 (SPI2_CS*_PAD_OUT_IDX, SPI2_CK_PAD_*_IDX,
++    /// SPI2_D_PAD_*_IDX, SPI2_Q_PAD_*_IDX, ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/gpio_sig_map.h). The selected-CS
 +    /// mask follows the shared model's MISC CS-disable bits, as the S3's
 +    /// `spi_pins` decode does; a software chip select is a GPIO held low.
 +    pub fn spi2_pins(&self) -> esp_soc::board::SpiPins {
@@ -301,7 +305,8 @@ index b1882bb..45ecb6c 100644
 +
 +    /// I2S1 as a board audio device sees it (the only modelled controller;
 +    /// I2S0 has no model). Data signal I2S1_O_SD_PAD_OUT / I2S1_I_SD_PAD_IN
-+    /// is 34 (gpio_sig_map.h, as above). RX has no DMA pump on this chip, so
++    /// is 34 (ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/gpio_sig_map.h).
++    /// RX has no DMA pump on this chip, so
 +    /// `rx_running` reports the register state and nothing delivers samples.
 +    pub fn i2s1_state(&self) -> esp_soc::I2sPortState {
 +        let (tx_channels, tx_bits) = self.i2s1.tx_format();
@@ -321,7 +326,7 @@ index b1882bb..45ecb6c 100644
      /// Put a device on the SD bus at `pins`, in place of one already there.
      pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
          dev.set_log(self.sdmmc.logging());
-@@ -879,6 +961,30 @@ mod tests {
+@@ -884,6 +971,30 @@ mod tests {
          assert_eq!(p.i2s1.sample_rate, 64000);
      }
  
@@ -353,7 +358,7 @@ index b1882bb..45ecb6c 100644
      /// an 8-bit timer at divider 1 counts 17500 in a millisecond and runs at 17.5 MHz / 256.
      #[test]
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index 8369276..730aff8 100644
+index 83692764..730aff84 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -301,6 +301,14 @@ impl esp_soc::SocBus for SocBus {
@@ -372,7 +377,7 @@ index 8369276..730aff8 100644
      fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
      /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
 diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
-index dbb9892..ed78a94 100644
+index dbb9892d..ed78a948 100644
 --- a/esp32s3/src/bus/dma.rs
 +++ b/esp32s3/src/bus/dma.rs
 @@ -370,6 +370,9 @@ impl SocBus {
@@ -412,7 +417,7 @@ index dbb9892..ed78a94 100644
  
      fn fail_dma_out(&mut self, ch: usize) {
 diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
-index 4273c93..750fb10 100644
+index 4273c936..750fb109 100644
 --- a/esp32s3/src/soc.rs
 +++ b/esp32s3/src/soc.rs
 @@ -340,6 +340,35 @@ impl esp_soc::SocBus for SocBus {

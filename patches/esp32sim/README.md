@@ -21,7 +21,7 @@ deliberately, re-apply, and re-run the firmware checks below.
 
 ## Patches
 
-- `0001-esp32p4-mipi-dsi-dw-gdma.patch` (7 files, +560/−2): ESP32-P4
+- `0001-esp32p4-mipi-dsi-dw-gdma.patch` (7 files, +559/−2; amended Dec 15 audit medium 16: ESP-IDF v5.5.5 header+version citations for the DSI/DW-GDMA bases, bridge window and interrupt sources): ESP32-P4
   MIPI-DSI host + bridge register model (`esp32p4/src/dsi.rs`, new),
   DW-GDMA linked-list transfers into the bridge pixel window with
   frame assembly from guest PSRAM (`esp32p4/src/bus.rs` pump),
@@ -29,7 +29,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`esp32p4/src/periph.rs`), and the board hooks the bridge consumes
   (`BoardModel::dsi_frame` with an RGB565-conversion default,
   `SocBus::dsi_commands`).
-- `0002-gt911-p4-i2c0.patch` (5 files, +128/−29): GT911 model moved
+- `0002-gt911-p4-i2c0.patch` (5 files, +135/−29; amended Dec 15 audit medium 16: GT911 datasheet citation header, ESP-IDF v5.5.5 citations for the P4 I2C0 base/interrupt): GT911 model moved
   from `esp32s3::i2c` into shared `esp-soc/src/devices/gt911.rs`
   (config write/readback + checksum added, 4 unit tests; S3 path
   re-exported), and an ESP32-P4 I2C0 controller (0x500C4000, IRQ
@@ -61,7 +61,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   `BoardModel::dsi_frame_owned` moves it to the board with no
   copy; default forwards to `dsi_frame`. One new unit test.
 
-- `0005-rv32-x86_64-jit.patch` (2 files, +708/−40; amended Dec 15 audit: region entry gated on current bus page-version length, WASM helpers built per call for the current bus type, bus-switch regression tests): Phase 4 x86_64
+- `0005-rv32-x86_64-jit.patch` (2 files, +948/−78; amended Dec 15 audit: region entry gated on current bus page-version length, WASM helpers built per call for the current bus type, bus-switch regression tests; mediums 12/13/14/19: code pages flip W^X with mprotect, never RWX, `cpop` native only with host popcnt else the interpreter helper, helper panics caught and re-raised in Rust frames instead of aborting across generated code, 4 new unit tests): Phase 4 x86_64
   JIT (`docs/core-speed-phase4-report.md`). An x86-64 Linux backend
   for the `riscv-rv32` region JIT, mirroring the AArch64 module's
   structure and semantics (same front end, helpers and counters;
@@ -82,7 +82,10 @@ deliberately, re-apply, and re-run the firmware checks below.
   retires 0.7% of instructions with both cores busy in 0.7% of rounds
   — parallel ceiling ≈1.007×, so Phase 5 is formally dropped with
   numbers per the plan's exit; the split-bus + quantum-barrier design
-  is recorded in the report with its reopen trigger.
+  is recorded in the report with its reopen trigger. Drop candidate
+  before upstream (Dec 15 audit medium 19): measurement-only, the
+  conclusion belongs in the experiment record, not in a patch series
+  an upstream reviewer must carry.
 
 - `0007-neon-audit-fixes.patch` (4 files, +323/−74): Neon audit
   H3/H6/M2/M3 (`docs/core-speed-audit-report.md`). Diffed against
@@ -95,7 +98,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
   tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
 
-- `0008-xtensa-x86_64-jit.patch` (8 files, +1268/−16; amended Dec 15 audit: fast-compiled blocks run against an all-EMPTY TLB when the current bus has no fast memory instead of a null TLB, bus-switch regression test): ESP32-S3 Xtensa
+- `0008-xtensa-x86_64-jit.patch` (8 files, +1477/−21; amended Dec 15 audit: fast-compiled blocks run against an all-EMPTY TLB when the current bus has no fast memory instead of a null TLB, bus-switch regression test; mediums 12/14/19: code pages flip W^X with mprotect, never RWX, the 256 MiB code cache allocates lazily on first compile attempt — nothing is mapped at construction or with `XTENSA_JIT=0` — helper panics caught and re-raised in Rust frames, W^X/lazy/mmap-failure/helper-panic tests): ESP32-S3 Xtensa
   LX7 x86_64 JIT (`xtensa-lx7/src/jit/x64.rs`, new), mirroring the
   existing AArch64 backend's contract (same block layer, budget cut,
   window-overflow pre-check, TLB probe, helper fallback) with a direct
@@ -114,7 +117,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   16.5–16.7 s (1.20×), identical instruction/exception/frame counts
   (561,828,491 + 7,916,453 insns, 613 RGB frames).
 
-- `0009-xtensa-fpu-pie-mac16-jit.patch` (2 files): native x86_64
+- `0009-xtensa-fpu-pie-mac16-jit.patch` (2 files, +782/−1; amended Dec 15 audit mediums 13/19: `roundss` emitted only with host SSE4.1, else the float-to-int conversions take the interpreter helper; feature-absent emit test): native x86_64
   codegen for the Xtensa FPU (all 50 ops: arithmetic via SSE/FMA,
   conversions with interpreter-identical saturation, compares,
   conditional moves, Lsi/Ssi/Lsx/Ssx + post-increment forms), a PIE
@@ -131,7 +134,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   against pristine + 0001-0008 and verified applying there
   byte-for-byte.
 
-- `0010-board-channels-i2s-camera-p4-uart-spi.patch` (8 files): the
+- `0010-board-channels-i2s-camera-p4-uart-spi.patch` (8 files, +281/−5; amended Dec 15 audit medium 16: full ESP-IDF v5.5.5 header+version at each UART/GPSPI2/I2S1 signal citation, no "as above"): the
   board-channel hooks Phase 1b slice 3 routes WASM parts through.
   `esp-soc`: `I2sPortState` (per-port running/format/pads decoded from
   the GPIO matrix) plus `SocBus::i2s_ports`/`i2s_capture`/
@@ -264,7 +267,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   execution-risk check and was abandoned untouched), same
   caveat as 0011/0013/0014.
 
-- `0016-esp32p4-mipi-csi-host.patch` (7 files, +332/−4): P4
+- `0016-esp32p4-mipi-csi-host.patch` (7 files, +336/−4; amended Dec 15 audit medium 16: ESP-IDF v5.5.5 version in the csi.rs header, bridge-window and CSI interrupt citations): P4
   MIPI-CSI host + bridge model (`esp32p4/src/csi.rs`, new;
   host 0x5009F000, bridge +0x800, IRQ sources CSI_BRIDGE 85 /
   CSI_HOST 87; offsets/bits from IDF v5.5.5
@@ -299,7 +302,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015.
 
-- `0017-usb-host-async-queue.patch` (4 files, +843/−45): the
+- `0017-usb-host-async-queue.patch` (4 files, +849/−45; amended Dec 15 audit mediums 16/17: USB 2.0 specification sections cited in the queue header, fork vocabulary — part/proto/bridge — renamed to consumer/caller in patch code and comments; the public queue API is unchanged): the
   async transfer queue a part drives as the USB host
   (proto UsbHostClaim; the chip is the device). The cable
   (`esp-periph/src/usb_otg/link.rs`) now carries one tagged
@@ -333,7 +336,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016.
 
-- `0018-esp32p4-adc-i2s0-rx.patch` (9 files, +416/−55; amended Dec 15 audit: P4 ADC coefficient Apache-2.0 attribution in README, LICENSE-ADC and sar_adc.rs): P4
+- `0018-esp32p4-adc-i2s0-rx.patch` (9 files, +416/−56; context refreshed Dec 15 for the medium-16 citation wording in 0010, no behaviour change; amended Dec 15 audit: P4 ADC coefficient Apache-2.0 attribution in README, LICENSE-ADC and sar_adc.rs): P4
   ADC + I2S receive. New `esp32p4/src/adc.rs` models LP_ADC
   (0x50127000), the RTC SAR controller stock `adc_oneshot`
   drives: meas/atten/reader registers for both units, ADC1
@@ -363,7 +366,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   from a fresh clone (execution-risk approval needed), same
   caveat as 0011/0013/0014/0015/0016/0017.
 
-- `0019-esp32p4-lcd-cam-dvp.patch` (5 files, +377/−2): P4
+- `0019-esp32p4-lcd-cam-dvp.patch` (5 files, +384/−2; amended Dec 15 audit medium 16: ESP-IDF v5.5.5 version in the lcd_cam.rs header, base/clock/interrupt citations): P4
   LCD_CAM DVP camera receiver. New `esp32p4/src/lcd_cam.rs`
   models the camera side of LCD_CAM (0x500DC000, IRQ source
   36): CAM_CTRL/CAM_CTRL1 with self-clearing CAM_UPDATE,
@@ -413,7 +416,7 @@ deliberately, re-apply, and re-run the firmware checks below.
   (execution-risk approval needed), same caveat as
   0011/0013/0014/0015/0016/0017/0018/0019.
 
-- `0021-sdio-function-attach.patch` (3 files, +25/−0):
+- `0021-sdio-function-attach.patch` (3 files, +71/−0; amended Dec 15 audit mediums 16/19: ESP-Hosted pin source cited as board wiring, board SDIO attach + DAT1 test):
   `BoardModel::sdio_devices` hands the board's SDIO functions
   to the SD/MMC host at attach time, fresh after every reset
   as `i2c_devices` are. The P4 wires them at the ESP-Hosted
@@ -516,3 +519,38 @@ other than the bridge window (destination decode error event).
   I2C addr 0x5d`; live GUI tap navigated to the INVERTER screen,
   identity 25+0=25, input 101/101. Muse firmware build has touch
   disabled; GUI identity 94+0=94, input 87/87.
+
+- `0024-board-socbus-hook-contract.patch` (2 files, +94/-4):
+  documents the fork-added BoardModel/SocBus hook contract
+  (audit medium 18: defaulting, appended vtable order,
+  opt-in caching, state-hook cadence, drain bounds, inject
+  semantics, tuple field order, `dsi_frame_owned` buffer
+  recycling) and validates guest geometry in the default
+  `dsi_frame` conversion before it sizes an allocation
+  (audit medium 20). No signature change; renaming the
+  remaining tuple returns is deferred to the upstream
+  issue-first API discussion. Test: esp-soc
+  `dsi_frame_default_refuses_implausible_geometry`; verified
+  applying byte-for-byte onto the 0001–0023 stack tree.
+
+## Verification (2026-12-15, audit mediums 12/13/14/16/17/19)
+
+- Fresh clone of pristine `09d6678` + amended 0001–0024 applies
+  cleanly and is byte-identical to the tested tree (`diff -qr`,
+  excluding `.git`/`target`). This supersedes the per-patch
+  "not re-verified from a fresh clone" caveats above for the
+  series as a whole.
+- Tests on that stack: riscv-rv32 lib 24/24, xtensa-lx7 lib
+  30/30, jit_diff 8/8, jit_divide 4/4, jit_memory 4/4,
+  jit_retw 4/4, esp32p4 lib 72/72, esp-soc usb_host 21/21,
+  esp-periph usb 21/21. Clippy `-D warnings` clean for
+  riscv-rv32/xtensa-lx7/esp32p4/esp-soc/esp-periph
+  (`--all-targets`) and for the wasm target
+  (`esp32sim-wasm --features jit-tests`, release).
+- Residuals, stated plainly: the upstream AArch64 backends still
+  map code RWX on Linux (macOS gets W^X from the JIT
+  entitlement) — aligning them is an upstream follow-up, noted
+  in both x86-64 backends; the Xtensa AArch64 helpers do not
+  have the panic guard yet (the RV32 helpers are shared, so
+  that guard covers its AArch64 backend in code, unexecuted
+  here); `panic = "abort"` builds are unchanged by design.

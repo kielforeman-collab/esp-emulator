@@ -1,5 +1,5 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index be4bf16..bf460dd 100644
+index be4bf16f..bf460dd6 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
 @@ -216,6 +216,12 @@ pub trait BoardModel {
@@ -16,7 +16,7 @@ index be4bf16..bf460dd 100644
  
  pub type Board = Box<dyn BoardModel>;
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 230ab2e..39b79af 100644
+index 230ab2ea..39b79af6 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
 @@ -318,6 +318,10 @@ pub trait SocBus: Bus {
@@ -31,7 +31,7 @@ index 230ab2e..39b79af 100644
      /// board that carries the rest of the CAN bus on those pads. Empty
      /// on a chip whose TWAI state is not exposed.
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index a33e611..642200c 100644
+index a33e6113..642200ce 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -686,11 +686,33 @@ impl SocBus {
@@ -176,19 +176,20 @@ index a33e611..642200c 100644
          let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
 diff --git a/esp32p4/src/csi.rs b/esp32p4/src/csi.rs
 new file mode 100644
-index 0000000..f0f11b6
+index 00000000..00d39baa
 --- /dev/null
 +++ b/esp32p4/src/csi.rs
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,201 @@
 +//! ESP32-P4 MIPI-CSI host + bridge (0x5009F000, bridge at +0x800).
 +//!
-+//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! Register layout and field semantics are from ESP-IDF v5.5.5 (Apache-2.0):
 +//! components/soc/esp32p4/register/hw_ver3/soc/{mipi_csi_host,mipi_csi_bridge}_struct.h
-+//! and the HAL headers esp_hal_cam/esp32p4/include/hal/mipi_csi_{host,brg,phy}_ll.h;
-+//! the driver flow (PHY test-interface programming, bridge frame geometry,
-+//! DW-GDMA out of the bridge memory window) is
++//! and the HAL headers components/esp_hal_cam/esp32p4/include/hal/mipi_csi_{host,brg,phy}_ll.h;
++//! the base above is DR_REG_CSI_HOST_BASE in register/hw_ver3/soc/reg_base.h
++//! (same version). The driver flow (PHY test-interface programming, bridge frame
++//! geometry, DW-GDMA out of the bridge memory window) is
 +//! components/esp_driver_cam/csi/src/esp_cam_ctlr_csi.c and
-+//! components/hal/mipi_csi_hal.c.
++//! components/hal/mipi_csi_hal.c (same version).
 +//!
 +//! Modelled: PHY power/reset state with stop-state readback once powered,
 +//! active-lane count, bridge enable and frame geometry, bridge interrupt
@@ -206,7 +207,8 @@ index 0000000..f0f11b6
 +
 +use esp_periph::{Device, RegRam, WriteEffect};
 +
-+/// Bridge pixel FIFO window the DW-GDMA reads (IDF reg_base.h MIPI_CSI_BRG_MEM_BASE).
++/// Bridge pixel FIFO window the DW-GDMA reads (ESP-IDF v5.5.5
++/// components/soc/esp32p4/register/hw_ver3/soc/reg_base.h, MIPI_CSI_BRG_MEM_BASE).
 +pub const BRG_MEM_BASE: u32 = 0x5010_4000;
 +
 +// Host offsets (mipi_csi_host_struct.h).
@@ -380,7 +382,7 @@ index 0000000..f0f11b6
 +    }
 +}
 diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
-index b35fcf0..7933cf5 100644
+index b35fcf03..7933cf53 100644
 --- a/esp32p4/src/lib.rs
 +++ b/esp32p4/src/lib.rs
 @@ -13,6 +13,7 @@
@@ -392,20 +394,22 @@ index b35fcf0..7933cf5 100644
  pub mod emac;
  pub mod periph;
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index 14b19b1..50b0868 100644
+index dc5ae33c..c025c4e3 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -52,7 +52,9 @@ pub mod src {
+@@ -55,7 +55,11 @@ pub mod src {
      /// ETS_DW_GDMA_INTR_SOURCE, ETS_MIPI_DSI_BRG_INTR_SOURCE, ETS_MIPI_DSI_INTR_SOURCE
-     /// (IDF soc/interrupts.h numbering).
+     /// (ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/interrupts.h numbering).
      pub const DW_GDMA: usize = 24;
++    /// ETS_CSI_BRIDGE_INTR_SOURCE / ETS_CSI_INTR_SOURCE (same ESP-IDF v5.5.5
++    /// components/soc/esp32p4/include/soc/interrupts.h as above).
 +    pub const CSI_BRIDGE: usize = 85;
      pub const DSI_BRIDGE: usize = 86;
 +    pub const CSI_HOST: usize = 87;
      pub const DSI_HOST: usize = 88;
      /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
      /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
-@@ -67,7 +69,7 @@ pub mod src {
+@@ -70,7 +74,7 @@ pub mod src {
              I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
              TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
              GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
@@ -414,7 +418,7 @@ index 14b19b1..50b0868 100644
          }
      }
  }
-@@ -579,6 +581,8 @@ pub struct Peripherals {
+@@ -584,6 +588,8 @@ pub struct Peripherals {
      pub ahb_dma: AhbDma,
      /// MIPI-DSI host + bridge (0x500A0000): `crate::dsi::Dsi`
      pub dsi: crate::dsi::Dsi,
@@ -423,7 +427,7 @@ index 14b19b1..50b0868 100644
      /// DW-GDMA (0x50081000): feeds the DSI bridge from PSRAM
      pub dw_gdma: crate::dsi::DwGdma,
      /// Ethernet MAC (0x50098000, DMA registers at +0x1000):
-@@ -630,6 +634,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+@@ -635,6 +641,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
      0x3ff06 "ASSIST_DEBUG" (assist_debug) => [];
      0x3ff10 "CACHE" (cache) => [];
      0x50081 "DW_GDMA" (dw_gdma) => [src::DW_GDMA];
@@ -431,7 +435,7 @@ index 14b19b1..50b0868 100644
      0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
      0x50098 "EMAC" (emac) => [src::ETH_MAC];
      0x50099 "EMAC_DMA" alias (emac) delta 0x1000 => [];
-@@ -720,7 +725,7 @@ impl Peripherals {
+@@ -725,7 +732,7 @@ impl Peripherals {
              sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
              lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
              twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
@@ -441,7 +445,7 @@ index 14b19b1..50b0868 100644
          }
      }
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index 51ffe37..594b706 100644
+index 51ffe379..594b706d 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -311,6 +311,7 @@ impl esp_soc::SocBus for SocBus {
