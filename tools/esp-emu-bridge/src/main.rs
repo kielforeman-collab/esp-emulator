@@ -576,8 +576,15 @@ fn run(cfg: ShimArgs) -> Result<(), String> {
     {
         let state = state.clone();
         let addr = cfg.control_addr.clone();
+        // Token: flag wins, else ESP_CONTROL_TOKEN (the GUI
+        // passes it via env, not argv). Empty env = unset.
+        let token = cfg.control_token.clone().or_else(|| {
+            std::env::var("ESP_CONTROL_TOKEN")
+                .ok()
+                .filter(|t| !t.is_empty())
+        });
         std::thread::spawn(move || {
-            if let Err(e) = control::serve(&addr, state) {
+            if let Err(e) = control::serve(&addr, state, token) {
                 eprintln!("[bridge] control-tcp failed: {e}");
                 std::process::exit(1);
             }

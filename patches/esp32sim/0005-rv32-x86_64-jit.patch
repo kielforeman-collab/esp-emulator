@@ -1,5 +1,220 @@
+diff --git a/riscv-rv32/src/block.rs b/riscv-rv32/src/block.rs
+index 40e0b16..474011b 100644
+--- a/riscv-rv32/src/block.rs
++++ b/riscv-rv32/src/block.rs
+@@ -71,6 +71,10 @@ pub struct Blocks {
+     jit: Option<Box<State>>,
+ }
+ 
++/// A compiled block in `State::regions`: (code, length, code pages, versions,
++/// highest version index its region checks).
++type RegionEntry = (u32, usize, [u32; 2], [u32; 2], u32);
++
+ /// What the JIT keeps per block table (EX269).
+ struct State {
+     /// whole runs of a block before it is compiled
+@@ -81,9 +85,8 @@ struct State {
+     code: Option<Box<Jit>>,
+     /// per block entry; empty until the first block is built
+     slots: Vec<Slot>,
+-    /// every compiled block's code by pc: (code, length, code pages, versions), so a block
+-    /// inside a compiled region is entered there
+-    regions: std::collections::HashMap<u32, (u32, usize, [u32; 2], [u32; 2])>,
++    /// every compiled block's code by pc, so a block inside a compiled region is entered there
++    regions: std::collections::HashMap<u32, RegionEntry>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -92,10 +95,14 @@ struct Slot {
+     code: u32,
+     /// whole runs of the block not yet compiled, up to `State::hot`
+     hits: u16,
++    /// the highest `page_versions` index the compiled region reads unchecked; it may
++    /// only be entered while the current bus publishes that index (a core can switch
++    /// to a bus with fewer version counters than the one it compiled on)
++    max_vidx: u32,
+ }
+ const NOT_COMPILED: u32 = u32::MAX;
+ const UNCOMPILABLE: u32 = u32::MAX - 1;
+-const NO_SLOT: Slot = Slot { code: NOT_COMPILED, hits: 0 };
++const NO_SLOT: Slot = Slot { code: NOT_COMPILED, hits: 0, max_vidx: 0 };
+ 
+ impl State {
+     /// Discard the compiled code and everything that refers to it.
+@@ -280,10 +287,16 @@ fn jit_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: usize) -> Option<Code> {
+         // inside a region compiled already, from the same bytes (versions) and as long
+         let e = &b.entries[ei];
+         match j.regions.get(&e.pc) {
+-            Some(&(code, n, vidx, ver)) if n == e.n as usize && vidx == e.vidx && ver == e.ver => s.code = code,
++            Some(&(code, n, vidx, ver, max_vidx)) if n == e.n as usize && vidx == e.vidx && ver == e.ver => { s.code = code; s.max_vidx = max_vidx; }
+             _ => return jit_compile(cpu, bus, ei),
+         }
+     }
++    // Compiled transitions read the region members' versions unchecked, so the
++    // region may only be entered while this bus publishes every index it names;
++    // on a bus with fewer counters the block runs interpreted (and the region is
++    // entered again if the core switches back). The entry block's own indices
++    // were just validated by `lookup`.
++    if s.max_vidx as usize >= bus.page_versions().len() { return None; }
+     let code = s.code;
+     j.code.as_ref().map(|c| c.entry(code))
+ }
+@@ -300,15 +313,17 @@ fn jit_compile<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: usize) -> Option<Code> {
+         // the host gives no executable memory: blocks stay interpreted
+         if j.code.is_none() { cpu.blocks.jit = None; return None; }
+     }
+-    let mut codes = j.code.as_mut()?.compile::<B>(&region);
++    let max_vidx = region.max_vidx();
++    let mut codes = j.code.as_mut()?.compile(&region);
+     if codes == Err(NoCode::Full) {
+         // start again, every block's code with it
+         j.forget();
+-        codes = j.code.as_mut()?.compile::<B>(&region);
++        codes = j.code.as_mut()?.compile(&region);
+     }
+     let Ok(codes) = codes else { j.slots[ei].code = UNCOMPILABLE; return None; };
+-    for ((pc, n, vidx, ver), &code) in region.members().zip(&codes) { j.regions.insert(pc, (code, n, vidx, ver)); }
++    for ((pc, n, vidx, ver), &code) in region.members().zip(&codes) { j.regions.insert(pc, (code, n, vidx, ver, max_vidx)); }
+     j.slots[ei].code = codes[0];
++    j.slots[ei].max_vidx = max_vidx;
+     j.compiled += 1;
+     j.code.as_ref().map(|c| c.entry(codes[0]))
+ }
+@@ -342,9 +357,11 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+             if let Some(code) = jit_code(cpu, bus, (e.pc >> 1) as usize & (ENTRIES - 1)) {
+                 let mut ctx = Ctx::new(bus);
+                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and
+-                // the entry block's versions were just checked by `lookup`. Nothing compiles or
+-                // discards code while it runs: the helpers never reach `build` or `flush`. Code is
+-                // made for one bus: a core always runs on the same one, whose versions never shrink.
++                // the entry block's versions were just checked by `lookup`; `jit_code` checked
++                // that every version index the region reads exists on this bus (a freshly
++                // compiled region was decoded from it, so its indices do). Nothing compiles or
++                // discards code while it runs: the helpers never reach `build` or `flush`, and
++                // they are built for this bus type at the call, so switching buses is safe.
+                 let r = unsafe { Jit::call(code, cpu, bus, &mut ctx, budget - used) };
+                 let (done, status) = (r as u32, (r >> 32) as u32);
+                 bus.note_pc(ctx.last_pc);
+@@ -386,3 +403,117 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+     }
+     (budget, None)
+ }
++
++#[cfg(test)]
++mod bus_switch_tests {
++    use super::*;
++    use crate::bus::Fault;
++
++    const BASE: u32 = 0x4038_0000;
++
++    /// RAM whose version array is physically eight counters but may publish fewer
++    /// (`pv_len`), and which versions the block at `BASE + 8` as page 7 while the
++    /// entry block is page 0 (`member_page`): a region compiled on the long bus
++    /// names a version index the short bus does not have.
++    struct Ram { mem: Vec<u8>, vers: [u32; 8], pv_len: usize, member_page: bool }
++    impl Ram {
++        fn new(words: &[u32], pv_len: usize, member_page: bool) -> Ram {
++            let mut mem = vec![0u8; 0x80];
++            for (i, w) in words.iter().enumerate() { mem[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes()); }
++            Ram { mem, vers: [0; 8], pv_len, member_page }
++        }
++        fn off(&self, a: u32, n: usize) -> Result<usize, Fault> {
++            let o = a.wrapping_sub(BASE) as usize;
++            if o.checked_add(n).is_some_and(|end| end <= self.mem.len()) { Ok(o) } else { Err(Fault::Unmapped) }
++        }
++    }
++    impl Bus for Ram {
++        fn note_code_page(&mut self, _vidx: u32) {} // No writes in these programs; versions never move.
++        fn read8(&mut self, a: u32) -> Result<u8, Fault> { Ok(self.mem[self.off(a, 1)?]) }
++        fn read16(&mut self, a: u32) -> Result<u16, Fault> { let o = self.off(a, 2)?; Ok(u16::from_le_bytes(self.mem[o..o + 2].try_into().unwrap())) }
++        fn read32(&mut self, a: u32) -> Result<u32, Fault> { let o = self.off(a, 4)?; Ok(u32::from_le_bytes(self.mem[o..o + 4].try_into().unwrap())) }
++        fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { let o = self.off(a, 1)?; self.mem[o] = v; Ok(()) }
++        fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { let o = self.off(a, 2)?; self.mem[o..o + 2].copy_from_slice(&v.to_le_bytes()); Ok(()) }
++        fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { let o = self.off(a, 4)?; self.mem[o..o + 4].copy_from_slice(&v.to_le_bytes()); Ok(()) }
++        fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
++            let o = self.off(pc, 1)?;
++            let mut b = [0u8; 4];
++            for (i, byte) in b.iter_mut().enumerate() { if o + i < self.mem.len() { *byte = self.mem[o + i]; } }
++            Ok(b)
++        }
++        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
++        fn page_versions(&self) -> &[u32] { &self.vers[..self.pv_len] }
++        fn code_page(&mut self, pc: u32) -> u32 { if self.member_page && pc >= BASE + 8 { 7 } else { 0 } }
++    }
++
++    /// A region compiled on a bus with eight version counters must not read
++    /// version 7 when the same core runs on a bus publishing only version 0
++    /// (the entry block stays valid there): the member block is not cacheable
++    /// on the short bus, so its own bytes there (+100) are what must execute,
++    /// not the compiled member's (+1). The short bus's backing array keeps the
++    /// out-of-bounds read deterministic instead of relying on a crash.
++    #[test]
++    fn compiled_region_not_entered_on_bus_with_shorter_page_versions() {
++        // jal x0, BASE+8; nop; addi x5, x5, 1 (or 100); jal x0, BASE
++        let prog = |inc: u32| [0x0080_006f, 0x0000_0013, inc, 0xff5f_f06f];
++        let mut long = Ram::new(&prog(0x0012_8293), 8, true);
++        let mut short = Ram::new(&prog(0x0642_8293), 1, true);
++        let mut cpu = Cpu::new();
++        cpu.blocks.set_jit_hot(1);
++        cpu.pc = BASE;
++        assert_eq!(run(&mut cpu, &mut long, 18), (18, None));
++        assert_eq!(cpu.x[5], 6);
++        let compiled = cpu.blocks.compiled();
++        if crate::jit::AVAILABLE { assert!(compiled > 0, "must exercise a compiled region"); }
++        cpu.pc = BASE; cpu.x[5] = 0;
++        assert_eq!(run(&mut cpu, &mut short, 18), (18, None));
++        assert_eq!(cpu.x[5], 600, "the short bus's member bytes must execute, not the compiled region");
++        assert_eq!(cpu.blocks.compiled(), compiled, "no recompilation on the short bus");
++        // Back on the long bus the same compiled region is entered again.
++        cpu.pc = BASE; cpu.x[5] = 0;
++        assert_eq!(run(&mut cpu, &mut long, 18), (18, None));
++        assert_eq!(cpu.x[5], 6);
++        assert_eq!(cpu.blocks.compiled(), compiled);
++    }
++
++    /// Distinct Bus types with identical layout: compiled helpers must follow
++    /// the bus type of the current run, not the one the region compiled under.
++    #[repr(transparent)]
++    struct Tagged<const VALUE: u32>(Ram);
++    impl<const VALUE: u32> Bus for Tagged<VALUE> {
++        fn note_code_page(&mut self, v: u32) { self.0.note_code_page(v) }
++        fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.0.read8(a) }
++        fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.0.read16(a) }
++        fn read32(&mut self, _a: u32) -> Result<u32, Fault> { Ok(VALUE) }
++        fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { self.0.write8(a, v) }
++        fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.0.write16(a, v) }
++        fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.0.write32(a, v) }
++        fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.0.fetch(pc) }
++        fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.0.fetch_ahead(pc) }
++        fn page_versions(&self) -> &[u32] { self.0.page_versions() }
++        fn code_page(&mut self, pc: u32) -> u32 { self.0.code_page(pc) }
++    }
++
++    #[test]
++    fn compiled_helpers_follow_the_current_bus_type() {
++        // lw x5, 0(x6); jal x0, BASE
++        let prog = [0x0003_2283, 0xffdf_f06f];
++        let mut first = Tagged::<11>(Ram::new(&prog, 1, false));
++        let mut second = Tagged::<22>(Ram::new(&prog, 1, false));
++        let mut cpu = Cpu::new();
++        cpu.blocks.set_jit_hot(1);
++        cpu.x[6] = BASE + 0x40;
++        cpu.pc = BASE;
++        assert_eq!(run(&mut cpu, &mut first, 20), (20, None));
++        assert_eq!(cpu.x[5], 11);
++        let compiled = cpu.blocks.compiled();
++        if crate::jit::AVAILABLE { assert!(compiled > 0, "must exercise compiled helpers"); }
++        cpu.pc = BASE;
++        assert_eq!(run(&mut cpu, &mut second, 20), (20, None));
++        assert_eq!(cpu.x[5], 22);
++        cpu.pc = BASE;
++        assert_eq!(run(&mut cpu, &mut first, 20), (20, None));
++        assert_eq!(cpu.x[5], 11);
++        assert_eq!(cpu.blocks.compiled(), compiled, "switching bus type must not recompile");
++    }
++}
 diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
-index dfdfd65..050f3e9 100644
+index dfdfd65..77a530c 100644
 --- a/riscv-rv32/src/jit.rs
 +++ b/riscv-rv32/src/jit.rs
 @@ -23,11 +23,11 @@
@@ -26,7 +241,19 @@ index dfdfd65..050f3e9 100644
  // ---------------------------------------------------------------- helpers called from compiled code
  
  /// Any instruction, through the interpreter: `block::run`'s body for one instruction after its
-@@ -214,10 +215,487 @@ pub(crate) fn region<B: Bus>(cpu: &Cpu, bus: &mut B, pc: u32, insns: &[Insn], vi
+@@ -190,6 +191,11 @@ impl Region {
+     pub(crate) fn members(&self) -> impl Iterator<Item = (u32, usize, [u32; 2], [u32; 2])> + '_ {
+         self.blocks.iter().map(|b| (b.pc, b.insns.len(), b.vidx, b.ver))
+     }
++    /// The highest `page_versions` index compiled transitions read unchecked.
++    /// The caller may only enter the region while the current bus publishes it.
++    pub(crate) fn max_vidx(&self) -> u32 {
++        self.blocks.iter().flat_map(|b| b.vidx).max().unwrap_or(0)
++    }
+     fn index(&self, pc: u32) -> Option<usize> { self.blocks.iter().position(|b| b.pc == pc) }
+     /// The block a transition to `pc` may enter: none at a boundary (the dispatch loop stops
+     /// there), the region's own entry included, which a run may start on.
+@@ -214,10 +220,487 @@ pub(crate) fn region<B: Bus>(cpu: &Cpu, bus: &mut B, pc: u32, insns: &[Insn], vi
  
  #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
  pub use a64::{Jit, AVAILABLE};
@@ -98,7 +325,7 @@ index dfdfd65..050f3e9 100644
 +            let f: F<B> = std::mem::transmute::<*const u8, F<B>>(code.0);
 +            f(cpu, bus, &h, ctx, budget)
 +        }
-+        pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
 +            let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
 +            let (code, entries) = emit(r, &tables);
 +            let off = self.write(&code).ok_or(NoCode::Full)?;
@@ -515,7 +742,16 @@ index dfdfd65..050f3e9 100644
  mod none {
      use super::*;
      pub const AVAILABLE: bool = false;
-@@ -234,7 +712,7 @@ mod none {
+@@ -225,7 +708,7 @@ mod none {
+     pub struct Jit;
+     impl Jit {
+         pub fn new() -> Option<Box<Jit>> { None }
+-        pub fn compile<B: Bus>(&mut self, _r: &Region) -> Result<Vec<u32>, NoCode> { Err(NoCode::Refused) }
++        pub fn compile(&mut self, _r: &Region) -> Result<Vec<u32>, NoCode> { Err(NoCode::Refused) }
+         pub fn reset(&mut self) {}
+         pub fn bytes(&self) -> usize { 0 }
+         pub fn entry(&self, code: u32) -> Code { Code(code as usize as *const u8) }
+@@ -234,7 +717,7 @@ mod none {
          pub unsafe fn call<B: Bus>(_code: Code, _cpu: &mut Cpu, _bus: &mut B, _ctx: &mut Ctx, _budget: u32) -> u64 { unreachable!() }
      }
  }
@@ -524,7 +760,16 @@ index dfdfd65..050f3e9 100644
  pub use none::{Jit, AVAILABLE};
  
  /// Counts not yet added to the Cpu: instructions (`insn_count`, `cycle_count`) and those retired
-@@ -544,6 +1022,51 @@ mod a64 {
+@@ -329,7 +812,7 @@ mod a64 {
+ 
+         /// Compile a region: the code of each of its blocks as an entry (`Region::members`
+         /// order). Refused when the layout does not fit the encodings used.
+-        pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+             let (words, entries) = emit(r, &tables).ok_or(NoCode::Refused)?;
+             let off = self.write(&words).ok_or(NoCode::Full)?;
+@@ -544,6 +1027,51 @@ mod a64 {
          leave(a, t, last, epilogue);
      }
  
@@ -576,3 +821,143 @@ index dfdfd65..050f3e9 100644
      /// Host code for a native instruction at `pc` (a conditional branch is the block's end, see
      /// `block`; `jal` writes its link here, `jalr` its link and the pc).
      fn native(a: &mut Asm, i: &Insn, pc: u32, next: u32, pc_off: u32) {
+@@ -639,10 +1167,13 @@ mod a64 {
+ 
+ #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-host"))]
+ mod wasm {
+-    //! Each region is a module with one function `(cpu, bus, ctx, budget, block: i32) -> i64` that
++    //! Each region is a module with one function
++    //! `(cpu, bus, ctx, budget, block, h_exec, h_load, h_store: i32) -> i64` that
+     //! imports the emulator's memory and function table; the page compiles it and installs it in
+     //! the table (`host_jit_compile`, as for the Xtensa cores), and Rust calls it through a function
+-    //! pointer, which in wasm is its table index. Helpers are called the same way. The blocks sit
++    //! pointer, which in wasm is its table index. The helpers' table indices are arguments, built
++    //! for the bus type of each call (as the native backends build their helper table), so a
++    //! compiled region is not tied to the bus type it was compiled under. The blocks sit
+     //! in a `loop` around a `br_table` on the next block's index.
+     use super::*;
+     use crate::block::may_write;
+@@ -685,17 +1216,20 @@ mod wasm {
+         /// `code` must come from `entry` of a live `Jit` since its last `reset`, for a block that
+         /// is still the one in memory.
+         pub unsafe fn call<B: Bus>(code: Code, cpu: &mut Cpu, bus: &mut B, ctx: &mut Ctx, budget: u32) -> u64 {
+-            type F<B> = unsafe extern "C" fn(*mut Cpu, *mut B, *mut Ctx, u32, u32) -> u64;
++            type F<B> = unsafe extern "C" fn(*mut Cpu, *mut B, *mut Ctx, u32, u32, u32, u32, u32) -> u64;
+             let f: F<B> = std::mem::transmute::<usize, F<B>>(code.0 as usize >> 5);
+-            f(cpu, bus, ctx, budget, code.0 as u32 & 31)
++            f(cpu, bus, ctx, budget, code.0 as u32 & 31,
++              h_exec::<B> as *const () as usize as u32,
++              h_load::<B> as *const () as usize as u32,
++              h_store::<B> as *const () as usize as u32)
+         }
+ 
+         /// Compile a region: the code of each of its blocks as an entry (`Region::members`).
+-        pub fn compile<B: Bus>(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
+             if r.blocks.len() > 32 { return Err(NoCode::Refused); }
+             if self.slots.len() >= MAX_MODULES { return Err(NoCode::Full); }
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+-            let module = emit::<B>(r, &tables);
++            let module = emit(r, &tables);
+             if self.bytes + module.len() > MAX_BYTES { return Err(NoCode::Full); }
+             // SAFETY: the import reads `len` bytes of the module; 0 is its failure
+             let idx = unsafe { host_jit_compile(module.as_ptr(), module.len()) };
+@@ -719,23 +1253,26 @@ mod wasm {
+         }
+     }
+ 
+-    // params cpu, bus, ctx, budget left (REM), the block to start with (IDX); locals: status,
+-    // DONE, the code versions, a load's result
++    // params cpu, bus, ctx, budget left (REM), the block to start with (IDX), the helpers'
++    // table indices; locals: status, DONE, the code versions, a load's result
+     const CPU: u32 = 0;
+     const BUS: u32 = 1;
+     const CTX: u32 = 2;
+     const REM: u32 = 3;
+     const IDX: u32 = 4;
+-    const ST: u32 = 5;
+-    const DONE: u32 = 6;
+-    const PV: u32 = 7;
+-    const V64: u32 = 8;
++    const H_EXEC: u32 = 5;
++    const H_LOAD: u32 = 6;
++    const H_STORE: u32 = 7;
++    const ST: u32 = 8;
++    const DONE: u32 = 9;
++    const PV: u32 = 10;
++    const V64: u32 = 11;
+     // types: 0 the region, 1 h_exec, 2 h_load, 3 h_store
+     const T_EXEC: u32 = 1;
+     const T_LOAD: u32 = 2;
+     const T_STORE: u32 = 3;
+ 
+-    struct W { c: Vec<u8>, h_exec: usize, h_load: usize, h_store: usize, nest: u32 }
++    struct W { c: Vec<u8>, nest: u32 }
+     impl W {
+         fn op(&mut self, b: u8) { self.c.push(b); }
+         fn i32c(&mut self, v: u32) { self.op(0x41); sleb(&mut self.c, v as i32 as i64); }
+@@ -757,7 +1294,7 @@ mod wasm {
+             *p = Pending::default();
+         }
+         fn last_pc(&mut self, v: u32) { self.lget(CTX); self.i32c(v); self.mem(0x36, 2, offset_of!(Ctx, last_pc) as u32); }
+-        fn call(&mut self, f: usize, ty: u32) { self.i32c(f as u32); self.op(0x11); uleb(&mut self.c, ty as u64); self.op(0x00); }
++        fn call(&mut self, f: u32, ty: u32) { self.lget(f); self.op(0x11); uleb(&mut self.c, ty as u64); self.op(0x00); }
+         fn if_(&mut self) { self.op(0x04); self.op(0x40); self.nest += 1; }
+         fn end(&mut self) { self.op(0x0b); self.nest -= 1; }
+         /// return (status << 32) | (DONE + done), the status in ST
+@@ -786,8 +1323,8 @@ mod wasm {
+ 
+     fn xo(r: u8) -> u32 { offset_of!(Cpu, x) as u32 + 4 * r as u32 }
+ 
+-    fn emit<B: Bus>(r: &Region, tables: &[Box<[Insn]>]) -> Vec<u8> {
+-        let mut w = W { c: Vec::with_capacity(4096), h_exec: h_exec::<B> as *const () as usize, h_load: h_load::<B> as *const () as usize, h_store: h_store::<B> as *const () as usize, nest: 0 };
++    fn emit(r: &Region, tables: &[Box<[Insn]>]) -> Vec<u8> {
++        let mut w = W { c: Vec::with_capacity(4096), nest: 0 };
+         w.i32c(0); w.lset(DONE);
+         w.lget(CTX); w.mem(0x28, 2, offset_of!(Ctx, pv) as u32); w.lset(PV);
+         let nb = r.blocks.len() as u32;
+@@ -823,7 +1360,7 @@ mod wasm {
+                     w.lget(CPU); w.lget(BUS); w.lget(CTX);
+                     w.get(i.rs1); w.i32c(i.imm as u32); w.op(0x6a);
+                     w.i32c(pc); w.i32c(kd);
+-                    w.call(w.h_load, T_LOAD);
++                    w.call(H_LOAD, T_LOAD);
+                     w.lset(V64);
+                     w.lget(V64); w.i64c(32); w.op(0x88); w.op(0xa7); w.lset(ST);
+                     w.lget(ST); w.i32c(TRAP); w.op(0x46); w.if_(); w.exit(p, k32, pc, None, None); w.end();
+@@ -835,7 +1372,7 @@ mod wasm {
+                     w.lget(CPU); w.lget(BUS); w.lget(CTX);
+                     w.get(i.rs1); w.i32c(i.imm as u32); w.op(0x6a);
+                     w.get(i.rs2); w.i32c(pc); w.i32c(kd);
+-                    w.call(w.h_store, T_STORE);
++                    w.call(H_STORE, T_STORE);
+                     w.lset(ST);
+                     w.lget(ST); w.i32c(TRAP); w.op(0x46); w.if_(); w.exit(p, k32, pc, None, None); w.end();
+                     w.lget(ST); w.if_(); w.exit(p, k32, pc, Some(next), None); w.end();
+@@ -847,7 +1384,7 @@ mod wasm {
+                     w.set_pc(pc);
+                     w.lget(CPU); w.lget(BUS); w.lget(CTX);
+                     w.i32c(table.as_ptr().wrapping_add(k) as usize as u32); w.i32c(pc);
+-                    w.call(w.h_exec, T_EXEC);
++                    w.call(H_EXEC, T_EXEC);
+                     w.lset(ST);
+                     w.lget(ST); w.if_(); w.exit(p, k32, pc, None, None); w.end();
+                     if more && may_write(i.op) { w.versions_ok(b); w.op(0x45); w.if_(); w.exit(p, k32, pc, None, Some(LEAVE)); w.end(); }
+@@ -1001,7 +1538,7 @@ mod wasm {
+         let section = |m: &mut Vec<u8>, id: u8, payload: &[u8]| { m.push(id); uleb(m, payload.len() as u64); m.extend_from_slice(payload); };
+         const I: u8 = 0x7f; const L: u8 = 0x7e;
+         section(&mut m, 1, &[4,
+-            0x60, 5, I, I, I, I, I, 1, L,          // the region (cpu, bus, ctx, budget, start) -> i64
++            0x60, 8, I, I, I, I, I, I, I, I, 1, L, // the region (cpu, bus, ctx, budget, start, helpers) -> i64
+             0x60, 5, I, I, I, I, I, 1, I,          // h_exec (cpu, bus, ctx, insn, pc) -> i32
+             0x60, 6, I, I, I, I, I, I, 1, L,       // h_load (cpu, bus, ctx, va, pc, kind) -> i64
+             0x60, 7, I, I, I, I, I, I, I, 1, I,    // h_store (cpu, bus, ctx, va, v, pc, kind) -> i32
+@@ -1013,7 +1550,7 @@ mod wasm {
+         section(&mut m, 2, &imp);
+         section(&mut m, 3, &[1, 0]);
+         section(&mut m, 7, b"\x01\x03run\x00\x00");
+-        // locals after the 5 params: ST, DONE, PV (i32), V64 (i64)
++        // locals after the 8 params: ST, DONE, PV (i32), V64 (i64)
+         let mut f = vec![2, 3, I, 1, L];
+         f.extend_from_slice(body);
+         let mut code = vec![1];

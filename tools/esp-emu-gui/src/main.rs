@@ -243,11 +243,26 @@ fn main() {
         None
     };
 
+    // control-tcp token (audit blocker 4): ESP_CONTROL_TOKEN
+    // from the environment wins (manually started bridge);
+    // otherwise generate one per GUI session for the bridge
+    // child. The closed core has no auth, so no token there.
+    let control_token = std::env::var("ESP_CONTROL_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            if esp_emu.contains("bridge") {
+                Some(crate::emu::generate_control_token())
+            } else {
+                None
+            }
+        });
     let cfg = EmuConfig {
         esp_emu,
         chip,
         cosim_addr: cosim_addr.clone(),
         control_addr: control_addr.clone(),
+        control_token: control_token.clone(),
         log_path: log_path.clone(),
         jit: settings.jit,
         pacing: settings.pacing,
@@ -370,12 +385,13 @@ fn main() {
         let ctl_part = touch_part.clone();
         let ctl_info = part_info.clone();
         let ctl_rgb = rgb_poller.clone();
+        let ctl_token = control_token.clone();
         let ctl_paused = paused_flag.clone();
         let ctl_gen = session_gen.clone();
         let handle = std::thread::spawn(move || {
             run_control(
                 &ctl_addr, &ctl_part, input_rx, query_rx, ctl_info, ctl_stop, ctl_paused, ctl_gen,
-                ctl_stats, ctl_rgb,
+                ctl_stats, ctl_rgb, ctl_token,
             );
         });
         input_sender = Some(input_tx);

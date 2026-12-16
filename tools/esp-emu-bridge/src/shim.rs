@@ -70,6 +70,11 @@ pub struct ShimArgs {
     pub firmware: String,
     pub cosim_addr: String,
     pub control_addr: String,
+    /// control-tcp auth token (`--control-token`; the
+    /// `ESP_CONTROL_TOKEN` env fallback is read in main so the
+    /// GUI can pass it without argv exposure). Required for a
+    /// non-loopback control bind (audit blocker 4).
+    pub control_token: Option<String>,
     pub board: Option<String>,
     pub net: Option<String>,
     /// Explicit overrides (bridge-only flags, for bring-up/tests).
@@ -86,7 +91,7 @@ pub struct ShimArgs {
 pub const USAGE: &str =
     "usage: esp-emu-bridge --chip esp32s3|esp32p4 --firmware <merged.bin|.hex> \
 --cosim-tcp 127.0.0.1:5597 --control-tcp 127.0.0.1:5556 [--net user] [--cosim-board <board.json>] \
-[--flash-mb N] [--psram-mb N] [--unpaced] [--speed-limit X]";
+[--flash-mb N] [--psram-mb N] [--unpaced] [--speed-limit X] [--control-token TOKEN]";
 
 pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut chip = None;
@@ -99,6 +104,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
     let mut psram_mb = None;
     let mut unpaced = false;
     let mut speed_limit = None;
+    let mut control_token = None;
     let mut i = 0;
     let value = |args: &[String], i: &mut usize, flag: &str| -> Result<String, String> {
         *i += 1;
@@ -128,6 +134,13 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
                         .map_err(|_| "--psram-mb needs a number".to_string())?,
                 )
             }
+            "--control-token" => {
+                let v = value(args, &mut i, "--control-token")?;
+                if v.is_empty() {
+                    return Err("--control-token must not be empty".to_string());
+                }
+                control_token = Some(v);
+            }
             "--unpaced" => unpaced = true,
             "--speed-limit" => {
                 let v: f64 = value(args, &mut i, "--speed-limit")?
@@ -147,6 +160,7 @@ pub fn parse_args(args: &[String]) -> Result<ShimArgs, String> {
         firmware: firmware.ok_or_else(|| format!("--firmware is required\n{USAGE}"))?,
         cosim_addr,
         control_addr,
+        control_token,
         board,
         net,
         flash_mb,

@@ -437,6 +437,7 @@ pub fn run_control(
     session_gen: Arc<AtomicU64>,
     stats: Arc<ControlStats>,
     rgb: Option<Arc<Mutex<RgbPoller>>>,
+    token: Option<String>,
 ) {
     // Held input lives outside the reconnect loop: a dropped
     // connection (Reset respawn) must not lose it — only a
@@ -517,6 +518,31 @@ pub fn run_control(
         };
         let mut reader = BufReader::new(reader_stream);
         let mut writer = stream;
+        // Token auth (audit blocker 4): first line on the
+        // connection. A non-ok reply means the core has no
+        // token configured (or a different one): log and carry
+        // on — commands still work in the no-token case, and a
+        // token mismatch closes server-side, so the reconnect
+        // loop surfaces it instead of hanging.
+        if let Some(token) = &token {
+            match transact(
+                &mut writer,
+                &mut reader,
+                &format!("auth {token}"),
+                &paused,
+                &stop,
+            ) {
+                Ok(rep) if rep == "ok" => {}
+                Ok(rep) => {
+                    log_warn!("control: auth reply {rep:?} (core without token?)")
+                }
+                Err(_) => {
+                    log_warn!("control: auth failed, reconnecting …");
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue 'reconnect;
+                }
+            }
+        }
         // Log "delivering N held" once per resume drain, not
         // per event.
         let mut drain_announced = false;
@@ -802,6 +828,10 @@ mod tests {
     }
 
     fn control_fixture(paused: bool) -> ControlFixture {
+        control_fixture_token(paused, None)
+    }
+
+    fn control_fixture_token(paused: bool, token: Option<String>) -> ControlFixture {
         let (addr, commands) = fake_server();
         let (input_tx, input_rx) = sync_channel::<(GuiInput, Instant)>(64);
         let (_query_tx, query_rx) = sync_channel::<ControlQuery>(16);
@@ -826,6 +856,7 @@ mod tests {
                     session_gen,
                     stats,
                     None,
+                    token,
                 )
             })
         };
@@ -845,6 +876,23 @@ mod tests {
             self.stop.store(true, Ordering::SeqCst);
             self.handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn auth_line_sent_first_when_token_set() {
+        // Audit blocker 4: with a token, `auth <token>` is the
+        // first line on the connection, before any input.
+        let fx = control_fixture_token(false, Some("s3cret".into()));
+        assert_eq!(
+            fx.commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "auth s3cret"
+        );
+        fx.input_tx
+            .send((GuiInput::TouchUp, Instant::now()))
+            .unwrap();
+        let cmd = fx.commands.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cmd.contains("input up"), "{cmd}");
+        fx.finish();
     }
 
     #[test]
