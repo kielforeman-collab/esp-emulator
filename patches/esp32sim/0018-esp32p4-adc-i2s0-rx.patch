@@ -1,5 +1,5 @@
 diff --git a/README.md b/README.md
-index ab7fbb4..f0a08d5 100644
+index ab7fbb4b..f0a08d5d 100644
 --- a/README.md
 +++ b/README.md
 @@ -128,5 +128,5 @@ Third-party code, data and demo files keep their own licenses:
@@ -11,7 +11,7 @@ index ab7fbb4..f0a08d5 100644
 +- ESP-IDF ADC calibration data (Espressif, Apache-2.0): the S3/C3/C6/P4 curve-fitting coefficients
 +  and S3 ADC1 calibration from #165, in `esp-periph/src/sar_adc.rs`; see `esp-periph/LICENSE-ADC`.
 diff --git a/esp-periph/LICENSE-ADC b/esp-periph/LICENSE-ADC
-index d645695..8aabb75 100644
+index d6456956..8aabb756 100644
 --- a/esp-periph/LICENSE-ADC
 +++ b/esp-periph/LICENSE-ADC
 @@ -1,3 +1,7 @@
@@ -23,7 +23,7 @@ index d645695..8aabb75 100644
                                   Apache License
                             Version 2.0, January 2004
 diff --git a/esp-periph/src/i2s/rx.rs b/esp-periph/src/i2s/rx.rs
-index ca6d77a..6292326 100644
+index ca6d77a5..6292326a 100644
 --- a/esp-periph/src/i2s/rx.rs
 +++ b/esp-periph/src/i2s/rx.rs
 @@ -148,7 +148,12 @@ impl I2s {
@@ -64,7 +64,7 @@ index ca6d77a..6292326 100644
          for flag in [1 << 3, 1 << 7, 1 << 10, 1 << 11, 1 << 18, 1 << 20] {
              let mut i = receiver();
 diff --git a/esp-periph/src/sar_adc.rs b/esp-periph/src/sar_adc.rs
-index 8572f3e..e975a79 100644
+index 8572f3e5..e975a798 100644
 --- a/esp-periph/src/sar_adc.rs
 +++ b/esp-periph/src/sar_adc.rs
 @@ -1,4 +1,4 @@
@@ -144,7 +144,7 @@ index 8572f3e..e975a79 100644
          for (atten, expected) in [0x8d1925107b2b6226, 0x4a688a8ccb028764, 0xdbd6af723f3116ad, 0x169fa60ebe565fba].into_iter().enumerate() {
 diff --git a/esp32p4/src/adc.rs b/esp32p4/src/adc.rs
 new file mode 100644
-index 0000000..0b9fb1b
+index 00000000..0b9fb1b2
 --- /dev/null
 +++ b/esp32p4/src/adc.rs
 @@ -0,0 +1,148 @@
@@ -297,7 +297,7 @@ index 0000000..0b9fb1b
 +    }
 +}
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 642200c..930819d 100644
+index 642200ce..930819d7 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -459,17 +459,40 @@ impl SocBus {
@@ -452,7 +452,7 @@ index 642200c..930819d 100644
          let d = 0x4ff4_1000;
          for (o, v) in [(0, 1u32 << 31 | 1 << 30 | 4 << 12 | 4), (4, d + 0x100), (8, 0)] { b.write32(d + o, v).unwrap(); }
 diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
-index 7933cf5..b881910 100644
+index 7933cf53..b8819104 100644
 --- a/esp32p4/src/lib.rs
 +++ b/esp32p4/src/lib.rs
 @@ -10,6 +10,7 @@
@@ -464,10 +464,10 @@ index 7933cf5..b881910 100644
  pub mod bus;
  pub mod coproc;
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index 50b0868..2e0067c 100644
+index c025c4e3..bbd0c4ec 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -31,7 +31,10 @@ pub mod src {
+@@ -34,7 +34,10 @@ pub mod src {
      pub const PCNT: usize = 111;
      /// ETS_PWM0_INTR_SOURCE, ETS_PWM1_INTR_SOURCE (same header).
      pub const PWM0: usize = 38;
@@ -478,7 +478,7 @@ index 50b0868..2e0067c 100644
      /// ETS_AHB_PDMA_IN_CH0..2 (56-58) and OUT_CH0..2 (59-61)
      pub const AHB_DMA_IN_CH0: usize = 56;
      pub const AHB_DMA_OUT_CH0: usize = 59;
-@@ -66,7 +69,7 @@ pub mod src {
+@@ -71,7 +74,7 @@ pub mod src {
      pub fn name(s: usize) -> &'static str {
          match s {
              USB_SERIAL_JTAG => "USB_SERIAL_JTAG", SDIO_HOST => "SDIO_HOST", GPSPI2 => "SPI2", I2C0 => "I2C0", I2C1 => "I2C1", LEDC => "LEDC",
@@ -487,7 +487,7 @@ index 50b0868..2e0067c 100644
              TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
              GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
              USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", CSI_BRIDGE => "CSI_BRIDGE", DSI_BRIDGE => "DSI_BRIDGE", CSI_HOST => "CSI", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
-@@ -588,10 +591,16 @@ pub struct Peripherals {
+@@ -595,10 +598,16 @@ pub struct Peripherals {
      /// Ethernet MAC (0x50098000, DMA registers at +0x1000):
      /// `crate::emac::Emac`, descriptor rings pumped by the bus
      pub emac: crate::emac::Emac,
@@ -507,7 +507,7 @@ index 50b0868..2e0067c 100644
      /// LEDC (0x500D3000); its clock is HP_SYS_CLKRST PERI_CLK_CTRL22's (`ledc_clock`)
      pub ledc: Ledc,
      /// PCNT at 0x500C_9000 (IDF v5.5.4 soc/esp32p4/register/hw_ver3/soc/reg_base.h DR_REG_PCNT_BASE;
-@@ -651,7 +660,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+@@ -658,7 +667,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
      0x500c2 "TIMG0" (timg[0]) => [src::TG0_T0, src::TG0_T1];
      0x500c4 "I2C0" (i2c0) => [src::I2C0];
      0x500c5 "I2C1" (i2c1) => [src::I2C1];
@@ -517,7 +517,7 @@ index 50b0868..2e0067c 100644
      0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1];
      0x500ca "UART0" (uart[0]) => [src::UART0];
      0x500cb "UART1" (uart[1]) => [src::UART1];
-@@ -701,6 +712,7 @@ impl DeviceSet for Peripherals {
+@@ -708,6 +719,7 @@ impl DeviceSet for Peripherals {
              let (c10, c11) = (self.hp_clkrst.read(0x40), self.hp_clkrst.read(0x44));
              self.i2c1.set_external_clock_config(Some((c11 & 255) | (c11 >> 8 & 63) << 8 | (c11 >> 16 & 63) << 14 | (c10 >> 26 & 1) << 20));
          }
@@ -525,7 +525,7 @@ index 50b0868..2e0067c 100644
          if block == 0x50083 { self.sdmmc.now_ns = self.now_ns(); if self.sdmmc.timed { self.sdmmc.ciu_hz = self.hp_clkrst.sdio_ls_hz(); } }
          // CDETECT and WRTPRT read the card-detect and write-protect signals of the GPIO matrix.
          if block == 0x50083 && (off == 0x50 || off == 0x54) && !write {
-@@ -725,7 +737,7 @@ impl Peripherals {
+@@ -732,7 +744,7 @@ impl Peripherals {
              sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
              lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
              twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
@@ -534,7 +534,7 @@ index 50b0868..2e0067c 100644
              misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
          }
      }
-@@ -764,7 +776,7 @@ impl Peripherals {
+@@ -771,7 +783,7 @@ impl Peripherals {
          let fx = mmio::write32(self, addr, v);
          if addr == 0x500e_609c { self.ledc_clock(v); }
          if addr == 0x500e_6094 { self.mcpwm_clock(v); }
@@ -543,7 +543,7 @@ index 50b0868..2e0067c 100644
          if fx.contains(WriteEffect::SPI_EXEC | WriteEffect::PERIPH_RESET) {
              if fx.contains(WriteEffect::PERIPH_RESET) {
                  match addr {
-@@ -777,15 +789,35 @@ impl Peripherals {
+@@ -784,15 +796,35 @@ impl Peripherals {
          }
      }
  
@@ -588,20 +588,21 @@ index 50b0868..2e0067c 100644
      }
      /// HP_SYS_CLKRST PERI_CLK_CTRL22: LEDC_CLK_SRC_SEL 1:0 (0 XTAL, 1 RC_FAST, 2 PLL_F80M),
      /// LEDC_CLK_EN bit 2 (register/hw_ver3/soc/hp_sys_clkrst_reg.h:2510-2524, hal/ledc_ll.h:98-115;
-@@ -887,22 +919,22 @@ impl Peripherals {
+@@ -898,23 +930,22 @@ impl Peripherals {
          pins
      }
  
 -    /// I2S1 as a board audio device sees it (the only modelled controller;
 -    /// I2S0 has no model). Data signal I2S1_O_SD_PAD_OUT / I2S1_I_SD_PAD_IN
--    /// is 34 (gpio_sig_map.h, as above). RX has no DMA pump on this chip, so
+-    /// is 34 (ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/gpio_sig_map.h).
+-    /// RX has no DMA pump on this chip, so
 -    /// `rx_running` reports the register state and nothing delivers samples.
 -    pub fn i2s1_state(&self) -> esp_soc::I2sPortState {
 -        let (tx_channels, tx_bits) = self.i2s1.tx_format();
 -        let (rx_channels, rx_bits) = self.i2s1.rx_format();
 +    /// I2S controller `port` (0 or 1) as a board audio device sees it.
 +    /// The data signal is 28 + 6*port (I2S0_O_SD/I_SD 28, I2S1's 34;
-+    /// IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h).
++    /// ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/gpio_sig_map.h).
 +    pub fn i2s_state(&self, port: usize) -> esp_soc::I2sPortState {
 +        let i2s = if port == 0 { &self.i2s0 } else { &self.i2s1 };
 +        let (tx_channels, tx_bits) = i2s.tx_format();
@@ -625,7 +626,7 @@ index 50b0868..2e0067c 100644
          }
      }
  
-@@ -1005,6 +1037,37 @@ mod tests {
+@@ -1017,6 +1048,37 @@ mod tests {
          assert_eq!(p.i2s1.sample_rate, 64000);
      }
  
@@ -663,7 +664,7 @@ index 50b0868..2e0067c 100644
      /// UART2-4 are mounted (IDF v5.5.5 reg_base.h: 0x500CC000/0x500CD000/0x500CE000;
      /// interrupts.h ETS_UART2/3/4 = 33/34/35): `uart_hal_init` sets REG_UPDATE
      /// (0x98 bit 0) and spins until hardware clears it, so an unmounted block
-@@ -1040,8 +1103,8 @@ mod tests {
+@@ -1052,8 +1114,8 @@ mod tests {
          assert_eq!(p.spi2_pins().cs & (1u64 << 10), 1u64 << 10);
          p.gpio.g.func_out_sel[52] = 34;
          p.gpio.g.enable |= 1 << 52;
@@ -675,7 +676,7 @@ index 50b0868..2e0067c 100644
  
      /// PERI_CLK_CTRL22 picks the LEDC source: RC_FAST is 17.5 MHz (IDF v5.5.4 clk_tree_defs.h:55), so
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index 594b706..80cd6a3 100644
+index 594b706d..80cd6a36 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -228,7 +228,9 @@ impl esp_soc::SocBus for SocBus {

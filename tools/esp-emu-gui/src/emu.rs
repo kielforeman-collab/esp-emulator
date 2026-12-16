@@ -9,9 +9,82 @@ use crate::chrome::ConsoleLog;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Identity of the emulator child for pause signalling
+/// (audit medium 20): a bare pid can be recycled by the OS
+/// after the child dies, and SIGSTOP to a recycled pid stops
+/// an unrelated process. The pid is therefore stored with
+/// the process start time (`/proc/<pid>/stat` field 22) and
+/// cmdline captured at spawn; `set_paused` re-reads both and
+/// refuses to signal on any mismatch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChildIdentity {
+    pub(crate) pid: u32,
+    start_time: u64,
+    cmdline: Vec<u8>,
+}
+
+pub(crate) type EmuPid = Arc<Mutex<Option<ChildIdentity>>>;
+
+fn capture_identity(pid: u32) -> Option<ChildIdentity> {
+    if pid <= 1 || pid == std::process::id() {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces/parens: fields after the last
+    // ')' start at field 3 (state); starttime is field 22.
+    let after = stat.rsplit_once(')')?.1;
+    let start_time: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if cmdline.is_empty() {
+        return None;
+    }
+    Some(ChildIdentity {
+        pid,
+        start_time,
+        cmdline,
+    })
+}
+
+fn identity_verified(id: &ChildIdentity) -> bool {
+    capture_identity(id.pid).as_ref() == Some(id)
+}
+
+/// Store the identity of `pid` (None clears). A pid whose
+/// identity cannot be captured stores nothing: pause then
+/// refuses rather than signalling unverified.
+pub(crate) fn store_emu_pid(slot: &EmuPid, pid: Option<u32>) {
+    // Capture may race the child's exec (cmdline reads empty
+    // mid-exec); retry briefly before giving up.
+    let mut id = pid.and_then(capture_identity);
+    for _ in 0..50 {
+        if id.is_some() || pid.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        id = pid.and_then(capture_identity);
+    }
+    if let Ok(mut g) = slot.lock() {
+        *g = id;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emu_pid_value(slot: &EmuPid) -> u32 {
+    slot.lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|id| id.pid))
+        .unwrap_or(0)
+}
+
+pub(crate) fn new_emu_pid(child: Option<&Child>) -> EmuPid {
+    let slot: EmuPid = Arc::new(Mutex::new(None));
+    store_emu_pid(&slot, child.map(|c| c.id()));
+    slot
+}
 
 /// Everything needed to (re)spawn the emulator child.
 pub(crate) struct EmuConfig {
@@ -217,7 +290,7 @@ fn spawn_and_grace(
 /// everything after the swap is logged as before.)
 pub(crate) fn restart_emu(
     emu: &Arc<Mutex<EmuProc>>,
-    emu_pid: &Arc<AtomicU32>,
+    emu_pid: &EmuPid,
     cfg: &EmuConfig,
     firmware: &str,
     board: &str,
@@ -248,14 +321,14 @@ pub(crate) fn restart_emu(
             match spawn_and_grace(cfg, firmware, board, console, log_sink) {
                 Ok(SpawnOutcome::Up(child)) => child,
                 Ok(SpawnOutcome::Exited(status)) => {
-                    emu_pid.store(0, Ordering::SeqCst);
+                    store_emu_pid(emu_pid, None);
                     return Err(format!(
                         "new emulator exited immediately ({status}); log preserved at {}",
                         cfg.log_path
                     ));
                 }
                 Err(e) => {
-                    emu_pid.store(0, Ordering::SeqCst);
+                    store_emu_pid(emu_pid, None);
                     return Err(format!("{e}; log preserved at {}", cfg.log_path));
                 }
             }
@@ -288,34 +361,31 @@ pub(crate) fn restart_emu(
         let _ = old.kill();
         let _ = old.wait();
     }
-    emu_pid.store(child.id(), Ordering::SeqCst);
+    store_emu_pid(emu_pid, Some(child.id()));
     proc.child = Some(child);
     Ok(())
 }
 
 /// Stop the core (launcher Stop button): kill + reap, pid 0.
-pub(crate) fn stop_emu(emu: &Arc<Mutex<EmuProc>>, emu_pid: &Arc<AtomicU32>) {
+pub(crate) fn stop_emu(emu: &Arc<Mutex<EmuProc>>, emu_pid: &EmuPid) {
     if let Ok(mut proc) = emu.lock() {
         if let Some(mut child) = proc.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
     }
-    emu_pid.store(0, Ordering::SeqCst);
+    store_emu_pid(emu_pid, None);
 }
 
 /// Poll whether the core died on its own. Returns the exit
 /// status string once (child reaped, slot cleared).
-pub(crate) fn poll_core_died(
-    emu: &Arc<Mutex<EmuProc>>,
-    emu_pid: &Arc<AtomicU32>,
-) -> Option<String> {
+pub(crate) fn poll_core_died(emu: &Arc<Mutex<EmuProc>>, emu_pid: &EmuPid) -> Option<String> {
     let mut proc = emu.lock().ok()?;
     let child = proc.child.as_mut()?;
     match child.try_wait() {
         Ok(Some(status)) => {
             proc.child = None;
-            emu_pid.store(0, Ordering::SeqCst);
+            store_emu_pid(emu_pid, None);
             Some(status.to_string())
         }
         _ => None,
@@ -330,11 +400,22 @@ pub(crate) fn poll_core_died(
 /// no lost frames (the guest simply produces none while
 /// stopped). Err carries the status-line message; the caller
 /// keeps the paused flag truthful on failure.
-pub(crate) fn set_paused(paused: bool, pid: &Arc<AtomicU32>) -> Result<String, String> {
-    let pid = pid.load(Ordering::SeqCst);
-    if pid == 0 {
-        return Err("pause: no emulator running".to_string());
+pub(crate) fn set_paused(paused: bool, slot: &EmuPid) -> Result<String, String> {
+    let id = slot
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "pause: no emulator running".to_string())?;
+    // PID-reuse guard (audit medium 20): never signal a pid
+    // whose start time/cmdline no longer match the child we
+    // spawned.
+    if !identity_verified(&id) {
+        return Err(format!(
+            "pause refused: pid {} identity changed (child exited or pid recycled)",
+            id.pid
+        ));
     }
+    let pid = id.pid;
     let sig = if paused { libc::SIGSTOP } else { libc::SIGCONT };
     let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
     if rc == 0 {
@@ -363,7 +444,7 @@ mod tests {
         firmware: String,
         log_path: String,
         emu: Arc<Mutex<EmuProc>>,
-        emu_pid: Arc<AtomicU32>,
+        emu_pid: EmuPid,
         console: Arc<ConsoleLog>,
         log_sink: Arc<Mutex<File>>,
         old_pid: u32,
@@ -392,7 +473,11 @@ mod tests {
             firmware: firmware.to_string_lossy().into_owned(),
             log_path: log_path.to_string_lossy().into_owned(),
             emu: Arc::new(Mutex::new(EmuProc { child: Some(old) })),
-            emu_pid: Arc::new(AtomicU32::new(old_pid)),
+            emu_pid: {
+                let slot: EmuPid = Arc::new(Mutex::new(None));
+                store_emu_pid(&slot, Some(old_pid));
+                slot
+            },
             console: Arc::new(ConsoleLog::new(100)),
             log_sink,
             old_pid,
@@ -472,7 +557,7 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("spawn failed"), "{err}");
         assert!(old_child_running(&fx), "old session must survive");
-        assert_eq!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert_eq!(emu_pid_value(&fx.emu_pid), fx.old_pid);
         assert_eq!(
             std::fs::read_to_string(&fx.log_path).unwrap(),
             "old run diagnostics\n"
@@ -496,7 +581,7 @@ mod tests {
             &fx.log_sink,
         )
         .unwrap();
-        assert_ne!(fx.emu_pid.load(Ordering::SeqCst), fx.old_pid);
+        assert_ne!(emu_pid_value(&fx.emu_pid), fx.old_pid);
         assert!(old_child_running(&fx), "replacement must be up");
         // Log truncated for the new run (old diagnostics gone).
         assert_eq!(std::fs::read_to_string(&fx.log_path).unwrap(), "");
@@ -527,5 +612,44 @@ mod tests {
         let log = std::fs::read_to_string(&fx.log_path).unwrap();
         assert!(log.contains("old run diagnostics"), "log: {log:?}");
         cleanup(&fx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pause_refuses_recycled_pid_identity() {
+        // Audit medium 20: a stored identity whose start
+        // time/cmdline no longer matches must not be signalled.
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let slot = new_emu_pid(Some(&child));
+        assert_eq!(emu_pid_value(&slot), child.id());
+        // Verified identity pauses and resumes for real.
+        assert!(set_paused(true, &slot).is_ok());
+        assert!(set_paused(false, &slot).is_ok());
+        // Tamper: same pid, wrong start time (the recycled-
+        // pid shape) — refused, child left running.
+        {
+            let mut g = slot.lock().unwrap();
+            g.as_mut().unwrap().start_time += 1;
+        }
+        let err = set_paused(true, &slot).unwrap_err();
+        assert!(err.contains("identity changed"), "{err}");
+        let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.id())).unwrap();
+        let state = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert_ne!(state, "T", "child must not be stopped");
+        // Tampered cmdline likewise.
+        store_emu_pid(&slot, Some(child.id()));
+        {
+            let mut g = slot.lock().unwrap();
+            g.as_mut().unwrap().cmdline = b"other\0".to_vec();
+        }
+        assert!(set_paused(true, &slot).is_err());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

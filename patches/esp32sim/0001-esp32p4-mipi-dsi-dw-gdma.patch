@@ -1,5 +1,5 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index 2663f76..6b17c45 100644
+index 2663f762..6b17c456 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
 @@ -73,6 +73,33 @@ pub trait BoardModel {
@@ -37,7 +37,7 @@ index 2663f76..6b17c45 100644
      fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
      /// Panels besides `display()`: a bare board can carry several at once and the page lays them
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 7fb2f40..315d3b5 100644
+index 7fb2f400..315d3b56 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
 @@ -242,6 +242,10 @@ pub trait SocBus: Bus {
@@ -52,7 +52,7 @@ index 7fb2f40..315d3b5 100644
      fn touch_contact_input(&mut self, id: u8, x: u16, y: u16, down: bool) { if id == 0 { self.touch_input(x, y, down); } }
      fn gpio_input(&self) -> u64;
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 70672b1..c891ef4 100644
+index 70672b10..c891ef41 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -590,6 +590,95 @@ impl SocBus {
@@ -161,19 +161,21 @@ index 70672b1..c891ef4 100644
      }
 diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
 new file mode 100644
-index 0000000..43e8159
+index 00000000..7c55a22a
 --- /dev/null
 +++ b/esp32p4/src/dsi.rs
-@@ -0,0 +1,418 @@
+@@ -0,0 +1,421 @@
 +//! ESP32-P4 MIPI-DSI host + bridge (0x500A0000, bridge at +0x800) and the DW-GDMA
 +//! (0x50081000) that feeds the bridge's pixel FIFO from PSRAM.
 +//!
-+//! Register layout and field semantics are from ESP-IDF (Apache-2.0)
++//! Register layout and field semantics are from ESP-IDF v5.5.5 (Apache-2.0):
 +//! components/soc/esp32p4/register/hw_ver3/soc/{mipi_dsi_host,mipi_dsi_bridge,dw_gdma}_struct.h
-+//! and the HAL headers esp_hal_lcd/esp32p4/include/hal/mipi_dsi_{host,brg,phy}_ll.h and
-+//! esp_hal_dma/esp32p4/include/hal/dw_gdma_ll.h; the driver flow (PHY bring-up poll,
-+//! DBI generic packets, DPI panel DMA re-arm in the transfer-done ISR) is
-+//! components/esp_lcd/dsi/{esp_lcd_mipi_dsi_bus,esp_lcd_panel_dpi}.c.
++//! and the HAL headers components/esp_hal_lcd/esp32p4/include/hal/mipi_dsi_{host,brg,phy}_ll.h
++//! and components/esp_hal_dma/esp32p4/include/hal/dw_gdma_ll.h; the bases above are
++//! DR_REG_DSI_HOST_BASE/DR_REG_GDMA_BASE in register/hw_ver3/soc/reg_base.h (same
++//! version). The driver flow (PHY bring-up poll, DBI generic packets, DPI panel DMA
++//! re-arm in the transfer-done ISR) is
++//! components/esp_lcd/dsi/{esp_lcd_mipi_dsi_bus,esp_lcd_panel_dpi}.c (same version).
 +//!
 +//! Modelled: PHY status (PLL lock + lane stop states once the PHY is powered), the
 +//! generic command interface as a sink (packets recorded, read requests answered with
@@ -187,7 +189,8 @@ index 0000000..43e8159
 +use emu_core::ClockDomain;
 +use esp_periph::{Device, RegRam, WriteEffect};
 +
-+/// Bridge pixel FIFO window the DW-GDMA writes (IDF reg_base.h MIPI_DSI_BRG_MEM_BASE).
++/// Bridge pixel FIFO window the DW-GDMA writes (ESP-IDF v5.5.5
++/// components/soc/esp32p4/register/hw_ver3/soc/reg_base.h, MIPI_DSI_BRG_MEM_BASE).
 +pub const BRG_MEM_BASE: u32 = 0x5010_5000;
 +
 +/// One generic-interface packet the firmware sent the panel (DCS/generic write or read).
@@ -584,7 +587,7 @@ index 0000000..43e8159
 +    }
 +}
 diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
-index 23e71d9..cb3660a 100644
+index 23e71d9a..cb3660a1 100644
 --- a/esp32p4/src/lib.rs
 +++ b/esp32p4/src/lib.rs
 @@ -13,6 +13,7 @@
@@ -596,7 +599,7 @@ index 23e71d9..cb3660a 100644
  pub mod soc;
  
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index f226f46..1f8fba2 100644
+index f226f466..be92a6bd 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
 @@ -48,6 +48,11 @@ pub mod src {
@@ -604,7 +607,7 @@ index f226f46..1f8fba2 100644
      /// ETS_USB_OTG_INTR_SOURCE: the high-speed USB-OTG core
      pub const USB_OTG: usize = 93;
 +    /// ETS_DW_GDMA_INTR_SOURCE, ETS_MIPI_DSI_BRG_INTR_SOURCE, ETS_MIPI_DSI_INTR_SOURCE
-+    /// (IDF soc/interrupts.h numbering).
++    /// (ESP-IDF v5.5.5 components/soc/esp32p4/include/soc/interrupts.h numbering).
 +    pub const DW_GDMA: usize = 24;
 +    pub const DSI_BRIDGE: usize = 86;
 +    pub const DSI_HOST: usize = 88;
@@ -650,7 +653,7 @@ index f226f46..1f8fba2 100644
          }
      }
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index 934fbbc..6c45f44 100644
+index 934fbbc3..6c45f445 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -294,6 +294,9 @@ impl esp_soc::SocBus for SocBus {

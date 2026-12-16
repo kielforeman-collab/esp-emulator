@@ -106,6 +106,27 @@ fn fuel_debug() -> bool {
 }
 /// PART_ABI.md: `part_poll` is called again until 0, at most 256.
 const POLL_MAX: usize = 256;
+/// Claim admission caps (audit medium 20): a Register is part-
+/// controlled, and conflict checking is pairwise, so unbounded
+/// claims made admission O(n^2) in part-supplied n (and every
+/// routed lookup linear in it). 64 claims is far past any real
+/// part (the example boards' parts claim single digits); 64
+/// parts / 1024 total claims bound the pairwise check at
+/// ~500k comparisons worst case, once, at board load.
+pub const MAX_CLAIMS_PER_PART: usize = 64;
+pub const MAX_PARTS: usize = 64;
+pub const MAX_TOTAL_CLAIMS: usize = 1024;
+/// Register name cap: it lands in logs and error strings.
+const MAX_PART_NAME: usize = 256;
+/// Largest panel frame `PanelFeed` diffs (audit medium 20):
+/// guest-programmed geometry must not size host allocations.
+/// 32 MiB matches the camera assembled-frame cap; a 1920x1080
+/// BGR888 frame is ~6 MiB.
+pub const MAX_PANEL_FRAME_BYTES: usize = 32 << 20;
+/// GPIO pads are numbered below 64 on every modelled chip
+/// (pin masks are u64); a claim naming a pad at or past 64
+/// is malformed, never truncated into a real pad.
+pub const MAX_GPIO_PIN: u32 = 64;
 
 type Limiter = wasmi::StoreLimits;
 
@@ -271,6 +292,18 @@ impl Part {
                 ProtoVersion::Current as u32
             ));
         }
+        if register.claims.len() > MAX_CLAIMS_PER_PART {
+            return Err(format!(
+                "part {board_name}: {} claims, over the {MAX_CLAIMS_PER_PART}-claim cap; refused at load",
+                register.claims.len()
+            ));
+        }
+        if register.name.len() > MAX_PART_NAME {
+            return Err(format!(
+                "part {board_name}: Register name is {} bytes, over the {MAX_PART_NAME}-byte cap; refused at load",
+                register.name.len()
+            ));
+        }
         part.name = register.name;
         part.claims = register.claims;
         // A part claiming a bus must export part_on_bus; a part
@@ -359,7 +392,19 @@ impl Part {
         if at < 0 || len < 0 {
             return Err(self.fail("part_buffer", "negative offset/length"));
         }
-        Ok((at as usize, len as usize))
+        // The declared buffer must lie inside the part's own
+        // memory (audit medium 20): read_buffer allocates the
+        // returned length, so a buffer claim past the memory
+        // (or past the memory cap) must not size a host alloc.
+        let (at, len) = (at as usize, len as usize);
+        let mem = self.memory.data_size(&self.store);
+        if len > MEMORY_CAP || at.checked_add(len).is_none_or(|end| end > mem) {
+            return Err(self.fail(
+                "part_buffer",
+                format!("buffer {at}+{len} is outside the {mem}-byte memory"),
+            ));
+        }
+        Ok((at, len))
     }
 
     fn buffer_len(&mut self) -> Result<usize, String> {
@@ -591,16 +636,60 @@ pub fn claim_kind(claim: &Claim) -> &'static str {
 /// and an SPI-master claim its chip select.
 fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("part {board_name}: {why}; refused at load"));
+    // Every pad a claim names must be a GPIO number (audit
+    // medium 20): downstream code narrows pads to u8, and a
+    // pad of 256 must refuse here, not truncate onto GPIO0.
+    let pad = |p: Option<u32>| p.is_none_or(|p| p < MAX_GPIO_PIN);
+    let pads_ok = match &claim.what {
+        Some(claim::What::I2c(i)) => pad(i.scl_pin) && pad(i.sda_pin),
+        Some(claim::What::Spi(spi)) => [
+            spi.cs_pin,
+            spi.clk_pin,
+            spi.mosi_pin,
+            spi.miso_pin,
+            spi.wp_pin,
+            spi.hd_pin,
+        ]
+        .iter()
+        .all(|p| pad(*p)),
+        Some(claim::What::Uart(u)) => pad(u.tx_pin) && pad(u.rx_pin),
+        Some(claim::What::Analog(a)) => a.pin < MAX_GPIO_PIN,
+        Some(claim::What::I2s(i)) => [i.bclk_pin, i.ws_pin, i.dout_pin, i.din_pin]
+            .iter()
+            .all(|p| pad(*p)),
+        Some(claim::What::Dvp(d)) => {
+            d.pclk_pin < MAX_GPIO_PIN
+                && d.vsync_pin < MAX_GPIO_PIN
+                && pad(d.de_pin)
+                && pad(d.hsync_pin)
+                && pad(d.xclk_pin)
+                && d.data_pins.iter().all(|p| *p < MAX_GPIO_PIN)
+        }
+        Some(claim::What::SpiMaster(m)) => [m.cs_pin, m.clk_pin, m.mosi_pin, m.miso_pin]
+            .iter()
+            .all(|p| pad(*p)),
+        Some(claim::What::Twai(t)) => pad(t.tx_pin) && pad(t.rx_pin),
+        _ => true,
+    };
+    if !pads_ok {
+        return refuse("claim names a pad at or past GPIO64, which no modelled chip has");
+    }
     match &claim.what {
+        Some(claim::What::I2c(i)) if i.addr > 0x7f => {
+            refuse("I2cClaim addr is not a 7-bit address")
+        }
+        Some(claim::What::I2c(i)) if i.scl_pin.is_none() || i.sda_pin.is_none() => {
+            refuse("I2cClaim needs scl_pin and sda_pin")
+        }
+        Some(claim::What::Dsi(d)) if d.virtual_channel > 3 => {
+            refuse("DsiClaim virtual_channel is outside 0..=3")
+        }
         Some(claim::What::Uart(u)) => match (u.tx_pin, u.rx_pin) {
             (Some(tx), Some(rx)) if tx != rx => Ok(()),
             _ => refuse("UartClaim needs tx_pin and rx_pin, different pads"),
         },
         Some(claim::What::Spi(spi)) if spi.cs_pin.is_none() => {
             refuse("SpiClaim without a chip-select pad")
-        }
-        Some(claim::What::Analog(a)) if a.pin >= 64 => {
-            refuse("AnalogClaim pad is not a GPIO number")
         }
         Some(claim::What::Dsi(_)) | Some(claim::What::Lcd(_)) if buffer_len < 131072 => {
             refuse("panel claim with a buffer under 131072 bytes")
@@ -662,11 +751,27 @@ impl PanelFeed {
         bpp: usize,
         pixels: &[u8],
     ) -> Vec<DpiRows> {
+        // Guest-programmed geometry is validated, never
+        // trusted to size host work (audit medium 20):
+        // checked products, a frame-byte cap, and the pixel
+        // slice must actually hold the frame claimed.
+        let Some(frame_bytes) = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(bpp))
+        else {
+            return Vec::new();
+        };
         let row_bytes = w as usize * bpp;
-        if row_bytes == 0 || pixels.len() < row_bytes * h as usize {
+        if w == 0
+            || h == 0
+            || bpp == 0
+            || bpp > 4
+            || frame_bytes > MAX_PANEL_FRAME_BYTES
+            || pixels.len() < frame_bytes
+        {
             return Vec::new();
         }
-        let whole = self.format_changed(w, h, format) || self.prev.len() != row_bytes * h as usize;
+        let whole = self.format_changed(w, h, format) || self.prev.len() != frame_bytes;
         self.format = Some((w, h, format));
         self.frames += 1;
         let rows_per = (65536 / row_bytes).max(1) as u32;
@@ -702,8 +807,7 @@ impl PanelFeed {
             }
         }
         self.prev.clear();
-        self.prev
-            .extend_from_slice(&pixels[..row_bytes * h as usize]);
+        self.prev.extend_from_slice(&pixels[..frame_bytes]);
         out
     }
 
@@ -723,6 +827,21 @@ pub struct Router {
 
 impl Router {
     pub fn add(&mut self, part: Part) -> Result<(), String> {
+        // Admission caps (audit medium 20), checked before the
+        // pairwise conflict scan they bound.
+        if self.parts.len() >= MAX_PARTS {
+            return Err(format!(
+                "part {} refused: board already holds {MAX_PARTS} parts (the cap)",
+                part.board_name
+            ));
+        }
+        let total: usize = self.parts.iter().map(|p| p.claims.len()).sum();
+        if total + part.claims.len() > MAX_TOTAL_CLAIMS {
+            return Err(format!(
+                "part {} refused: board claims would pass the {MAX_TOTAL_CLAIMS}-claim cap",
+                part.board_name
+            ));
+        }
         // One-per-consumer kinds refuse a second claim in the
         // same part (proto: I2sClaim/DvpClaim/SpiMasterClaim/
         // UsbHostClaim name no pad/port in their messages).
@@ -973,6 +1092,28 @@ impl Router {
             p.claims
                 .iter()
                 .any(|c| matches!(&c.what, Some(claim::What::Analog(_))))
+        })
+    }
+
+    /// True when this part claimed `pin` in GpioClaim
+    /// drive_pins — the only pads its GpioDrive/PulseDrive
+    /// poll messages may drive (audit medium 20).
+    pub fn gpio_claimed(&self, part: usize, pin: u32) -> bool {
+        pin < MAX_GPIO_PIN
+            && self.parts.get(part).is_some_and(|p| {
+                p.claims.iter().any(|c| {
+                    matches!(&c.what, Some(claim::What::Gpio(g)) if g.drive_pins & (1u64 << pin) != 0)
+                })
+            })
+    }
+
+    /// True when this part holds an I2S data-in claim — the
+    /// only parts whose I2sIn poll messages are queued.
+    pub fn i2s_in_claimed(&self, part: usize) -> bool {
+        self.parts.get(part).is_some_and(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::I2s(i)) if i.din_pin.is_some()))
         })
     }
 
@@ -1368,6 +1509,101 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(err.contains("131072"), "{err}");
+    }
+
+    #[test]
+    fn claims_capped_and_pads_checked_at_load() {
+        // Audit medium 20: unbounded claims made pairwise
+        // admission O(n^2) in part-supplied n.
+        let many = wat_part_claims(
+            (0..MAX_CLAIMS_PER_PART + 1)
+                .map(|_| Claim {
+                    what: Some(claim::What::Gpio(GpioClaim::default())),
+                })
+                .collect(),
+        );
+        let err = Part::load("many", &many, &PartConfig::default())
+            .err()
+            .expect("must refuse");
+        assert!(err.contains("claim cap"), "{err}");
+        // A pad of 256 must refuse, never truncate to GPIO0.
+        for claims in [
+            vec![Claim {
+                what: Some(claim::What::Uart(UartClaim {
+                    tx_pin: Some(256),
+                    rx_pin: Some(5),
+                })),
+            }],
+            vec![Claim {
+                what: Some(claim::What::Dvp(DvpClaim {
+                    pclk_pin: 12,
+                    vsync_pin: 13,
+                    data_pins: vec![4, 5, 6, 7, 8, 9, 10, 256],
+                    ..Default::default()
+                })),
+            }],
+            vec![Claim {
+                what: Some(claim::What::I2c(I2cClaim {
+                    addr: 0x80,
+                    scl_pin: Some(8),
+                    sda_pin: Some(7),
+                })),
+            }],
+            vec![Claim {
+                what: Some(claim::What::I2c(I2cClaim {
+                    addr: 0x5d,
+                    scl_pin: None,
+                    sda_pin: Some(7),
+                })),
+            }],
+        ] {
+            assert!(
+                Part::load("bad", &wat_part_claims(claims), &PartConfig::default()).is_err(),
+                "malformed claim must refuse at load"
+            );
+        }
+        // Poll-claim helpers: only claimed pads/directions.
+        let gpio = wat_part_claims(vec![
+            Claim {
+                what: Some(claim::What::Gpio(GpioClaim {
+                    drive_pins: 1 << 3,
+                    ..Default::default()
+                })),
+            },
+            Claim {
+                what: Some(claim::What::I2s(I2sClaim {
+                    din_pin: Some(7),
+                    ..Default::default()
+                })),
+            },
+        ]);
+        let mut router = Router::default();
+        router
+            .add(Part::load("p", &gpio, &PartConfig::default()).unwrap())
+            .unwrap();
+        assert!(router.gpio_claimed(0, 3));
+        assert!(!router.gpio_claimed(0, 4));
+        assert!(!router.gpio_claimed(0, 256));
+        assert!(router.i2s_in_claimed(0));
+        assert!(!router.i2s_in_claimed(1));
+    }
+
+    #[test]
+    fn panel_feed_refuses_implausible_geometry() {
+        // Audit medium 20: guest geometry must not overflow
+        // or size host allocations.
+        let mut feed = PanelFeed::default();
+        let px = [0u8; 16];
+        assert!(feed.feed(1, u32::MAX, u32::MAX, 1, 2, &px).is_empty());
+        assert!(feed.feed(1, 0, 4, 1, 2, &px).is_empty());
+        assert!(feed.feed(1, 4, 0, 1, 2, &px).is_empty());
+        assert!(feed.feed(1, 4, 4, 1, 0, &px).is_empty());
+        assert!(feed.feed(1, 4, 4, 1, 8, &px).is_empty());
+        // Geometry claims more pixels than the slice holds.
+        assert!(feed.feed(1, 100, 100, 1, 2, &px).is_empty());
+        // Over the frame cap even with a big enough claim.
+        assert!(feed.feed(1, 8192, 8192, 1, 2, &vec![0u8; 1024]).is_empty());
+        assert_eq!(feed.frames, 0, "refused geometry is not a frame");
     }
 
     #[test]

@@ -93,7 +93,7 @@ use crate::settings::BindingAction;
 use pixels::{Pixels, SurfaceTexture};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -297,7 +297,7 @@ fn main() {
             }
         }
     };
-    let emu_pid = Arc::new(AtomicU32::new(child.as_ref().map(|c| c.id()).unwrap_or(0)));
+    let emu_pid = crate::emu::new_emu_pid(child.as_ref());
     let emu = Arc::new(Mutex::new(EmuProc { child }));
     let launched = Arc::new(AtomicBool::new(!launcher_first));
 

@@ -1,0 +1,141 @@
+diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+--- a/esp-soc/src/board.rs
++++ b/esp-soc/src/board.rs
+@@ -23,6 +23,32 @@
+ }
+ 
+ /// What a board does with the SoC's pin-level activity.
++///
++/// Hook contract for the fork-added hooks (`sdio_devices`,
++/// `csi_frame`, and the pin-routed SPI/UART/DSI hooks beside
++/// the upstream ones): every hook is defaulted, so an
++/// existing board compiles unchanged and pays nothing for a
++/// channel it does not implement; new hooks are appended,
++/// never inserted, so hot-call vtable offsets do not move.
++/// Opt-in hooks (`uses_spi_pins`, `uses_uart_pins`,
++/// `uses_gpio_edges`) are queried once at attach and cached;
++/// the expensive route decoding they gate runs only for
++/// boards that asked. Frame hooks (`lcd_frame`, `dsi_frame`,
++/// `dsi_frame_owned`) are called once per completed scanout
++/// with guest-programmed geometry: `w`/`h` and the pixel
++/// slice length are validated by the caller against each
++/// other before the call, and a board must still not size
++/// unbounded work from them. `dsi_frame_owned` buffer
++/// recycling: returning `Some(buf)` hands the allocation
++/// back to the scanout pool for reuse; returning `None`
++/// keeps it (the board shares it onward) and the pool
++/// allocates next frame — either is correct, the choice is
++/// purely an allocation optimization. Tuple returns mirror
++/// the upstream shapes they sit beside (`camera_frame` /
++/// `csi_frame`: `(width, height, pixels)`); renaming them
++/// to named structs is an upstream design discussion, not
++/// a fork-local change, so the field order is documented
++/// here instead.
+ pub trait BoardModel {
+     fn name(&self) -> &'static str;
+     /// GPIO output level changes, in order.
+@@ -86,19 +112,38 @@
+     /// RGB565 and forwards to `lcd_frame`, so existing boards show DSI panels;
+     /// a board that needs the exact bytes overrides this.
+     fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
++        // Guest geometry is validated before it sizes the
++        // conversion allocation: checked products, a pixel
++        // cap, and the slice must hold the claimed frame.
++        let bpp = match raw_type {
++            2 => 2usize,
++            0 => 3,
++            12 => 1,
++            _ => return,
++        };
++        let Some(frame_bytes) = (w as usize)
++            .checked_mul(h as usize)
++            .filter(|px| *px <= 16_000_000)
++            .and_then(|px| px.checked_mul(bpp))
++        else {
++            return;
++        };
++        if w == 0 || h == 0 || pixels.len() < frame_bytes {
++            return;
++        }
+         match raw_type {
+             2 => self.lcd_frame(w, h, pixels),
+             0 => {
+-                let mut out = Vec::with_capacity((w * h * 2) as usize);
+-                for px in pixels.as_chunks::<3>().0 {
++                let mut out = Vec::with_capacity(frame_bytes / 3 * 2);
++                for px in pixels[..frame_bytes].as_chunks::<3>().0 {
+                     let v = ((px[0] as u16 >> 3) << 11) | ((px[1] as u16 >> 2) << 5) | (px[2] as u16 >> 3);
+                     out.extend_from_slice(&v.to_le_bytes());
+                 }
+                 self.lcd_frame(w, h, &out);
+             }
+             12 => {
+-                let mut out = Vec::with_capacity((w * h * 2) as usize);
+-                for &g in pixels {
++                let mut out = Vec::with_capacity(frame_bytes * 2);
++                for &g in &pixels[..frame_bytes] {
+                     let v = ((g as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (g as u16 >> 3);
+                     out.extend_from_slice(&v.to_le_bytes());
+                 }
+@@ -1532,6 +1577,26 @@
+         assert_eq!(board.display().unwrap().2[0], 0, "display off");
+     }
+ 
++    #[test]
++    fn dsi_frame_default_refuses_implausible_geometry() {
++        // Audit medium 20: guest geometry must not size the
++        // conversion allocation or overflow w*h.
++        struct Tap(Vec<(u32, u32, usize)>);
++        impl BoardModel for Tap {
++            fn name(&self) -> &'static str { "tap" }
++            fn lcd_frame(&mut self, w: u32, h: u32, rgb565: &[u8]) {
++                self.0.push((w, h, rgb565.len()));
++            }
++        }
++        let mut tap = Tap(Vec::new());
++        tap.dsi_frame(u32::MAX, u32::MAX, 0, &[0; 12]);
++        tap.dsi_frame(1280, 800, 0, &[0; 12]); // slice too short
++        tap.dsi_frame(0, 800, 2, &[]);
++        assert!(tap.0.is_empty(), "{:?}", tap.0);
++        tap.dsi_frame(2, 1, 0, &[255, 0, 0, 0, 255, 0]);
++        assert_eq!(tap.0, [(2, 1, 4)]);
++    }
++
+     /// The board has to hand its shared motion to the sensor it wires. Constructing the BMM150
+     /// without it left `--imu-motion` doing nothing on a bare board, and a test that reads the
+     /// board's own motion field cannot see that.
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -184,6 +184,31 @@
+     pub read_after_write: bool,
+ }
+ 
++/// Hook contract for the fork-added `SocBus` hooks (I2S
++/// state/capture, camera/CSI capturing state, TWAI, SPI
++/// slave, SDIO slave): every hook is defaulted to the
++/// absent-controller answer (`None`/empty/false), so a chip
++/// without the peripheral — or a board that does not consume
++/// the channel — needs no code and the guest sees the same
++/// behaviour as before the hook existed. State hooks
++/// (`i2s_ports`, `twai_ports`, `spi_slave_ports`,
++/// `camera_capturing`, `csi_capturing`) are cheap snapshots
++/// the board polls between run chunks; they must not advance
++/// device time or flush ticks. Drain hooks (`i2s_tx_take`,
++/// `twai_tx_take`) return everything since the last take and
++/// are bounded by the model (oldest drops past the cap, as
++/// their docs state). Inject hooks (`twai_receive`,
++/// `spi_slave_clock`, `sdio_slave_transfer`) run one
++/// external transfer synchronously and report whether it
++/// landed; they never block on the board. Tuple returns:
++/// `csi_capturing` is `(capturing, lanes)`, `twai_tx_take`
++/// entries are `(frame, acknowledged)`, `spi_slave_clock`
++/// is `(miso_bytes, cs_rose)`; the state snapshots already
++/// use named structs (`I2sPortState`, `TwaiPortState`,
++/// `SpiSlavePortState`, `SdioHostTransfer`). Renaming the
++/// remaining tuples is an upstream design discussion; the
++/// field order is documented here and at each hook instead
++/// of redesigning the surface fork-locally.
+ pub trait SocBus: Bus {
+     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
+     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }

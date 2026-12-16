@@ -1,17 +1,75 @@
 diff --git a/xtensa-lx7/src/block.rs b/xtensa-lx7/src/block.rs
-index 4df6ec8..d043aa1 100644
+index 4df6ec8e..f2b01efe 100644
 --- a/xtensa-lx7/src/block.rs
 +++ b/xtensa-lx7/src/block.rs
-@@ -158,7 +158,7 @@ impl BlockCache {
+@@ -124,11 +124,17 @@ pub struct BlockCache {
+     pub(crate) memo: (u32, u32, u32, u64, u32),
+     pub builds: u64,
+     pub flushes: u64,
+-    /// native code for blocks, when the host supports it and `jit_enabled`
++    /// native code for blocks, when the host supports it and `jit_enabled`;
++    /// allocated lazily (see `ensure_code`), so a core with the JIT off —
++    /// `XTENSA_JIT=0`, no backend, or not yet turned on — holds no code
++    /// mapping at all instead of a 256 MiB one it never writes
+     #[cfg(not(target_arch = "wasm32"))]
+     code: Option<crate::jit::CodeCache>,
+     #[cfg(target_arch = "wasm32")]
+     code: Option<Box<crate::jit::CodeCache>>,
++    /// the code mapping allocation has been tried (and failed, if `code` is
++    /// still none): do not retry it on every block build
++    code_tried: bool,
+     pub jit_enabled: bool,
+     /// A machine observer requires one callback for each individual block execution.
+     pub observed: bool,
+@@ -139,11 +145,13 @@ pub struct BlockCache {
+ 
+ impl BlockCache {
+     pub fn new() -> Self {
+-        let code = crate::jit::CodeCache::new(CODE_SIZE);
+-        // WASM moves the owner out during every compiled call to keep CPU borrows
+-        // disjoint. Move a pointer instead of all cache collection metadata.
++        let jit_enabled = crate::jit::AVAILABLE && std::env::var_os("XTENSA_JIT").is_none_or(|v| v != "0");
++        // Lazy: only a JIT-enabled core asks for the code mapping, and even
++        // then `ensure_code` defers it to the first compile, so constructing
++        // a core (or running one with XTENSA_JIT=0) maps nothing.
++        let (code, code_tried) = (None, false);
+         #[cfg(target_arch = "wasm32")]
+-        let code = code.map(Box::new);
++        let code: Option<Box<crate::jit::CodeCache>> = code;
+         BlockCache {
+                      #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
+                      profile: crate::jit::profile::Profile::default(),
+@@ -158,7 +166,7 @@ impl BlockCache {
                       alias_hits: 0,
                       #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-profile"))]
                       profile_entry: 0,
 -                     code, jit_enabled: crate::jit::AVAILABLE, observed: false, compiled: 0, jit_instructions: 0 }
-+                     code, jit_enabled: crate::jit::AVAILABLE && std::env::var_os("XTENSA_JIT").is_none_or(|v| v != "0"), observed: false, compiled: 0, jit_instructions: 0 }
++                     code, code_tried, jit_enabled, observed: false, compiled: 0, jit_instructions: 0 }
      }
      pub fn flush(&mut self) {
          for e in self.entries.iter_mut() { *e = Entry::EMPTY; }
-@@ -331,14 +331,14 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16)
+@@ -222,6 +230,20 @@ impl BlockCache {
+     #[cfg(all(target_arch = "wasm32", feature = "wasm-jit-tests"))]
+     pub(crate) fn test_code(&self) -> &crate::jit::CodeCache { self.code.as_ref().unwrap() }
+     pub fn jit_active(&self) -> bool { self.jit_enabled && self.code.is_some() }
++    /// Allocate the code mapping on first use. Turning the JIT on after
++    /// construction (`set_jit`, the PIE timing modes) therefore still works;
++    /// a failed allocation is tried once and blocks stay interpreted, as a
++    /// failed allocation at construction behaved before.
++    fn ensure_code(&mut self) {
++        if !self.jit_enabled || self.code.is_some() || self.code_tried { return; }
++        self.code_tried = true;
++        // WASM moves the owner out during every compiled call to keep CPU borrows
++        // disjoint. Move a pointer instead of all cache collection metadata.
++        #[cfg(not(target_arch = "wasm32"))]
++        { self.code = crate::jit::CodeCache::new(CODE_SIZE); }
++        #[cfg(target_arch = "wasm32")]
++        { self.code = crate::jit::CodeCache::new(CODE_SIZE).map(Box::new); }
++    }
+     #[inline(always)]
+     fn index(pc: u32) -> usize { ((pc >> 1) ^ (pc >> 16)) as usize & (ENTRIES - 1) }
+     #[inline(always)]
+@@ -331,14 +353,14 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Result<(u32, u32, u16)
  /// (review T1: speculative head recovery must not enter an exception for a PC it is not at).
  fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u32, u16)> {
      let mut bytes = bus.fetch(pc0).ok()?;
@@ -32,7 +90,15 @@ index 4df6ec8..d043aa1 100644
      )))]
      let code_short = false;
      if cpu.blocks.arena.len() + MAX_LEN > ARENA_MAX || code_short { cpu.blocks.flush(); }
-@@ -799,7 +799,7 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
+@@ -371,6 +393,7 @@ fn decode_block<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc0: u32) -> Option<(u32, u3
+     let ei = BlockCache::index(pc0);
+     let mut code = crate::jit::NONE;
+     let fast = bus.fast_mem().is_some();
++    cpu.blocks.ensure_code();
+     if cpu.blocks.jit_active() {
+         let b = &mut cpu.blocks;
+         let (s, e) = (start as usize, start as usize + n as usize);
+@@ -799,7 +822,7 @@ fn run_decoded_once<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32, ei: u32, mu
  #[cfg(any(test, feature = "wasm-jit-tests"))]
  pub(crate) mod ownership_tests {
      use super::*;
@@ -41,7 +107,7 @@ index 4df6ec8..d043aa1 100644
      use crate::{Fault, FlatRam};
  
      // Distinct Bus types with deliberately identical layout: the regression observes wrong
-@@ -868,4 +868,87 @@ pub(crate) mod ownership_tests {
+@@ -868,4 +891,141 @@ pub(crate) mod ownership_tests {
          assert_eq!(run_block(&mut cpu, &mut first, 1), (1, None));
          assert_eq!(cpu.get_ar(3), 11);
      }
@@ -128,9 +194,63 @@ index 4df6ec8..d043aa1 100644
 +        assert_eq!(cpu.get_ar(3), 0x1234_5678);
 +        assert_eq!(fast.word(FAST_DATA + 4), 0x1234_5678);
 +    }
++
++    /// The code mapping is lazy: construction maps nothing, a JIT-off core
++    /// never maps, and turning the JIT on allocates on first use. (With
++    /// XTENSA_JIT=0 the 256 MiB mapping used to be made anyway.)
++    #[cfg_attr(test, test)]
++    pub(crate) fn code_cache_allocates_lazily() {
++        let mut blocks = BlockCache::new();
++        assert!(blocks.code.is_none() && !blocks.code_tried, "construction maps nothing");
++        blocks.jit_enabled = false;
++        blocks.ensure_code();
++        assert!(blocks.code.is_none() && !blocks.code_tried, "JIT off maps nothing");
++        assert!(!blocks.jit_active());
++        blocks.jit_enabled = true;
++        blocks.ensure_code();
++        assert!(blocks.code_tried);
++        if crate::jit::AVAILABLE { assert!(blocks.jit_active(), "first use allocates"); }
++    }
++
++    /// A bus that panics in a load helper: the panic must reach the caller as
++    /// a panic (re-raised by `jit::run`), not abort across the generated
++    /// code. x86-64 only: the AArch64 helpers do not have the guard yet.
++    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
++    #[test]
++    fn helper_panic_propagates_instead_of_aborting() {
++        struct PanicBus(FastBus);
++        impl Bus for PanicBus {
++            fn note_code_page(&mut self, v: u32) { self.0.note_code_page(v) }
++            fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.0.read8(a) }
++            fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.0.read16(a) }
++            fn read32(&mut self, _a: u32) -> Result<u32, Fault> { panic!("helper panic test") }
++            fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { self.0.write8(a, v) }
++            fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> { self.0.write16(a, v) }
++            fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> { self.0.write32(a, v) }
++            fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> { self.0.fetch(pc) }
++            fn page_versions(&self) -> &[u32] { self.0.page_versions() }
++            fn code_page(&mut self, pc: u32) -> u32 { self.0.code_page(pc) }
++        }
++        let mut cpu = Cpu::new(0);
++        cpu.ps = 0;
++        cpu.set_ar(4, FAST_DATA);
++        // Warm up on a plain (no fast memory) bus so the load compiles to a
++        // helper call, then switch to the panicking bus.
++        let mut plain = FastBus::new(false, 0x1234_5678);
++        for _ in 0..4 {
++            cpu.pc = FAST_BASE;
++            assert_eq!(run_block(&mut cpu, &mut plain, 3), (3, None));
++        }
++        assert!(cpu.blocks.jit_instructions > 0, "must exercise the compiled block");
++        cpu.pc = FAST_BASE;
++        let mut panicking = PanicBus(FastBus::new(false, 0));
++        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_block(&mut cpu, &mut panicking, 3)))
++            .expect_err("the helper panic must propagate");
++        assert_eq!(payload.downcast_ref::<&str>(), Some(&"helper panic test"));
++    }
  }
 diff --git a/xtensa-lx7/src/jit/mod.rs b/xtensa-lx7/src/jit/mod.rs
-index e2c8f37..53f5245 100644
+index e2c8f375..53f52454 100644
 --- a/xtensa-lx7/src/jit/mod.rs
 +++ b/xtensa-lx7/src/jit/mod.rs
 @@ -616,13 +616,18 @@ mod native {
@@ -169,25 +289,26 @@ index e2c8f37..53f5245 100644
      use crate::block::BlockInsn;
      use crate::bus::Bus;
 diff --git a/xtensa-lx7/src/jit/wasm_tests.rs b/xtensa-lx7/src/jit/wasm_tests.rs
-index 7e75b24..96bd12b 100644
+index 7e75b24c..deb5fb9b 100644
 --- a/xtensa-lx7/src/jit/wasm_tests.rs
 +++ b/xtensa-lx7/src/jit/wasm_tests.rs
-@@ -432,7 +432,8 @@ pub fn run_tests() -> u32 {
+@@ -432,7 +432,9 @@ pub fn run_tests() -> u32 {
      loops::hardware_loop_scheduler();
      tests += 1;
      crate::block::ownership_tests::compiled_helpers_follow_the_current_bus_type();
 -    tests += 1;
 +    crate::block::ownership_tests::compiled_fast_block_runs_on_bus_without_fast_mem();
-+    tests += 2;
++    crate::block::ownership_tests::code_cache_allocates_lazily();
++    tests += 3;
      tests + arithmetic::integer_ops() + float::floating_point() + float::floating_point_guard_proof() + float::fma_halfway_fallback()
          + loops::hardware_loops() + loops::store_runs() + control::window_masks() + control::window_quads() + control::terminal_helpers()
          + control::special_register_blocks() + control::ps_terminals() + control::windowed_return() + control::whole_block_guards()
 diff --git a/xtensa-lx7/src/jit/x64.rs b/xtensa-lx7/src/jit/x64.rs
 new file mode 100644
-index 0000000..e8b37e5
+index 00000000..bbf7848c
 --- /dev/null
 +++ b/xtensa-lx7/src/jit/x64.rs
-@@ -0,0 +1,867 @@
+@@ -0,0 +1,993 @@
 +//! x86-64 Linux backend: the AArch64 module's structure and exit rules with a direct
 +//! byte emitter (mirroring the RV32 x86-64 backend). Guest registers stay in `Cpu::ar`;
 +//! native instructions load/compute/store through eax/edx, loads/stores probe the same
@@ -198,6 +319,18 @@ index 0000000..e8b37e5
 +//! r13 = &Helpers, r14 = TLB entries, ebp = windowbase*4, r15d = instructions left.
 +//! Budget and the write-version counters pointer live in stack slots. The entry
 +//! argument is a byte offset from the body start, as on AArch64.
++//!
++//! Helper panics: generated code has no unwind tables and the helpers are
++//! `extern "C"`, so a panic in a helper (a bus implementation, or an interpreter
++//! bug the guest reaches) must not unwind through it — that aborts where the
++//! interpreter would simply panic. The helpers catch the panic, stash its
++//! payload, and return their trap status so the compiled code leaves at once;
++//! `run` re-raises the payload with `resume_unwind` as soon as the call returns.
++//! The panic the caller sees, and the machine state it leaves, are the
++//! interpreter's; a caller that catches it must not resume emulation on that
++//! state, exactly as after an interpreter panic. With `panic = "abort"` there
++//! is nothing to catch and the process aborts as before. (The AArch64 backend's
++//! helpers are upstream code and do not have this guard yet.)
 +#![allow(clippy::too_many_arguments)]
 +
 +use crate::block::BlockInsn;
@@ -223,9 +356,23 @@ index 0000000..e8b37e5
 +extern "C" {
 +    fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
 +    fn munmap(addr: *mut c_void, len: usize) -> c_int;
++    fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
 +}
 +
-+pub struct CodeCache { base: *mut u8, size: usize, used: usize }
++/// W^X: the mapping is never writable and executable at once. It starts RW;
++/// `write` flips the pages it filled to RX before publishing them, flipping
++/// the (single) partly-filled last page back to RW for the next append, and
++/// `reset` flips the whole used range back to RW. That is at most two
++/// `mprotect` calls per block compile and none per execution, so the hot path
++/// pays nothing. Compiling holds `&mut CodeCache` and execution needs
++/// `&mut Cpu`, so no thread runs code from a page while it is flipped.
++/// (The AArch64 backend still maps RWX on Linux, as upstream has it — macOS
++/// gets W^X from the JIT entitlement there. Aligning it is an upstream
++/// follow-up, not part of this backend.)
++pub struct CodeCache { base: *mut u8, size: usize, used: usize, rx_end: usize }
++const PAGE: usize = 4096;
++const PROT_RW: c_int = 1 | 2;
++const PROT_RX: c_int = 1 | 4;
 +// SAFETY: Moving the cache transfers ownership of its process-local mapping. Access to the
 +// mapping remains synchronized through the cache.
 +unsafe impl Send for CodeCache {}
@@ -244,21 +391,48 @@ index 0000000..e8b37e5
 +impl CodeCache {
 +    pub fn new(size: usize) -> Option<CodeCache> {
 +        // SAFETY: A null address lets the operating system select the mapping; failure is
-+        // checked before the pointer is stored. PROT_READ|WRITE|EXEC, PRIVATE|ANONYMOUS.
-+        let p = unsafe { mmap(std::ptr::null_mut(), size, 7, 0x0002 | 0x0020, -1, 0) };
++        // checked before the pointer is stored. PROT_READ|WRITE, PRIVATE|ANONYMOUS:
++        // no executable memory is asked for until code is published, so a host
++        // that refuses it simply leaves blocks interpreted (`write` is `None`).
++        let p = unsafe { mmap(std::ptr::null_mut(), size, PROT_RW, 0x0002 | 0x0020, -1, 0) };
 +        if p as isize == -1 || p.is_null() { return None; }
-+        Some(CodeCache { base: p as *mut u8, size, used: 0 })
++        Some(CodeCache { base: p as *mut u8, size, used: 0, rx_end: 0 })
 +    }
 +    pub fn remaining(&self) -> usize { self.size - self.used }
 +    pub fn used(&self) -> usize { self.used }
-+    pub fn reset(&mut self) { self.used = 0; }
++    pub fn reset(&mut self) {
++        if self.rx_end > 0 {
++            // SAFETY: [base, base+rx_end) is this mapping's published range.
++            if unsafe { mprotect(self.base as *mut c_void, self.rx_end, PROT_RW) } == 0 { self.rx_end = 0; }
++            // On failure rx_end stays, so `write` still knows those pages are
++            // RX and flips before writing; nothing may execute meanwhile (the
++            // caller discards every entry on reset/flush).
++        }
++        self.used = 0;
++    }
 +    fn write(&mut self, code: &[u8]) -> Option<u32> {
 +        if self.used + code.len() > self.size { return None; }
 +        let off = self.used;
-+        // SAFETY: bounds checked above; x86-64 icache is coherent with data writes, and
-+        // nothing runs code from the range while it is written (exclusive borrow).
++        let start_page = off & !(PAGE - 1);
++        let end_page = (off + code.len()).div_ceil(PAGE) * PAGE;
++        if start_page < self.rx_end {
++            // The append point's page is RX from the last publish: make it
++            // writable (it stops being executable until re-published below).
++            // SAFETY: start_page is a page of this mapping.
++            if unsafe { mprotect(self.base.add(start_page) as *mut c_void, PAGE, PROT_RW) } != 0 { return None; }
++        }
++        // SAFETY: bounds checked above and writable now; x86-64 icache is coherent
++        // with data writes, and nothing runs code from the range while it is
++        // written (exclusive borrow).
 +        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), self.base.add(off), code.len()); }
++        // SAFETY: [start_page, end_page) is inside this mapping.
++        if unsafe { mprotect(self.base.add(start_page) as *mut c_void, end_page - start_page, PROT_RX) } != 0 {
++            // Not published: `used` does not advance, and the next write
++            // re-flips and overwrites. The range stays RW (never RWX).
++            return None;
++        }
 +        self.used += code.len();
++        self.rx_end = self.rx_end.max(end_page);
 +        Some(off as u32)
 +    }
 +    /// Copy the executable address without retaining a reference to this cache.
@@ -273,13 +447,36 @@ index 0000000..e8b37e5
 +const H_WRITE8: u8 = 24; const H_WRITE16: u8 = 32; const H_WRITE32: u8 = 40;
 +const H_EXEC: u8 = 48; const H_RAISE_MEM: u8 = 56; const H_OVERFLOW: u8 = 64; const H_PIE: u8 = 72;
 +
++thread_local! {
++    /// A helper panic's payload, between the helper catching it and `run`
++    /// re-raising it. One compiled call runs on one thread and helpers do not
++    /// re-enter compiled code, so a single slot is enough.
++    static HELPER_PANIC: std::cell::RefCell<Option<Box<dyn std::any::Any + Send>>> =
++        const { std::cell::RefCell::new(None) };
++}
++
++/// Run a helper body, converting a panic into `on_panic` (the helper's trap
++/// status, so compiled code leaves immediately) and stashing the payload for
++/// `run` to re-raise. See the module header for the contract.
++fn guard<T>(f: impl FnOnce() -> T, on_panic: T) -> T {
++    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
++        Ok(v) => v,
++        Err(payload) => {
++            HELPER_PANIC.with(|slot| *slot.borrow_mut() = Some(payload));
++            on_panic
++        }
++    }
++}
++
 +macro_rules! read_helper {
 +    ($name:ident, $f:ident) => {
 +        extern "C" fn $name<B: Bus>(bus: *mut B, addr: u32, pc: u32) -> u64 {
-+            // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
-+            let bus = unsafe { &mut *bus };
-+            bus.note_pc(pc);
-+            match bus.$f(addr) { Ok(v) => v as u64 | (bus.block_break() as u64) << 33, Err(_) => 1 << 32 }
++            guard(|| {
++                // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
++                let bus = unsafe { &mut *bus };
++                bus.note_pc(pc);
++                match bus.$f(addr) { Ok(v) => v as u64 | (bus.block_break() as u64) << 33, Err(_) => 1 << 32 }
++            }, 1 << 32)
 +        }
 +    };
 +}
@@ -289,10 +486,12 @@ index 0000000..e8b37e5
 +macro_rules! write_helper {
 +    ($name:ident, $f:ident, $t:ty) => {
 +        extern "C" fn $name<B: Bus>(bus: *mut B, addr: u32, v: u32, pc: u32) -> u32 {
-+            // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
-+            let bus = unsafe { &mut *bus };
-+            bus.note_pc(pc);
-+            match bus.$f(addr, v as $t) { Ok(()) => (bus.block_break() as u32) << 1, Err(_) => 1 }
++            guard(|| {
++                // SAFETY: Compiled blocks pass the exclusive bus pointer supplied to `run`.
++                let bus = unsafe { &mut *bus };
++                bus.note_pc(pc);
++                match bus.$f(addr, v as $t) { Ok(()) => (bus.block_break() as u32) << 1, Err(_) => 1 }
++            }, 1)
 +        }
 +    };
 +}
@@ -300,44 +499,54 @@ index 0000000..e8b37e5
 +write_helper!(h_write16, write16, u16);
 +write_helper!(h_write32, write32, u32);
 +extern "C" fn h_exec<B: Bus>(cpu: *mut Cpu, bus: *mut B, insn: *const BlockInsn, pc: u32) -> u32 {
-+    // SAFETY: exclusive pointers from `run`; instruction copied before borrowing Cpu.
-+    let i = unsafe { *insn };
-+    let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
-+    cpu.pc = pc;
-+    bus.note_pc(pc);
-+    match exec_insn(cpu, bus, &i.insn) { Ok(()) => (bus.block_break() as u32) << 1, Err(t) => { cpu.jit_trap = Some(t); 1 } }
++    guard(|| {
++        // SAFETY: exclusive pointers from `run`; instruction copied before borrowing Cpu.
++        let i = unsafe { *insn };
++        let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
++        cpu.pc = pc;
++        bus.note_pc(pc);
++        match exec_insn(cpu, bus, &i.insn) { Ok(()) => (bus.block_break() as u32) << 1, Err(t) => { cpu.jit_trap = Some(t); 1 } }
++    }, 1)
 +}
 +extern "C" fn h_pie<B: Bus>(cpu: *mut Cpu, bus: *mut B, insn: *const BlockInsn, pc: u32) -> u32 {
-+    // SAFETY: as for h_exec.
-+    let i = unsafe { *insn };
-+    let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
-+    cpu.pc = pc;
-+    bus.note_pc(pc);
-+    match crate::pie::exec(cpu, bus, &i.insn) {
-+        Ok(()) => {
-+            let mut next = pc.wrapping_add(i.insn.len as u32);
-+            if next == cpu.lend && cpu.lcount != 0 {
-+                cpu.lcount = cpu.lcount.wrapping_sub(1);
-+                next = cpu.lbeg;
++    guard(|| {
++        // SAFETY: as for h_exec.
++        let i = unsafe { *insn };
++        let (cpu, bus) = unsafe { (&mut *cpu, &mut *bus) };
++        cpu.pc = pc;
++        bus.note_pc(pc);
++        match crate::pie::exec(cpu, bus, &i.insn) {
++            Ok(()) => {
++                let mut next = pc.wrapping_add(i.insn.len as u32);
++                if next == cpu.lend && cpu.lcount != 0 {
++                    cpu.lcount = cpu.lcount.wrapping_sub(1);
++                    next = cpu.lbeg;
++                }
++                cpu.pc = next;
++                (bus.block_break() as u32) << 1
 +            }
-+            cpu.pc = next;
-+            (bus.block_break() as u32) << 1
++            Err(t) => { cpu.jit_trap = Some(t); 1 }
 +        }
-+        Err(t) => { cpu.jit_trap = Some(t); 1 }
-+    }
++    }, 1)
 +}
 +extern "C" fn h_raise_mem(cpu: *mut Cpu, cause: u32, addr: u32, pc: u32) {
-+    // SAFETY: exclusive CPU pointer from `run`.
-+    let cpu = unsafe { &mut *cpu };
-+    cpu.pc = pc;
-+    let t = cpu.raise_mem(cause, addr);
-+    cpu.jit_trap = Some(t);
++    // The generated code leaves through its trap exit after this helper
++    // whatever it does, so the panic status needs no value.
++    guard(|| {
++        // SAFETY: exclusive CPU pointer from `run`.
++        let cpu = unsafe { &mut *cpu };
++        cpu.pc = pc;
++        let t = cpu.raise_mem(cause, addr);
++        cpu.jit_trap = Some(t);
++    }, ())
 +}
 +extern "C" fn h_overflow(cpu: *mut Cpu, max_ar: u32, pc: u32) -> u32 {
-+    // SAFETY: exclusive CPU pointer from `run`.
-+    let cpu = unsafe { &mut *cpu };
-+    cpu.pc = pc;
-+    match cpu.check_overflow(max_ar as u8) { Some(t) => { cpu.jit_trap = Some(t); 1 } None => 0 }
++    guard(|| {
++        // SAFETY: exclusive CPU pointer from `run`.
++        let cpu = unsafe { &mut *cpu };
++        cpu.pc = pc;
++        match cpu.check_overflow(max_ar as u8) { Some(t) => { cpu.jit_trap = Some(t); 1 } None => 0 }
++    }, 1)
 +}
 +
 +impl Helpers {
@@ -1052,12 +1261,50 @@ index 0000000..e8b37e5
 +    let f: extern "C" fn(*mut Cpu, *mut B, *const Helpers, u32, u32, *const TlbEntry, *mut u32) -> u32 =
 +        unsafe { std::mem::transmute(code) };
 +    let (tlb, pv) = match fm { Some(m) => (m.tlb, m.page_ver), None => (NO_FAST_MEM.as_ptr(), std::ptr::null_mut()) };
-+    f(cpu, bus, h, budget, entry, tlb, pv)
++    let r = f(cpu, bus, h, budget, entry, tlb, pv);
++    // A helper panic was caught at the generated-code boundary; re-raise it
++    // here, in ordinary Rust frames, as the interpreter would have.
++    if let Some(payload) = HELPER_PANIC.with(|slot| slot.borrow_mut().take()) {
++        std::panic::resume_unwind(payload);
++    }
++    r
 +}
 +#[allow(dead_code)] fn _uses(_: Trap) {}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// W^X publishing: a write flips its page RX, the next append flips it
++    /// back and re-publishes, and `reset` returns the range to RW so the
++    /// cache is reusable. The bytes stay readable (RX) throughout.
++    #[test]
++    fn code_pages_flip_between_writable_and_executable() {
++        let mut cc = CodeCache::new(1 << 20).expect("anonymous mapping");
++        assert_eq!(cc.rx_end, 0);
++        assert_eq!(cc.write(&[0xc3]), Some(0));
++        assert_eq!(cc.rx_end, PAGE);
++        // SAFETY: the published byte is in the live mapping and RX is readable.
++        assert_eq!(unsafe { *cc.base }, 0xc3);
++        assert_eq!(cc.write(&[0xc3, 0xc3]), Some(1));
++        assert_eq!(cc.rx_end, PAGE);
++        cc.reset();
++        assert_eq!((cc.used(), cc.rx_end), (0, 0));
++        assert_eq!(cc.write(&[0x90, 0xc3]), Some(0));
++        // SAFETY: as above.
++        assert_eq!(unsafe { std::slice::from_raw_parts(cc.base, 2) }, [0x90, 0xc3]);
++    }
++
++    /// The mmap-failure path: an impossible size is refused, not a panic, and
++    /// the caller (`BlockCache::ensure_code`) leaves blocks interpreted.
++    #[test]
++    fn impossible_code_cache_is_refused() {
++        assert!(CodeCache::new(usize::MAX).is_none());
++    }
++}
 diff --git a/xtensa-lx7/tests/jit_diff.rs b/xtensa-lx7/tests/jit_diff.rs
 new file mode 100644
-index 0000000..5b07ce2
+index 00000000..5b07ce2b
 --- /dev/null
 +++ b/xtensa-lx7/tests/jit_diff.rs
 @@ -0,0 +1,292 @@
@@ -1354,7 +1601,7 @@ index 0000000..5b07ce2
 +    }
 +}
 diff --git a/xtensa-lx7/tests/jit_divide.rs b/xtensa-lx7/tests/jit_divide.rs
-index fd60280..69434ae 100644
+index fd602803..69434ae8 100644
 --- a/xtensa-lx7/tests/jit_divide.rs
 +++ b/xtensa-lx7/tests/jit_divide.rs
 @@ -1,6 +1,6 @@
@@ -1366,7 +1613,7 @@ index fd60280..69434ae 100644
  use xtensa_lx7::block::run_block;
  use xtensa_lx7::state::exc;
 diff --git a/xtensa-lx7/tests/jit_memory.rs b/xtensa-lx7/tests/jit_memory.rs
-index e49cfe9..1cda5f0 100644
+index e49cfe98..1cda5f09 100644
 --- a/xtensa-lx7/tests/jit_memory.rs
 +++ b/xtensa-lx7/tests/jit_memory.rs
 @@ -1,5 +1,5 @@
@@ -1377,7 +1624,7 @@ index e49cfe9..1cda5f0 100644
  use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
  use xtensa_lx7::block::run_block;
 diff --git a/xtensa-lx7/tests/jit_retw.rs b/xtensa-lx7/tests/jit_retw.rs
-index 3b31284..6ba28e1 100644
+index 3b312844..6ba28e1a 100644
 --- a/xtensa-lx7/tests/jit_retw.rs
 +++ b/xtensa-lx7/tests/jit_retw.rs
 @@ -1,5 +1,5 @@
