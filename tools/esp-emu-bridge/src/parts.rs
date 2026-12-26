@@ -36,11 +36,17 @@ const MAX_SDIO_BLOCK_SIZE: u16 = 2048;
 const MAX_SDIO_TRANSFER_BYTES: u32 = 1 << 20;
 static CORRELATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Byte-level adapter: one claimed I2C address of one part.
+/// Byte-level adapter: one I2C address on one upstream bus.
+/// The answering part is resolved at the address phase
+/// through the router (direct claim, or behind an open
+/// switch channel), so a device behind a closed channel
+/// NACKs as on a real bus and never sees the transaction.
 pub struct PartI2cDevice {
     router: SharedRouter,
-    part: usize,
     addr: u32,
+    /// Upstream bus (scl, sda) chip pads.
+    upstream: (u32, u32),
+    part: Option<usize>,
     write: Vec<u8>,
     read_buf: VecDeque<u8>,
     read_started: bool,
@@ -48,11 +54,12 @@ pub struct PartI2cDevice {
 }
 
 impl PartI2cDevice {
-    pub fn new(router: SharedRouter, part: usize, addr: u32) -> Self {
+    pub fn new(router: SharedRouter, addr: u32, upstream: (u32, u32)) -> Self {
         PartI2cDevice {
             router,
-            part,
             addr,
+            upstream,
+            part: None,
             write: Vec::new(),
             read_buf: VecDeque::new(),
             read_started: false,
@@ -76,9 +83,11 @@ impl PartI2cDevice {
             })),
         };
         let mut router = self.router.lock_poison();
-        let part = router.parts.get_mut(self.part)?;
-        match part.on_bus(&req) {
-            Ok(reply) => Some(reply),
+        // on_bus_routed polls the part right after, so an
+        // I2cSwitchState lands before this reply returns and
+        // the next transaction routes by it.
+        match router.on_bus_routed(self.part?, &req, true) {
+            Ok(reply) => reply,
             Err(e) => {
                 eprintln!("[bridge] parts-host bus error: {e}");
                 None
@@ -94,8 +103,15 @@ impl esp_periph::i2c::I2cDevice for PartI2cDevice {
             self.read_buf.clear();
             self.read_started = false;
             self.dispatched_write = false;
+            self.part = None;
         }
-        true
+        if self.part.is_none() {
+            self.part = self
+                .router
+                .lock_poison()
+                .i2c_route(self.addr, self.upstream);
+        }
+        self.part.is_some()
     }
     fn write(&mut self, b: u8) -> bool {
         if self.write.len() >= MAX_I2C_WRITE_BYTES {
@@ -136,28 +152,21 @@ impl esp_periph::i2c::I2cDevice for PartI2cDevice {
         self.read_buf.clear();
         self.read_started = false;
         self.dispatched_write = false;
+        self.part = None;
     }
 }
 
-/// I2C devices for every I2C claim on the board, attached on
-/// both esp32sim buses (bus index is what the peripheral sees;
-/// pads named in the claim are the board's wiring fact).
+/// I2C devices for every address reachable from a chip bus
+/// (directly or behind switches), attached on both esp32sim
+/// buses (bus index is what the peripheral sees; the claim
+/// pads are the board's wiring fact and select the upstream
+/// the router resolves against — esp32sim does not report
+/// which pads a controller routed, so the same address on
+/// two different pad pairs still conflates, as before).
 pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> {
     let mut out: Vec<(u8, u8, Box<dyn esp_periph::i2c::I2cDevice>)> = Vec::new();
-    let claims: Vec<(usize, u32)> = {
-        let r = router.lock_poison();
-        r.parts
-            .iter()
-            .enumerate()
-            .flat_map(|(i, p)| {
-                p.claims.iter().filter_map(move |c| match &c.what {
-                    Some(claim::What::I2c(i2c)) => Some((i, i2c.addr)),
-                    _ => None,
-                })
-            })
-            .collect()
-    };
-    for (part, addr) in claims {
+    let upstreams = router.lock_poison().i2c_upstreams();
+    for (addr, scl, sda) in upstreams {
         let Ok(addr8) = u8::try_from(addr) else {
             continue;
         };
@@ -165,7 +174,7 @@ pub fn i2c_devices(router: &SharedRouter) -> Vec<(u8, u8, Box<dyn esp_periph::i2
             out.push((
                 bus,
                 addr8,
-                Box::new(PartI2cDevice::new(router.clone(), part, addr)),
+                Box::new(PartI2cDevice::new(router.clone(), addr, (scl, sda))),
             ));
         }
     }
@@ -247,9 +256,8 @@ impl PartSdioDevice {
             op: Some(bus_request::Op::Sdio(transfer)),
         };
         let mut router = self.router.lock_poison();
-        let part = router.parts.get_mut(self.part)?;
-        match part.on_bus(&req) {
-            Ok(reply) => Some(reply),
+        match router.on_bus_routed(self.part, &req, true) {
+            Ok(reply) => reply,
             Err(e) => {
                 eprintln!("[bridge] SDIO part failed answering transfer: {e}");
                 None
@@ -670,6 +678,7 @@ pub mod channels {
     /// `None` = nobody claimed a selected pad (undriven MISO);
     /// `Err` = several claimed pads selected at once, which
     /// PART_ABI.md also answers as an undriven bus.
+    #[cfg(test)]
     pub fn spi_route(cs_mask: u64, claims: &[(usize, u32)]) -> Result<Option<usize>, Vec<usize>> {
         let hit: Vec<usize> = claims
             .iter()
@@ -908,7 +917,10 @@ pub mod channels {
         }
 
         pub fn uses_uart_pins(&self) -> bool {
-            self.router.lock_poison().has_uart_claims()
+            let r = self.router.lock_poison();
+            // A pads wire needs the TX callback for UART
+            // loopback even with no part on either pad.
+            r.has_uart_claims() || !r.pad_wires.is_empty()
         }
 
         pub fn uses_spi_pins(&self) -> bool {
@@ -919,45 +931,81 @@ pub mod channels {
             ((cycle as u128 * 1_000_000_000) / self.cpu_hz.max(1) as u128) as u64
         }
 
-        /// Chip transmitted a byte: hand it to the part claiming
-        /// that TX pad as UartTx (<=128-byte pieces; byte-at-a-
-        /// time here, which the ABI allows — a frame may arrive
-        /// in pieces), then poll that part so its answer queues
-        /// for uart_rx at once.
+        /// Chip transmitted a byte: hand it to every part on
+        /// that TX pad as UartTx (shared line: each node; byte
+        /// at a time, which the ABI allows), then poll each so
+        /// its answer queues for uart_rx at once. A `pads`
+        /// wire joining the TX pad to another pad queues the
+        /// byte into that pad's receiver (UART loopback).
         pub fn uart_tx(&self, cycle: u64, route: esp_soc::uart::UartRoute, byte: u8) {
             let now_ns = self.cycle_ns(cycle);
-            let r = self.router.lock_poison();
-            let Some(idx) = (0..64u32).find_map(|pin| {
-                (route.tx_pins & (1u64 << pin) != 0)
-                    .then(|| r.uart_part(pin))
-                    .flatten()
-            }) else {
-                return; // nobody claimed this pad: reaches no device
+            let (idxs, pad_targets) = {
+                let r = self.router.lock_poison();
+                let mut idxs: Vec<usize> = Vec::new();
+                for pin in 0..64u32 {
+                    if route.tx_pins & (1u64 << pin) != 0 {
+                        for idx in r.uart_parts_on_tx(pin) {
+                            if !idxs.contains(&idx) {
+                                idxs.push(idx);
+                            }
+                        }
+                    }
+                }
+                let mut targets: Vec<u32> = Vec::new();
+                for group in r.pad_groups() {
+                    if group.iter().any(|pin| route.tx_pins & (1u64 << pin) != 0) {
+                        for pin in group {
+                            if route.tx_pins & (1u64 << pin) == 0 && !targets.contains(&pin) {
+                                targets.push(pin);
+                            }
+                        }
+                    }
+                }
+                (idxs, targets)
             };
             if let Some(baud) = route.baud {
-                self.inner.lock_poison().uart_baud.insert(idx, baud);
+                let mut inner = self.inner.lock_poison();
+                for idx in &idxs {
+                    inner.uart_baud.insert(*idx, baud);
+                }
+                for pin in &pad_targets {
+                    if let Ok(pin8) = u8::try_from(*pin) {
+                        push_uart_rx(&mut inner.uart_rx, pin8, baud, &[byte]);
+                    }
+                }
+            } else if !pad_targets.is_empty() {
+                self.log_once(
+                    "pads-uart-no-baud",
+                    "pads wire: UART byte dropped, baud unknown".into(),
+                );
             }
-            let part_name = r.parts[idx].board_name.clone();
-            drop(r);
+            if idxs.is_empty() {
+                return;
+            }
             self.log_once(
                 "uart-tx-routed",
                 format!(
-                    "UART{} TX routed to part {part_name} (baud {:?})",
-                    route.port, route.baud
+                    "UART{} TX routed to {} part(s) (baud {:?})",
+                    route.port,
+                    idxs.len(),
+                    route.baud
                 ),
             );
-            let mut r = self.router.lock_poison();
-            r.parts[idx].on_message(&EmulatorMessage {
-                sim_time_ns: now_ns,
-                payload: Some(emulator_message::Payload::UartTx(UartTx {
-                    port: route.port as u32,
-                    data: vec![byte],
-                })),
-            });
-            let msgs = r.parts[idx].poll(now_ns);
-            drop(r);
-            for msg in msgs {
-                self.queue_poll_message(idx, msg);
+            for idx in idxs {
+                let msgs = {
+                    let mut r = self.router.lock_poison();
+                    r.parts[idx].on_message(&EmulatorMessage {
+                        sim_time_ns: now_ns,
+                        payload: Some(emulator_message::Payload::UartTx(UartTx {
+                            port: route.port as u32,
+                            data: vec![byte],
+                        })),
+                    });
+                    r.parts[idx].poll(now_ns)
+                };
+                for msg in msgs {
+                    self.queue_poll_message(idx, msg);
+                }
             }
         }
 
@@ -972,11 +1020,16 @@ pub mod channels {
         }
 
         /// A poll message from a part that the run loop does not
-        /// schedule itself (UartRx). Returns true when consumed.
+        /// schedule itself (UartRx, I2cSwitchState). Returns
+        /// true when consumed.
         pub fn queue_poll_message(&self, part: usize, msg: EmulatorMessage) -> bool {
             match msg.payload {
                 Some(emulator_message::Payload::UartRx(rx)) => {
                     self.queue_uart_rx(part, &rx.data);
+                    true
+                }
+                Some(emulator_message::Payload::I2cSwitchState(st)) => {
+                    self.router.lock_poison().apply_switch_state(part, st.open);
                     true
                 }
                 _ => false,
@@ -984,7 +1037,10 @@ pub mod channels {
         }
 
         pub fn queue_uart_rx(&self, part: usize, data: &[u8]) {
-            let claim = self.router.lock_poison().uart_claim(part);
+            let (claim, hearers) = {
+                let r = self.router.lock_poison();
+                (r.uart_claim(part), r.uart_hearers(part))
+            };
             let Some((_, rx_pin)) = claim else {
                 self.log_once(
                     "uart-rx-unclaimed",
@@ -992,6 +1048,33 @@ pub mod channels {
                 );
                 return;
             };
+            // Other consumers that hear this line get the bytes
+            // as UartTx (<=128-byte pieces), whether or not the
+            // chip side takes them (proto UartRx). Their poll
+            // answers are captured pending for the run loop.
+            if !hearers.is_empty() {
+                let mut r = self.router.lock_poison();
+                for hearer in hearers {
+                    for chunk in data.chunks(128) {
+                        r.deliver(
+                            hearer,
+                            EmulatorMessage {
+                                sim_time_ns: 0,
+                                payload: Some(emulator_message::Payload::UartTx(UartTx {
+                                    // The port the hearer's line is
+                                    // on is not tracked per hearer;
+                                    // the field is for logs (proto).
+                                    port: 0,
+                                    data: chunk.to_vec(),
+                                })),
+                            },
+                        );
+                    }
+                }
+            }
+            if rx_pin >= esp_parts_host::MAX_GPIO_PIN {
+                return; // a line between parts: chip hears nothing
+            }
             let baud = self.inner.lock_poison().uart_baud.get(&part).copied();
             let Some(baud) = baud else {
                 // No TX seen on this line yet, so the firmware's
@@ -1005,8 +1088,6 @@ pub mod channels {
             };
             let dropped = {
                 let mut inner = self.inner.lock_poison();
-                // Claim pads are load-validated <64; checked
-                // narrowing at the u8 boundary regardless.
                 match u8::try_from(rx_pin) {
                     Ok(pin) => push_uart_rx(&mut inner.uart_rx, pin, baud, data),
                     Err(_) => data.len(),
@@ -1016,15 +1097,18 @@ pub mod channels {
                 self.log_once(
                     "uart-rx-backlog",
                     format!(
-                        "UartRx backlog over {MAX_UART_RX_BYTES} bytes: excess dropped                          (firmware is not reading; further drops not logged)"
+                        "UartRx backlog over {MAX_UART_RX_BYTES} bytes: excess dropped (further drops not logged)"
                     ),
                 );
             }
         }
 
         /// One GP-SPI transfer with pin routes (S3). CS semantics
-        /// from the selected-CS mask; replies pad/truncate to
-        /// rx_len with 0xFF, ack=false is an undriven MISO.
+        /// from the selected-CS mask: several distinct claimed
+        /// selects at once, or none, is an undriven bus; one
+        /// select runs its chain (proto SpiClaim) in the router.
+        /// Replies pad/truncate to rx_len with 0xFF; ack=false
+        /// is an undriven MISO.
         pub fn spi_transfer_pins(
             &self,
             host: u8,
@@ -1032,60 +1116,49 @@ pub mod channels {
             tx: &[u8],
             rx_len: usize,
         ) -> Vec<u8> {
-            // rx_len is guest-programmed; cap the reply alloc
-            // (audit medium 20, same cap as main's fallback).
             let rx_len = rx_len.min(crate::MAX_SPI_RX_BYTES);
             let undriven = vec![0xFF; rx_len];
-            let r = self.router.lock_poison();
-            let claims: Vec<(usize, u32)> = r
-                .parts
-                .iter()
-                .enumerate()
-                .flat_map(|(i, p)| {
-                    p.claims.iter().filter_map(move |c| match &c.what {
-                        Some(claim::What::Spi(s)) => s.cs_pin.map(|cs| (i, cs)),
-                        _ => None,
-                    })
-                })
-                .collect();
-            let idx = match spi_route(pins.cs, &claims) {
-                Ok(Some(idx)) => idx,
-                Ok(None) => return undriven,
-                Err(hit) => {
+            let mut r = self.router.lock_poison();
+            let mut selected: Vec<u32> = Vec::new();
+            for part in &r.parts {
+                for claim in &part.claims {
+                    if let Some(claim::What::Spi(spi)) = &claim.what {
+                        if let Some(cs) = spi.cs_pin {
+                            if cs < 64 && pins.cs & (1u64 << cs) != 0 && !selected.contains(&cs) {
+                                selected.push(cs);
+                            }
+                        }
+                    }
+                }
+            }
+            let cs = match selected.len() {
+                0 => return undriven,
+                1 => selected[0],
+                n => {
                     drop(r);
                     self.log_once(
                         "spi-multi-cs",
                         format!(
-                            "SPI transfer selects {} claimed chip selects at once; answered undriven",
-                            hit.len()
+                            "SPI transfer selects {n} claimed chip selects at once; answered undriven"
                         ),
                     );
                     return undriven;
                 }
             };
-            let req = BusRequest {
-                correlation_id: CORRELATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
-                op: Some(bus_request::Op::Spi(SpiTransfer {
-                    bus: host as u32,
-                    // esp32sim's SpiPins carries pads, not the CS
-                    // slot or pin levels; the claim already routed
-                    // the transfer, and parts that need D/C read
-                    // it from on_pins. Recorded honestly as 0.
-                    cs_slot: 0,
-                    tx: tx.to_vec(),
-                    rx_len: rx_len as u32,
-                    pin_levels: 0,
-                    ..Default::default()
-                })),
+            let template = SpiTransfer {
+                bus: host as u32,
+                // esp32sim's SpiPins carries pads, not the CS
+                // slot or pin levels; the claim already routed
+                // the transfer, and parts that need D/C read
+                // it from on_pins. Recorded honestly as 0.
+                cs_slot: 0,
+                tx: tx.to_vec(),
+                rx_len: rx_len as u32,
+                pin_levels: 0,
+                ..Default::default()
             };
-            let part_name = r.parts[idx].board_name.clone();
-            drop(r);
-            self.log_once(
-                "spi-routed",
-                format!("SPI{host} transfer routed to part {part_name} by chip select"),
-            );
-            let mut r = self.router.lock_poison();
-            match r.parts[idx].on_bus_expect(&req, rx_len > 0) {
+            let correlation = CORRELATION.fetch_add(64, std::sync::atomic::Ordering::SeqCst);
+            match r.spi_transfer(cs, template, correlation) {
                 Ok(Some(reply)) if reply.ack => {
                     let mut data = reply.data;
                     data.resize(rx_len, 0xFF);
@@ -1431,7 +1504,7 @@ pub mod channels {
             assert!(sdio.xfer.as_ref().unwrap().total <= MAX_SDIO_TRANSFER_BYTES);
 
             // I2C write assembly NACKs past the cap.
-            let mut dev = PartI2cDevice::new(router, 0, 0x5d);
+            let mut dev = PartI2cDevice::new(router, 0x5d, (8, 7));
             for _ in 0..MAX_I2C_WRITE_BYTES {
                 assert!(<PartI2cDevice as esp_periph::i2c::I2cDevice>::write(
                     &mut dev, 0
@@ -1439,6 +1512,37 @@ pub mod channels {
             }
             assert!(!<PartI2cDevice as esp_periph::i2c::I2cDevice>::write(
                 &mut dev, 0
+            ));
+        }
+
+        #[test]
+        fn pads_wire_loops_uart_back_and_i2c_nacks_unrouted() {
+            // part-links board: UART1 TX GPIO17 joined to RX
+            // GPIO16 by a pads wire, no part on either pad.
+            let router: SharedRouter = Arc::new(Mutex::new(Router::default()));
+            router
+                .lock_poison()
+                .set_wires(Vec::new(), vec![(17, 16)])
+                .unwrap();
+            let board = PartBoard::new(router.clone(), 240_000_000);
+            assert!(board.uses_uart_pins(), "pads wire needs the TX callback");
+            board.uart_tx(
+                0,
+                esp_soc::uart::UartRoute::new(1, 1 << 17, Some(16), Some(115200)),
+                b'x',
+            );
+            let rx = board.uart_rx();
+            assert_eq!(rx.len(), 1);
+            assert_eq!(
+                (rx[0].pin, rx[0].baud, &rx[0].data[..]),
+                (16, 115200, &b"x"[..])
+            );
+            // An address nobody routes to NACKs at start (a
+            // device behind a closed switch channel likewise,
+            // resolved in the router).
+            let mut dev = PartI2cDevice::new(router, 0x44, (6, 5));
+            assert!(!<PartI2cDevice as esp_periph::i2c::I2cDevice>::start(
+                &mut dev, false
             ));
         }
 

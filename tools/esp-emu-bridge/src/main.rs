@@ -832,7 +832,7 @@ struct PartRuntime {
     time_waiting_sent: std::collections::HashSet<usize>,
     /// TwaiRx frames waiting for their start-of-frame:
     /// (due ns, part index, message).
-    twai_rx: Vec<(u64, usize, esp_parts_host::proto::TwaiRx)>,
+    twai_rx: Vec<(u64, usize, esp_parts_host::proto::TwaiRx, bool)>,
     /// Last TwaiBus sent per (part, claim rx_pin), sent on change.
     twai_bus_sent: std::collections::HashMap<(usize, u32), esp_parts_host::proto::TwaiBus>,
     /// A TWAI claim is unresolved or its controller off the
@@ -913,11 +913,25 @@ impl PartRuntime {
             }
             r.poll_all(now_ns)
         };
+        // Worklist: forwarding a net drive polls the recipients,
+        // whose answers are captured pending and processed in
+        // this same pass, bounded so parts answering each other
+        // cannot loop the run loop forever.
+        let mut msgs: std::collections::VecDeque<_> = msgs.into();
+        let mut processed = 0usize;
         let cpu_hz: u64 = match cfg.chip {
             Chip::Esp32s3 => 240_000_000,
             Chip::Esp32p4 => 360_000_000,
         };
-        for (name, msg) in msgs {
+        while let Some((name, msg)) = msgs.pop_front() {
+            processed += 1;
+            if processed > 16_384 {
+                self.log_once(
+                    "poll-cascade-cap",
+                    "part message cascade over 16384 in one pass; rest dropped".into(),
+                );
+                break;
+            }
             use esp_parts_host::proto::emulator_message::Payload;
             let idx = {
                 let r = router.lock_poison();
@@ -925,24 +939,56 @@ impl PartRuntime {
             };
             let Some(idx) = idx else { continue };
             let due = clamp_due(now_ns, msg.sim_time_ns);
+            // The whole message, for net forwarding inside arms
+            // that move the payload out.
+            let net_msg = match &msg.payload {
+                Some(Payload::GpioDrive(_))
+                | Some(Payload::PulseDrive(_))
+                | Some(Payload::AnalogDrive(_))
+                | Some(Payload::AnalogWave(_))
+                | Some(Payload::PwmDrive(_)) => Some(msg.clone()),
+                _ => None,
+            };
             match msg.payload {
                 Some(Payload::GpioDrive(d)) => {
-                    // Claim-checked like analog/EN/time (audit
-                    // medium 20): only drive_pins pads, and the
-                    // pad narrows checked, never truncates.
-                    if !router.lock_poison().gpio_claimed(idx, d.pin) {
+                    if d.pin >= esp_parts_host::MAX_GPIO_PIN {
+                        // A net only parts are on: no claim, the
+                        // chip never sees it (proto GpioDrive).
+                        if !router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap())
+                        {
+                            self.log_once(
+                                "gpio-net-unwired",
+                                format!("GpioDrive on net {} from part {name} with no net wire joining it dropped", d.pin),
+                            );
+                        }
+                    } else if !router.lock_poison().gpio_claimed(idx, d.pin) {
+                        // Claim-checked like analog/EN/time
+                        // (audit medium 20): only drive_pins pads.
                         self.log_once(
                             "gpio-unclaimed",
                             format!("GpioDrive on GPIO{} from part {name} without that pad in GpioClaim.drive_pins dropped", d.pin),
                         );
-                    } else if self.admit(
-                        self.edges.len(),
-                        MAX_EDGES,
-                        "edges-full",
-                        "GPIO edge",
-                        &name,
-                    ) {
-                        self.edges.push((due, d.pin as u8, d.level));
+                    } else {
+                        // Shared pad: the chip reads the AND of
+                        // every holder; net members hear the AND
+                        // of the others (forward_net notes it).
+                        let and = {
+                            let mut r = router.lock_poison();
+                            r.forward_net(idx, &msg);
+                            r.note_gpio_drive(idx, d.pin, d.level);
+                            r.gpio_and(d.pin).unwrap_or(d.level)
+                        };
+                        if self.admit(
+                            self.edges.len(),
+                            MAX_EDGES,
+                            "edges-full",
+                            "GPIO edge",
+                            &name,
+                        ) {
+                            self.edges.push((due, d.pin as u8, and));
+                        }
                     }
                 }
                 Some(Payload::PulseDrive(p)) => {
@@ -950,12 +996,25 @@ impl PartRuntime {
                     // like due times, so a width run cannot
                     // schedule past the horizon or overflow.
                     let edges = 1 + p.widths_ns.len().min(512);
-                    if !router.lock_poison().gpio_claimed(idx, p.pin) {
+                    if p.pin >= esp_parts_host::MAX_GPIO_PIN {
+                        if !router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap())
+                        {
+                            self.log_once(
+                                "pulse-net-unwired",
+                                format!("PulseDrive on net {} from part {name} with no net wire joining it dropped", p.pin),
+                            );
+                        }
+                    } else if !router.lock_poison().gpio_claimed(idx, p.pin) {
                         self.log_once(
                             "gpio-unclaimed",
                             format!("PulseDrive on GPIO{} from part {name} without that pad in GpioClaim.drive_pins dropped", p.pin),
                         );
                     } else if self.edges.len() + edges <= MAX_EDGES {
+                        router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap());
                         let mut at = due;
                         let mut level = p.first_level;
                         self.edges.push((at, p.pin as u8, level));
@@ -974,7 +1033,16 @@ impl PartRuntime {
                     }
                 }
                 Some(Payload::AnalogDrive(a)) => {
-                    if router.lock_poison().analog_claimed(idx, a.pin) {
+                    if router.lock_poison().analog_claimed(idx, a.pin)
+                        && a.pin >= esp_parts_host::MAX_GPIO_PIN
+                    {
+                        router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap());
+                    } else if router.lock_poison().analog_claimed(idx, a.pin) {
+                        router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap());
                         if self.admit(
                             self.analog.len(),
                             MAX_ANALOG,
@@ -1012,6 +1080,10 @@ impl PartRuntime {
                             "analog-wave-refused",
                             format!("AnalogWave from part {name} refused whole ({} voltages, period {} ns)", w.millivolts.len(), w.period_ns),
                         );
+                    } else if w.pin >= esp_parts_host::MAX_GPIO_PIN {
+                        router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap());
                     } else if !w.millivolts.is_empty()
                         && self.admit(
                             self.analog.len(),
@@ -1021,6 +1093,9 @@ impl PartRuntime {
                             &name,
                         )
                     {
+                        router
+                            .lock_poison()
+                            .forward_net(idx, net_msg.as_ref().unwrap());
                         let samples: Vec<f32> = w
                             .millivolts
                             .iter()
@@ -1130,7 +1205,7 @@ impl PartRuntime {
                         "TwaiRx",
                         &name,
                     ) {
-                        self.twai_rx.push((due, idx, rx));
+                        self.twai_rx.push((due, idx, rx, false));
                     }
                 }
                 // SPI-master/USB/SDIO-host transfers are queued
@@ -1219,11 +1294,28 @@ impl PartRuntime {
                         );
                     }
                 }
+                Some(Payload::PwmDrive(_)) => {
+                    // Net-only, never the chip (proto PwmDrive);
+                    // forward_net names a drive on no net once.
+                    router
+                        .lock_poison()
+                        .forward_net(idx, net_msg.as_ref().unwrap());
+                }
+                Some(Payload::I2cSwitchState(st)) => {
+                    router.lock_poison().apply_switch_state(idx, st.open);
+                }
                 Some(other) => self.log_once(
                     "poll-unhandled",
                     format!("unhandled poll message from part {name} dropped: {other:?}"),
                 ),
                 None => {}
+            }
+            // Answers captured while forwarding/delivering.
+            let pending = router.lock_poison().take_pending();
+            for (pidx, pmsg) in pending {
+                if let Some(part) = router.lock_poison().parts.get(pidx) {
+                    msgs.push_back((part.board_name.clone(), pmsg));
+                }
             }
         }
     }
@@ -1249,6 +1341,42 @@ impl PartRuntime {
                 i += 1;
             }
             self.edges.drain(..i);
+            // `pads` wires: joined pads read as one at chunk
+            // granularity (UART bytes cross in parts.rs; edge
+            // timing across the wire is not modelled). A part
+            // holding any pad low, or firmware driving any low,
+            // reads low on all; firmware driving one high reads
+            // high on the undriven ones.
+            if let Some(router) = &state.parts {
+                let groups = router.lock_poison().pad_groups();
+                if !groups.is_empty() {
+                    use std::sync::atomic::Ordering;
+                    let enable = state.pin_enable.load(Ordering::SeqCst);
+                    let output = state.pin_output.load(Ordering::SeqCst);
+                    for group in groups {
+                        let part_low = group
+                            .iter()
+                            .any(|pin| self.last_gpio.get(&(*pin as u8)) == Some(&false));
+                        let fw_low = group
+                            .iter()
+                            .any(|pin| enable & (1u64 << pin) != 0 && output & (1u64 << pin) == 0);
+                        let fw_high = group
+                            .iter()
+                            .any(|pin| enable & (1u64 << pin) != 0 && output & (1u64 << pin) != 0);
+                        if part_low || fw_low {
+                            for pin in &group {
+                                m.bus.gpio_set_input(*pin as u8, false);
+                            }
+                        } else if fw_high {
+                            for pin in &group {
+                                if enable & (1u64 << pin) == 0 {
+                                    m.bus.gpio_set_input(*pin as u8, true);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             self.analog.sort_by_key(|a| a.0);
             let mut i = 0;
             while i < self.analog.len() && self.analog[i].0 <= now_ns {
@@ -1973,6 +2101,17 @@ impl PartRuntime {
         // Bus state to each claimant, on change.
         for (idx, claim, port) in &resolved {
             let Some(rx_pin) = claim.rx_pin else { continue };
+            if rx_pin >= esp_parts_host::MAX_GPIO_PIN {
+                // A bus only parts are on: no controller, no
+                // TwaiBus, said once (proto TwaiClaim).
+                self.log_once(
+                    "twai-net-only",
+                    format!(
+                        "TWAI bus on net {rx_pin} has no controller; nodes hear each other, no TwaiBus is sent"
+                    ),
+                );
+                continue;
+            }
             let bus = match port.and_then(|p| ports.iter().find(|s| s.port == p)) {
                 Some(s) => TwaiBus {
                     rx_pin,
@@ -2009,11 +2148,15 @@ impl PartRuntime {
                 });
             }
         }
-        // Completed transmissions to the claiming part.
+        // Completed transmissions to every node on the bus.
         for port in &ports {
             for (frame, acked) in m.bus.twai_tx_take(port.port) {
-                let Some((idx, claim, _)) = resolved.iter().find(|(_, _, p)| *p == Some(port.port))
-                else {
+                let nodes: Vec<(usize, TwaiClaim)> = resolved
+                    .iter()
+                    .filter(|(_, _, p)| *p == Some(port.port))
+                    .map(|(idx, claim, _)| (*idx, *claim))
+                    .collect();
+                if nodes.is_empty() {
                     self.log_once(
                         "twai-tx-unclaimed",
                         format!(
@@ -2022,32 +2165,26 @@ impl PartRuntime {
                         ),
                     );
                     continue;
-                };
-                eprintln!(
-                    "[bridge] TWAI{} TX id={:#x} ext={} rtr={} dlc={} data={:02x?} acked={} -> part {}",
-                    port.port,
-                    frame.id,
-                    frame.extended,
-                    frame.remote,
-                    frame.dlc,
-                    frame.data,
-                    acked,
-                    router.lock_poison().parts[*idx].board_name
-                );
-                router.lock_poison().parts[*idx].on_message(&EmulatorMessage {
-                    sim_time_ns: now_ns,
-                    payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
-                        frame: Some(parts::channels::can_frame_to_proto(&frame)),
-                        acked,
-                        rx_pin: claim.rx_pin.unwrap_or(0),
-                    })),
-                });
+                }
+                for (idx, claim) in nodes {
+                    router.lock_poison().deliver(
+                        idx,
+                        EmulatorMessage {
+                            sim_time_ns: now_ns,
+                            payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
+                                frame: Some(parts::channels::can_frame_to_proto(&frame)),
+                                acked,
+                                rx_pin: claim.rx_pin.unwrap_or(0),
+                            })),
+                        },
+                    );
+                }
             }
         }
         // Due received frames into their controllers.
-        self.twai_rx.sort_by_key(|(due, _, _)| *due);
+        self.twai_rx.sort_by_key(|(due, _, _, _)| *due);
         let mut waiting = Vec::new();
-        for (due, idx, rx) in std::mem::take(&mut self.twai_rx) {
+        for (due, idx, rx, mut peer_sent) in std::mem::take(&mut self.twai_rx) {
             let claim = router.lock_poison().twai_claim(idx, rx.rx_pin);
             let Some(claim) = claim else {
                 self.log_once(
@@ -2056,15 +2193,51 @@ impl PartRuntime {
                 );
                 continue;
             };
+            // Other nodes hear the frame at its start, whether
+            // or not a controller is on the bus (proto
+            // TwaiClaim); a destroyed frame is not sent.
+            if due <= now_ns && !peer_sent {
+                peer_sent = true;
+                if !rx.error {
+                    let nodes = router.lock_poison().twai_nodes(idx, &claim);
+                    if !nodes.is_empty() {
+                        let acked = {
+                            let r = router.lock_poison();
+                            r.twai_claims()
+                                .iter()
+                                .any(|(i, t)| nodes.contains(i) && !t.silent)
+                        };
+                        let mut r = router.lock_poison();
+                        for node in nodes {
+                            r.deliver(
+                                node,
+                                EmulatorMessage {
+                                    sim_time_ns: due,
+                                    payload: Some(emulator_message::Payload::TwaiTx(TwaiTx {
+                                        frame: rx.frame.clone(),
+                                        acked,
+                                        rx_pin: claim.rx_pin.unwrap_or(0),
+                                    })),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             let Some(port) = parts::channels::twai_route(&ports, &claim) else {
                 if due <= now_ns {
-                    self.log_once(
-                        "twai-rx-unresolved",
-                        "TwaiRx dropped: its claim resolves to no controller (pads unrouted)"
-                            .into(),
-                    );
+                    if claim
+                        .rx_pin
+                        .is_some_and(|pin| pin < esp_parts_host::MAX_GPIO_PIN)
+                    {
+                        self.log_once(
+                            "twai-rx-unresolved",
+                            "TwaiRx dropped: its claim resolves to no controller (pads unrouted)"
+                                .into(),
+                        );
+                    }
                 } else {
-                    waiting.push((due, idx, rx));
+                    waiting.push((due, idx, rx, peer_sent));
                 }
                 continue;
             };
@@ -2077,7 +2250,7 @@ impl PartRuntime {
                         "TwaiRx dropped: controller off the bus (reset mode or bus-off)".into(),
                     );
                 } else {
-                    waiting.push((due, idx, rx));
+                    waiting.push((due, idx, rx, peer_sent));
                 }
                 continue;
             }
@@ -2090,7 +2263,7 @@ impl PartRuntime {
                 _ => 0,
             };
             if due + wire_ns > now_ns {
-                waiting.push((due, idx, rx));
+                waiting.push((due, idx, rx, peer_sent));
                 continue;
             }
             if rx.error {
@@ -2122,9 +2295,13 @@ impl PartRuntime {
             }
         }
         self.twai_rx = waiting;
-        self.twai_fast_chunks = resolved.iter().any(|(_, _, port)| {
-            port.and_then(|p| ports.iter().find(|s| s.port == p))
-                .is_none_or(|s| !s.online)
+        self.twai_fast_chunks = resolved.iter().any(|(_, claim, port)| {
+            claim
+                .rx_pin
+                .is_some_and(|pin| pin < esp_parts_host::MAX_GPIO_PIN)
+                && port
+                    .and_then(|p| ports.iter().find(|s| s.port == p))
+                    .is_none_or(|s| !s.online)
         });
     }
 

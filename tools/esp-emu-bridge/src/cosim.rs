@@ -27,7 +27,7 @@
 //! when a token is set. Loopback without a token (the GUI
 //! default) is unchanged.
 //!
-//! Stubbed, honestly: no `LcdEvent` (field 52) — RGB pixels flow
+//! Stubbed, honestly: no `LcdEvent` (field 54) — RGB pixels flow
 //! over control-tcp `part display render` as before. `sim_time_ns`
 //! is not populated: the GUI's decoder does not read it and its
 //! field number is not in the freeze doc's extracted contract.
