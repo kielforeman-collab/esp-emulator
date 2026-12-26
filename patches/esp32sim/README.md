@@ -586,3 +586,16 @@ other than the bridge window (destination decode error event).
   24,797 -> 19,981, wall 1.70/1.71 s -> 1.78/1.79 s (HOT cost,
   AGC headroom is large). See
   `docs/core-speed-block-cache-report.md`.
+- `0027-rv32-jit-csr-fpu.patch` (2 files, +717/-8): RV32 x86-64 JIT
+  native CSR writes (mie/mtvec/mscratch/mepc/mtval, mintthresh guarded
+  on clic_std, fflags/frm/fcsr guarded on F + FS) and the F remainder
+  (flw/fsw via the inline TLB probe, sgnj/moves/min/max/compares as
+  integer logic, add/sub/mul/div/sqrt and conversions via SSE in RNE
+  with exactness guards into h_exec; FTZ on so subnormal results
+  flush and take the helper instead of a denormal assist). Profile
+  (HP, muse): mintthresh csrrw 5.83M of 15M h_exec calls, flw/fsw/
+  fsgnj the top F ops. HP alternating A/B, muse 30 guest s wall
+  24.60/19.38 s -> 21.58/18.09 s; AGC 30 guest s 1.724/1.751 s ->
+  1.679/1.700 s. New jit_csr_fpu differential (21x21 edge matrix,
+  whole-block runs) exact vs interpreter. See
+  `docs/core-speed-csr-fpu-report.md`.

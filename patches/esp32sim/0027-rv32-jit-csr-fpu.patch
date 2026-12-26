@@ -1,0 +1,798 @@
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 21675e01..7b78c4ff 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -19,7 +19,12 @@
+ //!   x86-64 backend — a hit is the plain-memory access itself, version bump and
+ //!   reservation break included — and call `h_load`/`h_store` on a miss, which make the
+ //!   interpreter's bus access, trap exactly, and let the bus publish the mapping
+-//!   (`Bus::note_plain_access`) for the next probe. Everything else calls `h_exec`
++//!   (`Bus::note_plain_access`) for the next probe. On x86-64, simple CSR writes
++//!   (the `mintthresh` lock/unlock pair dominates muse) and the common F instructions
++//!   are host code too, each guarding the exact cases it cannot reproduce (FS = Off,
++//!   NaN/inf/subnormal operands, a non-RNE rounding mode, a special result) into
++//!   `h_exec` before committing any state, so the helper re-executes those exactly.
++//!   Everything else calls `h_exec`
+ //!   (`exec::exec_insn`). The region ends
+ //!   after a helper as the loop would end it: on a trap, on `block_break`, after a hardware-loop
+ //!   instruction, and (checked in the compiled code) after a store that moved its block's code
+@@ -243,7 +248,7 @@ impl RBlock {
+         let succ = match last.op {
+             Op::Jal => Succ::To(last.imm as u32),
+             Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => Succ::Branch { op: last.op, rs1: last.rs1, rs2: last.rs2, taken: last.imm as u32, not: next },
+-            _ if kind(last.op) == Kind::Exec && ends_block(&last) => Succ::Gone,
++            _ if ends_block(&last) => Succ::Gone,
+             Op::Jalr => Succ::Gone,
+             _ => Succ::To(next),
+         };
+@@ -405,7 +410,7 @@ mod x64 {
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+             // `popcnt` is not in the x86-64 baseline: without it `cpop` takes the
+             // interpreter helper instead of emitting an instruction that would SIGILL.
+-            let (code, entries) = emit(r, &tables, std::is_x86_feature_detected!("popcnt"));
++            let (code, entries) = emit(r, &tables, std::is_x86_feature_detected!("popcnt"), std::is_x86_feature_detected!("sse4.1"));
+             let off = self.write(&code).ok_or(NoCode::Full)?;
+             self.tables.extend(tables);
+             Ok(entries.into_iter().map(|e| off + e as u32).collect())
+@@ -497,7 +502,7 @@ mod x64 {
+         e.b(&[0x4d, 0x8b, 0x5a, 8]);                // mov r11, [r10+base]
+     }
+ 
+-    fn emit(r: &Region, tables: &[Box<[Insn]>], popcnt: bool) -> (Vec<u8>, Vec<usize>) {
++    fn emit(r: &Region, tables: &[Box<[Insn]>], popcnt: bool, sse41: bool) -> (Vec<u8>, Vec<usize>) {
+         let mut e = E::new();
+         let epilogue = e.label();
+         let labels: Vec<Label> = r.blocks.iter().map(|_| e.label()).collect();
+@@ -523,7 +528,7 @@ mod x64 {
+         let mut exits: Vec<Exit> = Vec::new();
+         for (bi, b) in r.blocks.iter().enumerate() {
+             e.bind(labels[bi]);
+-            block(&mut e, r, b, &tables[bi], &labels, &mut exits, epilogue, popcnt);
++            block(&mut e, r, b, &tables[bi], &labels, &mut exits, epilogue, popcnt, sse41);
+         }
+         for x in exits {
+             e.bind(x.at);
+@@ -545,7 +550,7 @@ mod x64 {
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+-    fn block(e: &mut E, r: &Region, b: &RBlock, table: &[Insn], labels: &[Label], exits: &mut Vec<Exit>, epilogue: Label, popcnt: bool) {
++    fn block(e: &mut E, r: &Region, b: &RBlock, table: &[Insn], labels: &[Label], exits: &mut Vec<Exit>, epilogue: Label, popcnt: bool, sse41: bool) {
+         let mut p = Pending::default();
+         let mut pc = b.pc;
+         let n = b.insns.len();
+@@ -555,6 +560,27 @@ mod x64 {
+             let more = k + 1 < n;
+             if matches!(i.op, Op::Mulhsu | Op::OrcB) || (i.op == Op::Cpop && popcnt) {
+                 p.insns += 1; p.retired += 1; native(e, i, pc, next);
++            } else if csr_write_candidate(i) || fpu_candidate(i, sse41) {
++                // Host code with an exactness guard: a guard failure jumps to `slow`
++                // before any guest state is committed, and `h_exec` re-executes the
++                // instruction. Counters follow the load/store pattern: this
++                // instruction is in `p.insns`, its retirement is counted directly
++                // on the native path and by the helper on the slow path.
++                p.insns += 1;
++                let slow = e.label(); let done = e.label(); let after = e.label();
++                if csr_write_candidate(i) { csr_write_native(e, i, next, slow); } else { fpu_native(e, i, slow); }
++                add_counter(e, offset_of!(Cpu, retired_count), 1);
++                e.jmp(done);
++                e.bind(slow);
++                exec_fallback(e, table, k, pc, &p, exits, (more && i.op == Op::Fsw).then_some(b));
++                e.jmp(after);
++                e.bind(done);
++                if more && i.op == Op::Fsw {
++                    let stale = e.label();
++                    check_versions(e, b, stale);
++                    exits.push(Exit { at: stale, k: k32, pc, pend: p, set_pc: Some(next), status: Some(LEAVE) });
++                }
++                e.bind(after);
+             } else if csr_read(i).is_some() {
+                 // a no-write CSR read the backend answers itself (ets_delay_us polls PCCR_U):
+                 // counters include this instruction in insn/cycle, not yet in retired
+@@ -706,6 +732,402 @@ mod x64 {
+     }
+ 
+ 
++
++    fn fo(r: u8) -> u32 { offset_of!(Cpu, f) as u32 + 4 * r as u32 }
++    /// `h_exec` for one instruction, without flushing counters first: the caller
++    /// has this instruction in `p.insns` (flushed at the exit or block end) and
++    /// the helper counts its own retirement, as on the load/store slow paths.
++    /// Only used where the interpreter path reads no counters (simple CSR
++    /// writes, F instructions), so the unflushed pending counts are invisible.
++    #[allow(clippy::too_many_arguments)]
++    fn exec_fallback(e: &mut E, table: &[Insn], k: usize, pc: u32, p: &Pending, exits: &mut Vec<Exit>, stale: Option<&RBlock>) {
++        set_pc(e, pc);
++        helper_args(e);
++        e.b(&[0x48, 0xb9]); e.c.extend_from_slice(&(table.as_ptr().wrapping_add(k) as u64).to_le_bytes());
++        e.b(&[0x41, 0xb8]); e.i32(pc);
++        call_helper(e, H_EXEC);
++        status_from_eax(e);
++        e.b(&[0x85, 0xc0]);
++        let out = e.label(); e.jcc(CC_NE, out);
++        exits.push(Exit { at: out, k: k as u32, pc, pend: *p, set_pc: None, status: None });
++        if let Some(b) = stale {
++            let stale = e.label();
++            check_versions(e, b, stale);
++            exits.push(Exit { at: stale, k: k as u32, pc, pend: *p, set_pc: None, status: Some(LEAVE) });
++        }
++    }
++
++    /// A CSR write this backend answers from `Cpu` fields alone, mirroring
++    /// `Cpu::read_csr`/`write_csr` for exactly these numbers: plain fields
++    /// (mie/mtvec/mscratch/mtval, mepc masked), `mintthresh` (the CLIC lock
++    /// pair muse hammers; guarded on `clic_std`, else it is an unmodelled CSR),
++    /// and the FP CSRs (guarded on F present and FS not Off, else `h_exec`
++    /// carries the trap / unmodelled-CSR rules). CSR writes end the block, so
++    /// the interrupt test is re-run before the next instruction either way.
++    fn csr_write_candidate(i: &Insn) -> bool {
++        matches!(i.op, Op::Csrrw | Op::Csrrs | Op::Csrrc | Op::Csrrwi | Op::Csrrsi | Op::Csrrci)
++            && matches!(i.imm as u32, 0x001 | 0x002 | 0x003 | 0x304 | 0x305 | 0x340 | 0x341 | 0x343 | 0x347)
++    }
++    fn csr_write_native(e: &mut E, i: &Insn, next: u32, slow: Label) {
++        let n = i.imm as u32;
++        let fp = n < 4;
++        if n == 0x347 {
++            e.b(&[0x80, 0xbb]); e.i32(offset_of!(Cpu, clic_std) as u32); e.b(&[0x00]); // cmp byte [rbx+clic_std], 0
++            e.jcc(CC_E, slow);
++        }
++        if fp {
++            e.b(&[0xf7, 0x83]); e.i32(offset_of!(Cpu, misa) as u32); e.i32(1 << 5); // test [rbx+misa], F
++            e.jcc(CC_E, slow);
++            fs_guard(e, slow);
++        }
++        // ecx = source, eax = old value
++        if matches!(i.op, Op::Csrrwi | Op::Csrrsi | Op::Csrrci) { e.b(&[0xb9]); e.i32(i.rs1 as u32); } else { ld_ecx(e, i.rs1); }
++        let field = match n {
++            0x304 => offset_of!(Cpu, mie), 0x305 => offset_of!(Cpu, mtvec),
++            0x340 => offset_of!(Cpu, mscratch), 0x341 => offset_of!(Cpu, mepc),
++            0x343 => offset_of!(Cpu, mtval), 0x347 => offset_of!(Cpu, mintthresh),
++            _ => offset_of!(Cpu, fcsr),
++        } as u32;
++        if fp { e.b(&[0x8b, 0x93]); e.i32(field); e.b(&[0x89, 0xd0]); } // mov edx, [rbx+fcsr]; mov eax, edx
++        else { e.b(&[0x8b, 0x83]); e.i32(field); }                      // mov eax, [rbx+field]
++        match n {
++            0x001 => { e.b(&[0x83, 0xe0, 0x1f]); }                        // and eax, 0x1f
++            0x002 => { e.b(&[0xc1, 0xe8, 5, 0x83, 0xe0, 7]); }           // shr eax, 5; and eax, 7
++            _ => {}
++        }
++        let write = match i.op {
++            Op::Csrrw | Op::Csrrwi => true,
++            Op::Csrrs | Op::Csrrsi => { if i.rs1 != 0 { e.b(&[0x09, 0xc1]); } i.rs1 != 0 }  // or ecx, eax
++            _ => { if i.rs1 != 0 { e.b(&[0xf7, 0xd1, 0x21, 0xc1]); } i.rs1 != 0 }          // not ecx; and ecx, eax
++        };
++        if write {
++            match n {
++                0x341 => { e.b(&[0x83, 0xe1, 0xfe, 0x89, 0x8b]); e.i32(field); } // and ecx, !1; store
++                0x347 => { e.b(&[0x81, 0xe1]); e.i32(0xff); e.b(&[0x89, 0x8b]); e.i32(field); } // and ecx, 0xff; store
++                0x001 => { e.b(&[0x83, 0xe1, 0x1f, 0x81, 0xe2]); e.i32(!0x1f); e.b(&[0x09, 0xca, 0x89, 0x93]); e.i32(field); } // merge into edx, store edx
++                0x002 => { e.b(&[0x83, 0xe1, 7, 0xc1, 0xe1, 5, 0x83, 0xe2, 0x1f, 0x09, 0xca, 0x89, 0x93]); e.i32(field); }
++                0x003 => { e.b(&[0x81, 0xe1]); e.i32(0xff); e.b(&[0x89, 0x8b]); e.i32(field); }
++                _ => { e.b(&[0x89, 0x8b]); e.i32(field); }               // mov [rbx+field], ecx
++            }
++            if fp { set_fs_dirty(e); }
++        }
++        st_eax(e, i.rd);
++        set_pc(e, next);
++    }
++
++    /// Jump to `slow` when FS = Off (the helper traps exactly, EXT_ILL included).
++    fn fs_guard(e: &mut E, slow: Label) {
++        e.b(&[0xf7, 0x83]); e.i32(offset_of!(Cpu, mstatus) as u32); e.i32(3 << 13); // test [rbx+mstatus], FS
++        e.jcc(CC_E, slow);
++    }
++    fn set_fs_dirty(e: &mut E) {
++        e.b(&[0x81, 0x8b]); e.i32(offset_of!(Cpu, mstatus) as u32); e.i32(0x8000_6000); // or [rbx+mstatus], FS_DIRTY|SD
++    }
++    /// Accrue fflags in r8d (0 = none): fcsr |= r8d, FS dirty when any flag rose.
++    fn accrue_r8(e: &mut E) {
++        e.b(&[0x45, 0x85, 0xc0]);                       // test r8d, r8d
++        let none = e.label(); e.jcc(CC_E, none);
++        e.b(&[0x44, 0x09, 0x83]); e.i32(offset_of!(Cpu, fcsr) as u32); // or [rbx+fcsr], r8d
++        set_fs_dirty(e);
++        e.bind(none);
++    }
++
++    /// The F instructions compiled natively on x86-64. Arithmetic and conversions
++    /// only in RNE (static, or DYN with frm = RNE checked at run time) and only
++    /// for normal-or-zero operands with a normal-or-exact-zero result; every
++    /// other case is guarded into `h_exec` before committing, where softfloat
++    /// decides flags, NaN canonicalisation and subnormals exactly.
++    fn fpu_candidate(i: &Insn, sse41: bool) -> bool {
++        use Op::*;
++        match i.op {
++            Flw | Fsw | FsgnjS | FsgnjnS | FsgnjxS | FmvXW | FmvWX
++            | FminS | FmaxS | FeqS | FltS | FleS => true,
++            FaddS | FsubS | FmulS | FdivS | FsqrtS | FcvtSW | FcvtSWu => matches!(i.imm, 0 | 7),
++            FcvtWS | FcvtWuS => sse41 && matches!(i.imm, 0 | 7),
++            _ => false,
++        }
++    }
++    /// Guard: rm is RNE. Static RNE needs nothing; DYN checks frm at run time.
++    fn rm_guard(e: &mut E, i: &Insn, slow: Label) {
++        if i.imm == 7 {
++            e.b(&[0x8b, 0x83]); e.i32(offset_of!(Cpu, fcsr) as u32); // mov eax, [rbx+fcsr]
++            e.b(&[0xc1, 0xe8, 5, 0x83, 0xe0, 7]);                    // shr eax, 5; and eax, 7
++            e.jcc(CC_NE, slow);
++        }
++    }
++    /// Guard: the float bits in eax (or ecx when `ecx`) are zero or normal.
++    fn normal_guard(e: &mut E, ecx: bool, slow: Label) {
++        if ecx { e.b(&[0x89, 0xca]); } else { e.b(&[0x89, 0xc2]); }  // mov edx, ecx/eax
++        e.b(&[0x81, 0xe2]); e.i32(0x7fff_ffff);                      // and edx, !SIGN
++        e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);                      // cmp edx, INF
++        e.jcc(CC_AE, slow);                                          // inf/NaN
++        e.b(&[0x85, 0xd2]);                                          // test edx, edx
++        let ok = e.label(); e.jcc(CC_E, ok);                         // zero
++        e.b(&[0x81, 0xfa]); e.i32(0x0080_0000);                      // cmp edx, min normal
++        e.jcc(CC_B, slow);                                           // subnormal
++        e.bind(ok);
++    }
++    /// Run one SSE instruction with MXCSR = RNE, all exceptions masked, FTZ/DAZ
++    /// on, flags clear; the caller's MXCSR (control bits are callee-saved) is
++    /// restored and the raised flags are left in [rsp+STATUS]. FTZ matters:
++    /// muse's divides land subnormal constantly and a subnormal SSE result
++    /// costs a denormal assist (~50x a normal divide on the HP's i5-8250U);
++    /// flushed to zero with UE raised, the result guard sends it to `h_exec`
++    /// uncommitted, so softfloat still decides the exact subnormal. DAZ is
++    /// inert (subnormal operands are guarded out before this) and a true
++    /// exact zero raises no flag, so neither changes a committed result.
++    fn sse_op(e: &mut E, op: &[u8]) {
++        e.b(&[0x0f, 0xae, 0x1c, 0x24]);                              // stmxcsr [rsp]
++        e.b(&[0xc7, 0x44, 0x24, STATUS]); e.i32(0x9fc0);             // mov [rsp+STATUS], RNE|masks|FTZ|DAZ
++        e.b(&[0x0f, 0xae, 0x54, 0x24, STATUS]);                      // ldmxcsr [rsp+STATUS]
++        e.b(op);
++        e.b(&[0x0f, 0xae, 0x5c, 0x24, STATUS]);                      // stmxcsr [rsp+STATUS]
++        e.b(&[0x0f, 0xae, 0x14, 0x24]);                              // ldmxcsr [rsp]
++    }
++    /// After an SSE op whose result bits are in eax: fall through only for a
++    /// normal result (or exact zero) with no flag but possibly PE (inexact);
++    /// anything else goes to `slow` uncommitted. Accrues NX when PE rose.
++    fn sse_result(e: &mut E, slow: Label) {
++        e.b(&[0x89, 0xc2, 0x81, 0xe2]); e.i32(0x7fff_ffff);          // mov edx, eax; and edx, !SIGN
++        e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++        e.jcc(CC_AE, slow);                                          // inf/NaN result
++        e.b(&[0x81, 0xfa]); e.i32(0x0080_0000);
++        let normal = e.label(); e.jcc(CC_AE, normal);
++        e.b(&[0x85, 0xd2]);                                          // subnormal or zero?
++        e.jcc(CC_NE, slow);                                          // subnormal
++        e.b(&[0xf7, 0x44, 0x24, STATUS]); e.i32(0x3d);               // test [rsp+STATUS], IE|ZE|OE|UE|PE
++        e.jcc(CC_NE, slow);                                          // inexact zero: underflow rules are softfloat's
++        e.bind(normal);
++        e.b(&[0xf7, 0x44, 0x24, STATUS]); e.i32(0x1d);               // IE|ZE|OE|UE must not have risen
++        e.jcc(CC_NE, slow);
++        e.b(&[0xf7, 0x44, 0x24, STATUS]); e.i32(0x20);               // PE -> NX
++        let noflag = e.label(); e.jcc(CC_E, noflag);
++        e.b(&[0x81, 0x8b]); e.i32(offset_of!(Cpu, fcsr) as u32); e.i32(1); // or [rbx+fcsr], NX
++        e.bind(noflag);
++    }
++    /// Total-order key of the float bits in eax into edx / ecx into r9d:
++    /// unsigned compare of keys is float compare, with -0 below +0.
++    fn order_key_a(e: &mut E) {
++        e.b(&[0x89, 0xc2, 0xc1, 0xea, 31, 0xf7, 0xda]);              // mov edx, eax; shr edx, 31; neg edx
++        e.b(&[0x81, 0xca]); e.i32(0x8000_0000);                      // or edx, SIGN
++        e.b(&[0x31, 0xc2]);                                          // xor edx, eax
++    }
++    fn order_key_b(e: &mut E) {
++        e.b(&[0x41, 0x89, 0xc9, 0x41, 0xc1, 0xe9, 31, 0x41, 0xf7, 0xd9]); // mov r9d, ecx; shr/neg
++        e.b(&[0x41, 0x81, 0xc9]); e.i32(0x8000_0000);
++        e.b(&[0x41, 0x31, 0xc9]);                                    // xor r9d, ecx
++    }
++
++    fn fpu_native(e: &mut E, i: &Insn, slow: Label) {
++        use Op::*;
++        fs_guard(e, slow);
++        match i.op {
++            Flw => {
++                ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
++                probe(e, 4, slow);
++                e.b(&[0x41, 0x8b, 0x04, 0x03]);                      // mov eax, [r11+rax]
++                e.b(&[0x89, 0x83]); e.i32(fo(i.rd));                 // mov [rbx+f_rd], eax
++                set_fs_dirty(e);
++            }
++            Fsw => {
++                ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
++                e.b(&[0x44, 0x8b, 0x83]); e.i32(fo(i.rs2));          // mov r8d, f_rs2
++                probe(e, 4, slow);
++                e.b(&[0x66, 0x41, 0x83, 0x7a, offset_of!(TlbEntry, writable) as u8, 0]);
++                e.jcc(CC_E, slow);
++                e.b(&[0x89, 0xc8, 0x25]); e.i32(0xff);
++                e.b(&[0x83, 0xe8, 3]);
++                e.b(&[0x3d]); e.i32(256 - 3 - 4);
++                e.jcc(0x7, slow);                                    // ja: version-page edge
++                e.b(&[0x48, 0x8b, 0x54, 0x24, WATCH]);
++                e.b(&[0x48, 0x85, 0xd2]);
++                let watched = e.label(); e.jcc(CC_NE, watched);
++                let stored = e.label(); e.jmp(stored);
++                e.bind(watched);
++                e.b(&[0x89, 0xc8, 0x83, 0xe0, 0xfc, 0x83, 0xc8, 2]);
++                e.b(&[0x39, 0x02]);
++                e.jcc(CC_NE, stored);
++                e.b(&[0xc7, 0x02]); e.i32(1);
++                e.bind(stored);
++                e.b(&[0x89, 0xc8]); e.b(&[0x41, 0x2b, 0x02]);
++                e.b(&[0x45, 0x89, 0x04, 0x03]);                      // mov [r11+rax], r8d
++                e.b(&[0xc1, 0xe8, 8]);
++                e.b(&[0x41, 0x03, 0x42, offset_of!(TlbEntry, vbase) as u8]);
++                e.b(&[0x48, 0x8b, 0x54, 0x24, PV]);
++                e.b(&[0xff, 0x04, 0x82]);                            // inc dword [rdx+rax*4]
++            }
++            FsgnjS | FsgnjnS | FsgnjxS => {
++                e.b(&[0x8b, 0x83]); e.i32(fo(i.rs1));
++                e.b(&[0x8b, 0x8b]); e.i32(fo(i.rs2));
++                match i.op {
++                    FsgnjS => { e.b(&[0x25]); e.i32(0x7fff_ffff); e.b(&[0x81, 0xe1]); e.i32(0x8000_0000); e.b(&[0x09, 0xc8]); }
++                    FsgnjnS => { e.b(&[0x25]); e.i32(0x7fff_ffff); e.b(&[0xf7, 0xd1, 0x81, 0xe1]); e.i32(0x8000_0000); e.b(&[0x09, 0xc8]); }
++                    _ => { e.b(&[0x81, 0xe1]); e.i32(0x8000_0000); e.b(&[0x31, 0xc8]); }
++                }
++                e.b(&[0x89, 0x83]); e.i32(fo(i.rd));
++                set_fs_dirty(e);
++            }
++            FmvXW => { e.b(&[0x8b, 0x83]); e.i32(fo(i.rs1)); st_eax(e, i.rd); }
++            FmvWX => { ld_eax(e, i.rs1); e.b(&[0x89, 0x83]); e.i32(fo(i.rd)); set_fs_dirty(e); }
++            FminS | FmaxS | FeqS | FltS | FleS => {
++                e.b(&[0x8b, 0x83]); e.i32(fo(i.rs1));                // eax = a
++                e.b(&[0x8b, 0x8b]); e.i32(fo(i.rs2));                // ecx = b
++                e.b(&[0x45, 0x31, 0xc0]);                            // xor r8d, r8d (flags)
++                // NV: min/max/eq on a signaling NaN, lt/le on any NaN
++                let signaling_only = matches!(i.op, FminS | FmaxS | FeqS);
++                for (reg, test_op) in [(0u8, 0x83u8), (1u8, 0x8bu8)] {
++                    let _ = reg;
++                    if test_op == 0x83 { e.b(&[0x89, 0xc2]); } else { e.b(&[0x89, 0xca]); }
++                    e.b(&[0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    let not_nan = e.label(); e.jcc(0x6, not_nan);    // jbe: not NaN
++                    if signaling_only {
++                        if test_op == 0x83 { e.b(&[0xf7, 0xc0]); } else { e.b(&[0xf7, 0xc1]); }
++                        e.i32(0x0040_0000);                          // test a/b, quiet bit
++                        e.jcc(CC_NE, not_nan);
++                    }
++                    e.b(&[0x41, 0xb8]); e.i32(16);                   // mov r8d, NV
++                    e.bind(not_nan);
++                }
++                let done = e.label();
++                if matches!(i.op, FminS | FmaxS) {
++                    // NaN selection first: other operand, or canonical when both
++                    e.b(&[0x89, 0xc2, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    let a_ok = e.label(); e.jcc(0x6, a_ok);
++                    e.b(&[0x89, 0xca, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    let b_ok = e.label(); e.jcc(0x6, b_ok);
++                    e.b(&[0xb8]); e.i32(0x7fc0_0000);                // canonical NaN
++                    e.jmp(done);
++                    e.bind(b_ok);
++                    e.b(&[0x89, 0xc8]);                              // mov eax, ecx
++                    e.jmp(done);
++                    e.bind(a_ok);
++                    e.b(&[0x89, 0xca, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    e.jcc(0x7, done);                                // b NaN: result a (ja)
++                    order_key_a(e); order_key_b(e);
++                    e.b(&[0x44, 0x39, 0xca]);                        // cmp edx, r9d
++                    e.b(&[0x0f, if i.op == FminS { 0x43 } else { 0x46 }, 0xc1]); // cmovae/cmovbe eax, ecx
++                } else {
++                    // any NaN: false
++                    e.b(&[0x89, 0xc2, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    let nan = e.label(); e.jcc(0x7, nan);
++                    e.b(&[0x89, 0xca, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x7f80_0000);
++                    e.jcc(0x7, nan);
++                    if i.op == FeqS {
++                        e.b(&[0x39, 0xc8]);                          // cmp eax, ecx
++                        let eq = e.label(); e.jcc(CC_E, eq);
++                        e.b(&[0x89, 0xc2, 0x09, 0xca, 0x81, 0xe2]); e.i32(0x7fff_ffff); // edx = (a|b) & !SIGN
++                        e.b(&[0x85, 0xd2]);
++                        e.jcc(CC_E, eq);                             // both zero
++                        e.b(&[0x31, 0xc0]);
++                        e.jmp(done);
++                        e.bind(eq);
++                        e.b(&[0xb8]); e.i32(1);
++                        e.jmp(done);
++                    } else {
++                        e.b(&[0x89, 0xc2, 0x09, 0xca, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                        e.b(&[0x85, 0xd2]);
++                        let both_zero = e.label(); e.jcc(CC_E, both_zero);
++                        order_key_a(e); order_key_b(e);
++                        e.b(&[0x44, 0x39, 0xca]);                    // cmp edx, r9d
++                        e.b(&[0x0f, if i.op == FltS { 0x92 } else { 0x96 }, 0xc0, 0x0f, 0xb6, 0xc0]); // setb/setbe al; movzx
++                        e.jmp(done);
++                        e.bind(both_zero);
++                        e.b(&[0xb8]); e.i32(if i.op == FleS { 1 } else { 0 });
++                        e.jmp(done);
++                    }
++                    e.bind(nan);
++                    e.b(&[0x31, 0xc0]);
++                }
++                e.bind(done);
++                accrue_r8(e);
++                if matches!(i.op, FminS | FmaxS) {
++                    e.b(&[0x89, 0x83]); e.i32(fo(i.rd));
++                    set_fs_dirty(e);
++                } else {
++                    st_eax(e, i.rd);
++                }
++            }
++            FaddS | FsubS | FmulS | FdivS | FsqrtS => {
++                rm_guard(e, i, slow);
++                e.b(&[0x8b, 0x83]); e.i32(fo(i.rs1));
++                normal_guard(e, false, slow);
++                if i.op != FsqrtS {
++                    e.b(&[0x8b, 0x8b]); e.i32(fo(i.rs2));
++                    normal_guard(e, true, slow);
++                    e.b(&[0x66, 0x0f, 0x6e, 0xc9]);                  // movd xmm1, ecx
++                }
++                e.b(&[0x66, 0x0f, 0x6e, 0xc0]);                      // movd xmm0, eax
++                let op: &[u8] = match i.op {
++                    FaddS => &[0xf3, 0x0f, 0x58, 0xc1],
++                    FsubS => &[0xf3, 0x0f, 0x5c, 0xc1],
++                    FmulS => &[0xf3, 0x0f, 0x59, 0xc1],
++                    FdivS => &[0xf3, 0x0f, 0x5e, 0xc1],
++                    _ => &[0xf3, 0x0f, 0x51, 0xc0],                  // sqrtss xmm0, xmm0
++                };
++                sse_op(e, op);
++                e.b(&[0x66, 0x0f, 0x7e, 0xc0]);                      // movd eax, xmm0
++                sse_result(e, slow);
++                e.b(&[0x89, 0x83]); e.i32(fo(i.rd));
++                set_fs_dirty(e);
++            }
++            FcvtSW | FcvtSWu => {
++                rm_guard(e, i, slow);
++                ld_eax(e, i.rs1);
++                if i.op == FcvtSWu { e.b(&[0x89, 0xc0]); }           // mov eax, eax (zero-extend)
++                let op: &[u8] = if i.op == FcvtSW { &[0xf3, 0x0f, 0x2a, 0xc0] } else { &[0xf3, 0x48, 0x0f, 0x2a, 0xc0] };
++                sse_op(e, op);                                       // cvtsi2ss xmm0, eax/rax
++                e.b(&[0x66, 0x0f, 0x7e, 0xc0]);
++                sse_result(e, slow);
++                e.b(&[0x89, 0x83]); e.i32(fo(i.rd));
++                set_fs_dirty(e);
++            }
++            FcvtWS | FcvtWuS => {
++                rm_guard(e, i, slow);
++                e.b(&[0x8b, 0x83]); e.i32(fo(i.rs1));
++                normal_guard(e, false, slow);
++                if i.op == FcvtWS {
++                    e.b(&[0x89, 0xc2, 0x81, 0xe2]); e.i32(0x7fff_ffff);
++                    e.b(&[0x81, 0xfa]); e.i32(0x4f00_0000);          // cmp |a|, 2^31
++                    let ok = e.label(); e.jcc(CC_B, ok);
++                    e.jcc(0x7, slow);                                // |a| > 2^31
++                    e.b(&[0x85, 0xc0]);                              // exactly 2^31: only -2^31 fits
++                    e.jcc(CC_GE, slow);
++                    e.bind(ok);
++                } else {
++                    e.b(&[0x85, 0xc0]);
++                    let pos = e.label(); e.jcc(CC_GE, pos);
++                    e.b(&[0x3d]); e.i32(0xbf00_0000);                // cmp eax, -0.5 bits
++                    e.jcc(0x7, slow);                                // rounds below zero
++                    let ok = e.label(); e.jmp(ok);
++                    e.bind(pos);
++                    e.b(&[0x3d]); e.i32(0x4f80_0000);                // cmp eax, 2^32
++                    e.jcc(CC_AE, slow);
++                    e.bind(ok);
++                }
++                e.b(&[0x66, 0x0f, 0x6e, 0xc0]);                      // movd xmm0, eax
++                // roundss xmm0, xmm0, 0 (RNE) then truncate-convert; PE is NX
++                sse_op(e, &[0x66, 0x0f, 0x3a, 0x0a, 0xc0, 0x00]);
++                e.b(&[0xf7, 0x44, 0x24, STATUS]); e.i32(0x1d);
++                e.jcc(CC_NE, slow);
++                e.b(&[0xf7, 0x44, 0x24, STATUS]); e.i32(0x20);
++                let noflag = e.label(); e.jcc(CC_E, noflag);
++                e.b(&[0x81, 0x8b]); e.i32(offset_of!(Cpu, fcsr) as u32); e.i32(1);
++                set_fs_dirty(e);
++                e.bind(noflag);
++                if i.op == FcvtWS { e.b(&[0xf3, 0x0f, 0x2c, 0xc0]); } // cvttss2si eax, xmm0
++                else { e.b(&[0xf3, 0x48, 0x0f, 0x2c, 0xc0]); }        // cvttss2si rax, xmm0
++                st_eax(e, i.rd);
++            }
++            _ => unreachable!("not a native F instruction: {:?}", i.op),
++        }
++    }
++
+     /// A no-write CSR read this backend answers from `Cpu` fields alone, mirroring
+     /// `Cpu::read_csr` for exactly these numbers (all unconditional there; the conditional
+     /// shadows and FP/loop CSRs stay with `h_exec`, whose trap rules they carry).
+@@ -922,8 +1344,8 @@ mod x64 {
+             let region = Region { blocks: vec![RBlock::new(0x4038_0000, &[insn], [0, 0], [0, 0])], bloom: 0 };
+             let tables = vec![vec![insn].into_boxed_slice()];
+             let has_popcnt = |code: &[u8]| code.windows(4).any(|w| w == [0xf3, 0x0f, 0xb8, 0xc0]);
+-            assert!(has_popcnt(&emit(&region, &tables, true).0));
+-            assert!(!has_popcnt(&emit(&region, &tables, false).0));
++            assert!(has_popcnt(&emit(&region, &tables, true, true).0));
++            assert!(!has_popcnt(&emit(&region, &tables, false, false).0));
+         }
+     }
+ }
+diff --git a/riscv-rv32/tests/jit_csr_fpu.rs b/riscv-rv32/tests/jit_csr_fpu.rs
+new file mode 100644
+index 00000000..3239903d
+--- /dev/null
++++ b/riscv-rv32/tests/jit_csr_fpu.rs
+@@ -0,0 +1,287 @@
++//! RV32 JIT native CSR writes and F instructions against the interpreter:
++//! plain-field and FP CSRs (mintthresh with and without CLIC-std, FS Off,
++//! no-F), and the F remainder (flw/fsw through the inline TLB probe, sign
++//! injection, min/max, compares, RNE arithmetic and conversions) across
++//! edge values. Every case must leave bit-identical state to stepping.
++use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
++use emu_core::{Bus, Core, Fault};
++use riscv_rv32::Cpu;
++
++const RAM: u32 = 0x4038_0000;
++const RAM_SIZE: usize = 0x1_0000;
++const ROM: u32 = 0x4000_0000;
++const CODE: u32 = RAM + 0x1000;
++const DATA: u32 = RAM + 0x8000;
++const FS_INITIAL: u32 = 1 << 13;
++
++#[derive(Clone)]
++struct FastBus {
++    ram: Vec<u8>, rom: Vec<u8>, ver: Vec<u32>, tlb: Vec<TlbEntry>, watch: u32,
++}
++impl FastBus {
++    fn new() -> Self {
++        FastBus { ram: vec![0; RAM_SIZE], rom: vec![0x5a; 0x1000], ver: vec![0; RAM_SIZE >> 8],
++                  tlb: vec![TlbEntry::EMPTY; TLB_ENTRIES], watch: 1 }
++    }
++    fn off(a: u32, n: usize) -> Option<usize> {
++        let o = a.wrapping_sub(RAM) as usize;
++        (o.checked_add(n)? <= RAM_SIZE).then_some(o)
++    }
++    fn bump(&mut self, o: usize, n: usize) {
++        let first = o.saturating_sub(3) >> 8;
++        for v in &mut self.ver[first..=((o + n - 1) >> 8)] { *v = v.wrapping_add(1); }
++    }
++}
++impl Bus for FastBus {
++    fn note_code_page(&mut self, _vidx: u32) {}
++    fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.read32(a).map(|v| v as u8) }
++    fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.read32(a).map(|v| v as u16) }
++    fn read32(&mut self, a: u32) -> Result<u32, Fault> {
++        if let Some(o) = Self::off(a, 4) { return Ok(u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap())); }
++        if (ROM..ROM + 0xffc).contains(&a) { let o = (a - ROM) as usize; return Ok(u32::from_le_bytes(self.rom[o..o + 4].try_into().unwrap())); }
++        Err(Fault::Unmapped)
++    }
++    fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { self.write32(a, v as u32) }
++    fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 2).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 2].copy_from_slice(&v.to_le_bytes()); self.bump(o, 2); Ok(())
++    }
++    fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 4).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes()); self.bump(o, 4); Ok(())
++    }
++    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
++        let o = Self::off(pc, 2).ok_or(Fault::Unmapped)?;
++        let mut b = [0; 4];
++        for (i, x) in b.iter_mut().enumerate() { if o + i < RAM_SIZE { *x = self.ram[o + i]; } }
++        Ok(b)
++    }
++    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
++    fn page_versions(&self) -> &[u32] { &self.ver }
++    fn code_page(&mut self, pc: u32) -> u32 { match Self::off(pc, 1) { Some(o) => (o >> 8) as u32, None => u32::MAX } }
++    fn fast_mem(&mut self) -> Option<FastMem> { Some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.ver.as_mut_ptr() }) }
++    fn note_plain_access(&mut self, addr: u32) {
++        let e = if Self::off(addr, 1).is_some() {
++            TlbEntry { lo: RAM, hi: RAM + RAM_SIZE as u32, base: self.ram.as_mut_ptr(),
++                       vbase: 0, writable: 1, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else if (ROM..ROM + 0x1000).contains(&addr) {
++            TlbEntry { lo: ROM, hi: ROM + 0x1000, base: self.rom.as_mut_ptr(),
++                       vbase: 0, writable: 0, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else { return };
++        self.tlb[tlb_index(addr)] = e.with_span();
++    }
++    fn fast_store_watch(&mut self) -> *mut u32 { &mut self.watch }
++}
++
++fn lui(rd: u32, imm20: u32) -> u32 { (imm20 << 12) | (rd << 7) | 0x37 }
++fn addi(rd: u32, rs1: u32, imm: i32) -> u32 { ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13 }
++fn csr(f3: u32, rd: u32, rs1: u32, n: u32) -> u32 { (n << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x73 }
++fn fop(f7: u32, rs2: u32, rs1: u32, rm: u32, rd: u32) -> u32 {
++    (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (rm << 12) | (rd << 7) | 0x53
++}
++fn flw(rd: u32, rs1: u32, imm: i32) -> u32 { ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x07 }
++fn fsw(rs2: u32, rs1: u32, imm: i32) -> u32 {
++    let i = imm as u32 & 0xfff;
++    ((i >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((i & 0x1f) << 7) | 0x27
++}
++const EBREAK: u32 = 0x0010_0073;
++/// jal x0, +4: ends the block, so the F arithmetic below stays in blocks
++/// sparse enough for the JIT's native-arithmetic density gate.
++const JAL_NEXT: u32 = 0x0040_006f;
++
++fn state(c: &Cpu) -> String {
++    let mut other: Vec<_> = c.csr_other.iter().collect(); other.sort();
++    format!("pc={:08x} x={:x?} f={:x?} mstatus={:08x} fcsr={:x} mepc={:08x} mcause={:x} mtval={:08x} mtvec={:08x} mscratch={:08x} mie={:08x} thresh={:x} insns={} retired={} cycles={} ext_ill={:x} other={other:x?}",
++        c.pc, c.x, c.f, c.mstatus, c.fcsr, c.mepc, c.mcause, c.mtval, c.mtvec, c.mscratch, c.mie,
++        c.mintthresh, c.insn_count, c.retired_count, c.cycle_count, c.ext_ill)
++}
++
++/// Run `prog` at CODE on both engines from the same setup; state, memory,
++/// versions, watch and trap must agree exactly.
++fn check(name: &str, prog: &[u32], make: fn() -> Cpu, setup: impl Fn(&mut Cpu, &mut FastBus)) {
++    let run = |jit: bool| {
++        let mut bus = FastBus::new();
++        for (k, w) in prog.iter().enumerate() { bus.write32(CODE + 4 * k as u32, *w).unwrap(); }
++        let mut cpu = make();
++        cpu.pc = CODE;
++        cpu.mtvec = CODE + 0x800;
++        cpu.x[11] = DATA;
++        setup(&mut cpu, &mut bus);
++        cpu.blocks.set_jit_hot(1);
++        if !jit { cpu.set_jit(false); }
++        let mut trap = None;
++        for _ in 0..2000 {
++            let (_, t) = cpu.run(&mut bus, 1000); // whole blocks, so regions compile
++            if t.is_some() { trap = t; break; }
++        }
++        (cpu, bus, trap)
++    };
++    let (a, ba, ta) = run(true);
++    let (b, bb, tb) = run(false);
++    assert_eq!(ta, tb, "{name}: trap");
++    assert_eq!(state(&a), state(&b), "{name}");
++    assert_eq!(ba.ram, bb.ram, "{name}: ram");
++    assert_eq!(ba.ver, bb.ver, "{name}: versions");
++    assert_eq!(ba.watch, bb.watch, "{name}: watch");
++}
++
++#[test]
++fn csr_writes_match_interpreter() {
++    // every plain-field candidate, all six forms, rd=0, rs1=0, rd == rs1
++    let prog = [
++        lui(5, 0x12345), addi(5, 5, 0x678),       // t0 = 0x12345678
++        csr(1, 6, 5, 0x340),                      // csrrw t1, mscratch, t0
++        csr(2, 7, 5, 0x304),                      // csrrs t2, mie, t0
++        csr(3, 8, 5, 0x304),                      // csrrc t3, mie, t0
++        csr(5, 9, 5, 0x343),                      // csrrwi t4, mtval, 5
++        csr(6, 10, 0, 0x340),                     // csrrsi a0, mscratch, 0 (read)
++        csr(7, 12, 0, 0x304),                     // csrrci a2, mie, 0 (read)
++        addi(5, 0, -1), csr(1, 0, 5, 0x341),      // csrrw x0, mepc, -1 (masked !1)
++        lui(5, 0x1ab), addi(5, 5, 0x7cd),
++        csr(1, 13, 5, 0x347),                     // csrrw a3, mintthresh, t0
++        csr(2, 14, 5, 0x347),                     // csrrs a4, mintthresh, t0
++        csr(5, 15, 31, 0x347),                    // csrrwi a5, mintthresh, 31
++        csr(1, 5, 5, 0x340),                      // csrrw t0, mscratch, t0 (alias)
++        csr(1, 5, 0, 0x305),                      // csrrw t0, mtvec, x0
++        EBREAK,
++    ];
++    check("csr rev3 (clic_std)", &prog, Cpu::new_esp32p4_rev3, |_, _| {});
++    check("csr p4 (no clic_std)", &prog, Cpu::new_esp32p4, |_, _| {});
++    check("csr plain", &prog, Cpu::new, |_, _| {});
++}
++
++#[test]
++fn fp_csr_writes_match_interpreter() {
++    let prog = [
++        addi(5, 0, 0x15), csr(1, 6, 5, 0x001),    // csrrw t1, fflags, 0x15
++        addi(5, 0, 2), csr(1, 7, 5, 0x002),       // csrrw t2, frm, 2
++        csr(2, 8, 0, 0x003),                      // csrrs t3, fcsr, x0 (read)
++        addi(5, 0, -1), csr(1, 9, 5, 0x003),      // csrrw t4, fcsr, -1
++        csr(3, 10, 5, 0x001),                     // csrrc a0, fflags, -1
++        csr(6, 12, 3, 0x002),                     // csrrsi a2, frm, 3
++        csr(7, 13, 1, 0x002),                     // csrrci a3, frm, 1
++        csr(5, 14, 0, 0x001),                     // csrrwi a4, fflags, 0
++        EBREAK,
++    ];
++    check("fp csr fs on", &prog, Cpu::new_esp32p4_rev3, |c, _| c.mstatus |= FS_INITIAL);
++    check("fp csr fs off", &prog, Cpu::new_esp32p4_rev3, |_, _| {});
++    check("fp csr no f", &prog, Cpu::new, |c, _| c.mstatus |= FS_INITIAL);
++}
++
++/// One F program over f1 = a, f2 = b (preset), results stored at DATA+0x100.
++fn fpu_prog() -> Vec<u32> {
++    let mut p = vec![
++        fop(0x10, 2, 1, 0, 3),   // fsgnj.s f3, f1, f2
++        fop(0x10, 2, 1, 1, 4),   // fsgnjn.s
++        fop(0x10, 2, 1, 2, 5),   // fsgnjx.s
++        fop(0x14, 2, 1, 0, 6),   // fmin.s
++        fop(0x14, 2, 1, 1, 7),   // fmax.s
++        fop(0x50, 2, 1, 2, 5),   // feq.s x5
++        fop(0x50, 2, 1, 1, 6),   // flt.s x6
++        fop(0x50, 2, 1, 0, 7),   // fle.s x7
++        fop(0x70, 0, 1, 0, 8),   // fmv.x.w x8, f1
++        fop(0x78, 0, 8, 0, 9),   // fmv.w.x f9, x8
++        fop(0x00, 2, 1, 0, 10),  // fadd.s f10 (RNE)
++        fop(0x04, 2, 1, 7, 11),  // fsub.s f11 (DYN)
++        fop(0x08, 2, 1, 0, 12),  // fmul.s f12
++        JAL_NEXT,
++        fop(0x0c, 2, 1, 0, 13),  // fdiv.s f13 (helper by design)
++        fop(0x2c, 0, 1, 0, 14),  // fsqrt.s f14
++        fop(0x60, 0, 1, 0, 15),  // fcvt.w.s x15
++        JAL_NEXT,
++        fop(0x60, 1, 1, 0, 16),  // fcvt.wu.s x16
++        fop(0x68, 0, 15, 0, 17), // fcvt.s.w f17, x15
++        fop(0x68, 1, 16, 0, 18), // fcvt.s.wu f18, x16
++        fop(0x00, 2, 1, 1, 19),  // fadd.s f19, rm=RTZ (helper)
++    ];
++    for r in 3..=19u32 {
++        if (5..=8).contains(&r) || r == 15 || r == 16 { continue; }
++        p.push(fsw(r, 11, 0x100 + 4 * r as i32));
++    }
++    p.push(EBREAK);
++    p
++}
++
++#[test]
++fn fpu_ops_match_interpreter_on_edge_values() {
++    const V: &[u32] = &[
++        0x0000_0000, 0x8000_0000,               // +0, -0
++        0x3f80_0000, 0xbf80_0000,               // 1, -1
++        0x4000_0000, 0x3fc0_0000,               // 2, 1.5
++        0x7f80_0000, 0xff80_0000,               // +inf, -inf
++        0x7fc0_0000, 0x7f80_0001, 0xffc1_2345,  // qNaN, sNaN, -qNaN payload
++        0x0000_0001, 0x007f_ffff, 0x0080_0000,  // min subnormal, max subnormal, min normal
++        0x7f7f_ffff, 0x4f00_0000, 0xcf00_0000,  // max finite, 2^31, -2^31
++        0x4f80_0000, 0xbf00_0000, 0x3580_0000,  // 2^32, -0.5, 2^-20
++        0x3dcc_cccd, 0x42f6_e979,               // 0.1, 123.456
++    ];
++    let prog = fpu_prog();
++    for &a in V {
++        for &b in V {
++            check(&format!("fpu {a:08x} {b:08x}"), &prog, Cpu::new_esp32p4_rev3, |c, _| {
++                c.mstatus |= FS_INITIAL;
++                c.f[1] = a; c.f[2] = b;
++            });
++        }
++    }
++    // non-RNE frm: DYN arithmetic must take the helper and still agree
++    for &a in &V[..8] {
++        check(&format!("fpu frm=2 {a:08x}"), &prog, Cpu::new_esp32p4_rev3, |c, _| {
++            c.mstatus |= FS_INITIAL;
++            c.fcsr = 2 << 5;
++            c.f[1] = a; c.f[2] = 0x3fc0_0000;
++        });
++    }
++    // FS Off traps on the first F instruction, EXT_ILL included
++    check("fpu fs off", &prog, Cpu::new_esp32p4_rev3, |c, _| { c.f[1] = 0x3f80_0000; });
++    check("fpu fs off rev<3", &prog, Cpu::new_esp32p4, |c, _| { c.f[1] = 0x3f80_0000; });
++}
++
++#[test]
++fn flw_fsw_match_interpreter() {
++    // flw/fsw through the probe, a watch break, then fsw to ROM (trap)
++    let prog = [
++        flw(1, 11, 0),              // flw f1, 0(a1)
++        fop(0x00, 1, 1, 0, 2),      // fadd.s f2, f1, f1
++        fsw(2, 11, 0x80),           // fsw f2, 128(a1) breaks the watch
++        flw(3, 11, 0x80),           // flw f3, 128(a1)
++        lui(12, ROM >> 12),         // a2 = ROM
++        flw(4, 12, 0x40),           // flw f4, 64(a2)
++        fsw(4, 12, 0x40),           // fsw f4, 64(a2) -> store access fault
++        EBREAK,
++    ];
++    check("flw/fsw", &prog, Cpu::new_esp32p4_rev3, |c, bus| {
++        c.mstatus |= FS_INITIAL;
++        bus.write32(DATA, 0x4049_0fdb).unwrap(); // pi
++        bus.watch = (DATA + 0x80) | 2;
++    });
++    check("flw fs off", &prog, Cpu::new_esp32p4_rev3, |c, bus| {
++        bus.write32(DATA, 0x4049_0fdb).unwrap();
++        let _ = c;
++    });
++}
++
++#[test]
++fn fsw_to_code_page_invalidates_region() {
++    // fsw overwrites a later instruction in the same block (native probe hit
++    // and, with FS Off in the second run, the helper path traps instead)
++    let prog = [
++        lui(11, CODE >> 12),        // a1 = CODE
++        flw(1, 11, 0x40),           // flw f1, 64(a1)  (the word below)
++        fsw(1, 11, 20),             // fsw f1, 20(a1)  (overwrites insn 5)
++        lui(12, DATA >> 12),        // a2 = DATA
++        addi(6, 0, 1),              // t1 = 1  (becomes t1 = 2)
++        addi(6, 0, 9),              // overwritten target is insn 4; see below
++        EBREAK,
++    ];
++    // insn 5 (index 4) is addi t1, x0, 1 at CODE+16; fsw at CODE+8 stores to
++    // CODE+20 (index 5, addi t1, x0, 9): make the stored word addi t1, x0, 2
++    check("fsw self-modifying", &prog, Cpu::new_esp32p4_rev3, |c, bus| {
++        c.mstatus |= FS_INITIAL;
++        bus.write32(CODE + 0x40, addi(6, 0, 2)).unwrap();
++    });
++}
