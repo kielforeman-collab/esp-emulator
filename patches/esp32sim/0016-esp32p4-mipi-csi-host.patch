@@ -1,11 +1,11 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index be4bf16f..bf460dd6 100644
+index f67964db..33cd7a3d 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -216,6 +216,12 @@ pub trait BoardModel {
-     /// with its own supply does. Not called at power-on.
+@@ -269,6 +269,12 @@ pub trait BoardModel {
+     /// `0x51` brightness value). Boards whose panel is a CO5300 have it; others return None.
      /// Appended to preserve the existing board vtable's hot-call offsets.
-     fn guest_reset(&mut self, _cycle: VirtualCycle, _cause: u32) {}
+     fn display_state(&self) -> Option<(bool, bool, u8)> { None }
 +    /// Next MIPI-CSI sensor frame in the sensor's register-selected wire
 +    /// format, with its size: the CSI sibling of `camera_frame`, pulled by
 +    /// the P4 CSI bridge while it captures. None while the sensor has no
@@ -16,10 +16,10 @@ index be4bf16f..bf460dd6 100644
  
  pub type Board = Box<dyn BoardModel>;
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 230ab2ea..39b79af6 100644
+index 88433103..98f4d246 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -318,6 +318,10 @@ pub trait SocBus: Bus {
+@@ -394,6 +394,10 @@ pub trait SocBus: Bus {
      /// clocked), or None on a chip with no camera receiver model. A board sensor
      /// is told this and supplies frames through `BoardModel::camera_frame`.
      fn camera_capturing(&self) -> Option<bool> { None }
@@ -31,10 +31,10 @@ index 230ab2ea..39b79af6 100644
      /// board that carries the rest of the CAN bus on those pads. Empty
      /// on a chip whose TWAI state is not exposed.
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index a33e6113..642200ce 100644
+index 6aa1e2ef..858254e1 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -686,11 +686,33 @@ impl SocBus {
+@@ -688,11 +688,33 @@ impl SocBus {
              if c.due == 0 {
                  // First sight of this enable: pace from now, in the
                  // device's own cycle count (its deadline uses the same).
@@ -70,7 +70,7 @@ index a33e6113..642200ce 100644
              self.periph.dw_gdma.ch[ch].started = false;
              self.periph.dw_gdma.ch[ch].due = 0;
              self.periph.dw_gdma.ch[ch].enabled = false;
-@@ -732,6 +754,55 @@ impl SocBus {
+@@ -734,6 +756,55 @@ impl SocBus {
                      break 'chain;
                  }
                  let last = llp == 0 || ctl1 >> 30 & 1 != 0 || next == 0;
@@ -126,7 +126,7 @@ index a33e6113..642200ce 100644
                  if dar != crate::dsi::BRG_MEM_BASE {
                      if self.periph.dw_gdma.log {
                          eprintln!("[dwgdma] ch{ch} dst {dar:#010x} is not the DSI bridge window; not modelled");
-@@ -1780,6 +1851,47 @@ mod tests {
+@@ -1782,6 +1853,47 @@ mod tests {
          assert_eq!(b.periph.dw_gdma.ch[0].int_raw & (1 << 1), 0, "no DMA_TFR_DONE for a stopped chain");
      }
  

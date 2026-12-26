@@ -1,8 +1,8 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index bf460dd6..fe19a0c0 100644
+index 33cd7a3d..db5645c8 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -63,6 +63,15 @@ pub trait BoardModel {
+@@ -104,6 +104,15 @@ pub trait BoardModel {
      fn gpio_events(&self) -> u64 { 0 }
      /// Devices on the I2C buses: (bus, 7-bit address, device).
      fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn I2cDevice>)> { Vec::new() }
@@ -19,10 +19,10 @@ index bf460dd6..fe19a0c0 100644
      fn set_camera_picture(&mut self, _p: crate::picture::Picture) -> Result<(), &'static str> { Err("no camera on this board") }
      /// Next camera frame in the sensor's register-selected wire format, with its size.
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 43de698e..d16ec9be 100644
+index 81f2f49b..9d2261b8 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -455,6 +455,7 @@ impl SocBus {
+@@ -457,6 +457,7 @@ impl SocBus {
                  _ => {}
              }
          }
@@ -30,7 +30,7 @@ index 43de698e..d16ec9be 100644
          for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
          self.refresh_tick_budget();
      }
-@@ -1221,6 +1222,9 @@ impl SocBus {
+@@ -1223,6 +1224,9 @@ impl SocBus {
          let edges = self.board.uses_gpio_edges();
          if edges { self.board.advance_to(self.cycles); }
          self.irq_dirty |= self.periph.tick(cycles as u64);
@@ -40,7 +40,7 @@ index 43de698e..d16ec9be 100644
          if self.uart_busy { self.pace_uart_input(cycles); }
          if self.uart_pins {
              let routes = [0, 1, 2, 3, 4].map(|port| self.periph.uart_route(port));
-@@ -2100,6 +2104,50 @@ mod tests {
+@@ -2102,6 +2106,50 @@ mod tests {
          assert!(dw0 & 1 << 30 != 0, "SUC_EOF in the descriptor");
      }
  
@@ -92,10 +92,10 @@ index 43de698e..d16ec9be 100644
      fn byte_writes_merge_into_clic_control_words() {
          let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
 diff --git a/esp32s3/src/bus.rs b/esp32s3/src/bus.rs
-index 8b9cd09b..30353ed6 100644
+index ac54b980..6f21760e 100644
 --- a/esp32s3/src/bus.rs
 +++ b/esp32s3/src/bus.rs
-@@ -341,6 +341,13 @@ impl SocBus {
+@@ -351,6 +351,13 @@ impl SocBus {
          for (bus, address, device) in self.board.i2c_devices() {
              self.periph.i2c[bus as usize].attach(address, device);
          }
@@ -109,10 +109,10 @@ index 8b9cd09b..30353ed6 100644
          for (pin, level) in self.board.input_levels() {
              self.irq_dirty |= self.periph.gpio.set_input(pin, level);
          }
-@@ -991,6 +998,13 @@ impl SocBus {
-         // Reads may flush before the periodic backstop. Refresh for either edge
+@@ -1014,6 +1021,14 @@ impl SocBus {
          // of a clocked source, without breaking every block that polls MMIO.
          self.irq_dirty |= self.periph.tick(cycles as u64);
+         if self.uart_busy { self.pace_uart_input(cycles); }
 +        // A board SDIO function asserts DAT1 between commands: sample
 +        // the edge into RINTSTS with the tick (the D1 pad level itself
 +        // follows the routed slot, which only a command resolves).
@@ -120,6 +120,7 @@ index 8b9cd09b..30353ed6 100644
 +            self.periph.sdmmc.route = self.periph.sd_routes();
 +            if self.periph.sdmmc.poll_sdio() { self.irq_dirty = true; }
 +        }
-         if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
++        if self.periph.uart.iter().any(|u| u.has_queued()) { self.pace_uart_input(cycles); }
          if self.uart_pins {
              for input in self.board.uart_rx(self.cycles) {
+                 self.periph.uart_pin_input(&input);

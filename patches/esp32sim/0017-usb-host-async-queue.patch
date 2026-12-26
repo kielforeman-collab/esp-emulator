@@ -343,7 +343,7 @@ index 11b8510f..32c81749 100644
      assert!(b.link().ticks_to_ns(now) >= at);
      let p = b.link().port();
 diff --git a/esp-soc/src/usb_host.rs b/esp-soc/src/usb_host.rs
-index 8d8befb4..64d65306 100644
+index 9e7109db..8234779a 100644
 --- a/esp-soc/src/usb_host.rs
 +++ b/esp-soc/src/usb_host.rs
 @@ -6,12 +6,14 @@
@@ -361,7 +361,7 @@ index 8d8befb4..64d65306 100644
  pub mod msc;
  pub mod script;
  #[cfg(test)]
-@@ -234,9 +236,9 @@ impl<'p> UsbHost<'p> {
+@@ -235,9 +237,9 @@ impl<'p> UsbHost<'p> {
              Outcome::Done(d) => Ok(d),
              Outcome::Stall(d) => Err(UsbError::Stall(d)),
              Outcome::Babble(_) => Err(UsbError::Babble),

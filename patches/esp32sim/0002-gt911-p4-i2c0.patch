@@ -118,10 +118,10 @@ index 00000000..1ecee48e
 +    }
 +}
 diff --git a/esp-soc/src/devices/mod.rs b/esp-soc/src/devices/mod.rs
-index bfb6df9e..dd78115d 100644
+index 42022d24..9df19922 100644
 --- a/esp-soc/src/devices/mod.rs
 +++ b/esp-soc/src/devices/mod.rs
-@@ -23,6 +23,7 @@ pub mod dcs_panel;
+@@ -25,6 +25,7 @@ pub mod i8080;
  pub mod rda5807m;
  pub mod drv2605l;
  pub mod ft5x06;
@@ -129,20 +129,20 @@ index bfb6df9e..dd78115d 100644
  pub mod gpio_expander;
  pub mod icm20948;
  pub mod imu_motion;
-@@ -64,6 +65,7 @@ pub use bmp3::{Bmp3, Bmp3Variant};
- pub use cardkb2::{CardKb2, CARDKB2_ADDRESS};
+@@ -73,6 +74,7 @@ pub use cardkb2::{CardKb2, CARDKB2_ADDRESS};
  pub use cst92xx::{Cst92xx, Cst92xxContacts, TouchState, CST9217, CST9220, CST92XX_ADDRESS, CST92XX_CONTACTS};
  pub use dcs_panel::DcsPanel;
+ pub use i8080::I8080Bus;
 +pub use gt911::{Gt911, GT911_ADDRESS_A, GT911_ADDRESS_B};
  pub use ft5x06::{Ft5x06, Ft5x06Points, FT5X06_ADDRESS};
  pub use icm20948::{Icm20948, Icm20948Input, Icm20948Pose, ICM20948_ADDRESS};
  pub use ina219::{Ina219, Ina219Input, Ina219Shared};
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index c891ef41..f961718c 100644
+index 85ed6de7..a0dd7010 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -385,10 +385,15 @@ impl SocBus {
-         }
+@@ -387,10 +387,15 @@ impl SocBus {
+         if let Some(i) = UART_FIFOS.iter().position(|&f| f == a & !0xfff) { if self.periph.uart[i].needs_time() { self.uart_busy = true; } }
      }
  
 -    /// The board's I2C devices on I2C1 (bus 0 of `BoardModel::i2c_devices`).
@@ -213,10 +213,10 @@ index be92a6bd..356dce40 100644
          }
      }
 diff --git a/esp32s3/src/i2c.rs b/esp32s3/src/i2c.rs
-index 1845b8ce..6007b1f3 100644
+index 9bbc5997..e215d7e9 100644
 --- a/esp32s3/src/i2c.rs
 +++ b/esp32s3/src/i2c.rs
-@@ -57,31 +57,7 @@ impl I2cDevice for Tca9554 {
+@@ -63,31 +63,7 @@ impl I2cDevice for Tca9554 {
  /// shared with `Cst92xx`).
  pub use esp_soc::devices::TouchState;
  

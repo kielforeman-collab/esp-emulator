@@ -1,6 +1,8 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 7374ff13..e5e2f4c7 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -1016,7 +1016,7 @@
+@@ -1018,7 +1018,7 @@ impl SocBus {
          // board time first, its input edges after the peripherals (as the S3 bus does)
          let edges = self.board.uses_gpio_edges();
          if edges { self.board.advance_to(self.cycles); }
@@ -9,7 +11,7 @@
          if self.uart_busy { self.pace_uart_input(cycles); }
          if self.uart_pins {
              let routes = [self.periph.uart_route(0), self.periph.uart_route(1)];
-@@ -1706,6 +1706,31 @@
+@@ -1708,6 +1708,31 @@ mod tests {
          assert_eq!(b.tick_pending, 0);
      }
  
@@ -41,9 +43,11 @@
      /// M2: a multi-LLI DW-GDMA chain lands every block (in order) before
      /// DMA_TFR_DONE, a cyclic chain is stopped by the block guard, and the
      /// frame buffer the board hands back is pooled for the next scanout.
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index f9fcec24..e18a7c26 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -912,8 +912,10 @@
+@@ -922,8 +922,10 @@ impl Peripherals {
      /// Emulated time in nanoseconds since power-on, from the device clock.
      pub fn now_ns(&self) -> u64 { ((self.cycle_base + self.clock.cycles()) as u128 * 1_000_000_000 / CPU_HZ as u128) as u64 }
  

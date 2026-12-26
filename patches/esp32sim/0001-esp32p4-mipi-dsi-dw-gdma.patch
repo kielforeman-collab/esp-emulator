@@ -1,8 +1,8 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index 2663f762..6b17c456 100644
+index 4e671617..4b842b50 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -73,6 +73,33 @@ pub trait BoardModel {
+@@ -114,6 +114,33 @@ pub trait BoardModel {
      fn camera_preview(&self, _w: u32, _h: u32) -> Option<Vec<u8>> { None }
      /// A complete frame from the LCD_CAM RGB interface (RGB565 little-endian, `w`x`h`).
      fn lcd_frame(&mut self, _w: u32, _h: u32, _rgb565: &[u8]) {}
@@ -37,11 +37,11 @@ index 2663f762..6b17c456 100644
      fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
      /// Panels besides `display()`: a bare board can carry several at once and the page lays them
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 7fb2f400..315d3b56 100644
+index 3c4cc6f1..b6c08070 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -242,6 +242,10 @@ pub trait SocBus: Bus {
-     fn has_touch_pad(&self, _pin: u8) -> bool { false }
+@@ -314,6 +314,10 @@ pub trait SocBus: Bus {
+     }
      /// Deliver host touch at the bus's current time horizon.
      fn touch_input(&mut self, x: u16, y: u16, down: bool) { self.board().touch(x, y, down); }
 +    /// Drain MIPI-DSI host generic packets the guest has sent since the last call:
@@ -50,12 +50,12 @@ index 7fb2f400..315d3b56 100644
 +    fn dsi_commands(&mut self) -> Vec<(u8, Vec<u8>)> { Vec::new() }
      /// Deliver one of several host contacts (`BoardModel::touch_contact`); contact 0 is `touch_input`.
      fn touch_contact_input(&mut self, id: u8, x: u16, y: u16, down: bool) { if id == 0 { self.touch_input(x, y, down); } }
-     fn gpio_input(&self) -> u64;
+     /// Deliver a host power input (battery, USB power, power key) to the board at the bus's
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 70672b10..c891ef41 100644
+index 96ac2e54..85ed6de7 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -590,6 +590,95 @@ impl SocBus {
+@@ -592,6 +592,95 @@ impl SocBus {
          if before != self.periph.pcnt.irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x500c9); self.irq_dirty = true; }
      }
  
@@ -151,7 +151,7 @@ index 70672b10..c891ef41 100644
      fn devices(&mut self, cycles: u32) {
          if self.periph.spi_exec { self.run_spi(); }
          // board time first, its input edges after the peripherals (as the S3 bus does)
-@@ -602,6 +691,7 @@ impl SocBus {
+@@ -604,6 +693,7 @@ impl SocBus {
          if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
          if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
          if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }

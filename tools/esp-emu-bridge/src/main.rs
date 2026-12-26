@@ -2426,7 +2426,10 @@ fn run_machine<S: esp_soc::Soc>(
                     ((budget_ns.min(8_000_000) as u128 * cpu_hz as u128) / 1_000_000_000) as u64;
                 let before = m.bus.cycles();
                 let stop = match m.run_until_cycle(before + grant_cycles.max(1)) {
-                    esp_soc::RunUntil::Reached | esp_soc::RunUntil::Yield => {
+                    // Requested: a board/BLE callback asked the run to end
+                    // (upstream StopRequest); grants are debited by elapsed
+                    // below and the outer loop runs again, as upstream intends.
+                    esp_soc::RunUntil::Reached | esp_soc::RunUntil::Yield | esp_soc::RunUntil::Requested => {
                         esp_soc::Stop::MaxInsns
                     }
                     esp_soc::RunUntil::Stop(stop) => stop,

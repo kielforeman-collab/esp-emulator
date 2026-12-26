@@ -1,8 +1,8 @@
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 930819d7..f0b64f5d 100644
+index 1d158bf5..6712f556 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -688,6 +688,74 @@ impl SocBus {
+@@ -690,6 +690,74 @@ impl SocBus {
          if before != self.periph.pcnt.irq() { esp_periph::Dispatch::refresh_optional(&mut self.periph, 0x500c9); self.irq_dirty = true; }
      }
  
@@ -77,7 +77,7 @@ index 930819d7..f0b64f5d 100644
      /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
      /// period: a started channel completes when its due cycle arrives, following its
      /// LLI chain (each item's `llp` field, until `ctl1` shadowreg_or_lli_last or a
-@@ -1042,6 +1110,7 @@ impl SocBus {
+@@ -1044,6 +1112,7 @@ impl SocBus {
              || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
              || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
              || p.emac.net.is_some() || p.emac.tx_wake || p.emac.rx_wake
@@ -85,7 +85,7 @@ index 930819d7..f0b64f5d 100644
              || self.board.uses_gpio_edges()
      }
  
-@@ -1131,6 +1200,7 @@ impl SocBus {
+@@ -1133,6 +1202,7 @@ impl SocBus {
              }
          }
          self.dw_gdma_pump();
@@ -93,7 +93,7 @@ index 930819d7..f0b64f5d 100644
          self.emac_pump();
          if self.periph.usb_otg.pending() { self.run_usb(); }
          if self.periph.sdmmc.timed { self.sd_time(); }
-@@ -1949,6 +2019,47 @@ mod tests {
+@@ -1951,6 +2021,47 @@ mod tests {
          assert_eq!(b.periph.csi.frames_total, 1);
      }
  

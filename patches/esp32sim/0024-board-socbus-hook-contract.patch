@@ -1,11 +1,11 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
+index db5645c8..006982d4 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -23,6 +23,32 @@
- }
- 
- /// What a board does with the SoC's pin-level activity.
-+///
+@@ -62,6 +62,31 @@ impl std::str::FromStr for PowerInput {
+ /// calls [`StopRequest::request`](crate::StopRequest::request) in the callback: `run` returns
+ /// `Stop::Requested` at the end of that scheduling round, and the cycle the callback was given is
+ /// unchanged.
 +/// Hook contract for the fork-added hooks (`sdio_devices`,
 +/// `csi_frame`, and the pin-routed SPI/UART/DSI hooks beside
 +/// the upstream ones): every hook is defaulted, so an
@@ -34,7 +34,7 @@ diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
  pub trait BoardModel {
      fn name(&self) -> &'static str;
      /// GPIO output level changes, in order.
-@@ -86,19 +112,38 @@
+@@ -129,19 +154,38 @@ pub trait BoardModel {
      /// RGB565 and forwards to `lcd_frame`, so existing boards show DSI panels;
      /// a board that needs the exact bytes overrides this.
      fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
@@ -77,8 +77,8 @@ diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
                      let v = ((g as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (g as u16 >> 3);
                      out.extend_from_slice(&v.to_le_bytes());
                  }
-@@ -1532,6 +1577,26 @@
-         assert_eq!(board.display().unwrap().2[0], 0, "display off");
+@@ -2251,6 +2295,26 @@ mod configurable_tests {
+         assert!(pixels.iter().all(|&p| p == 0xFFFF), "a blank RAM, inverted");
      }
  
 +    #[test]
@@ -105,9 +105,10 @@ diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
      /// without it left `--imu-motion` doing nothing on a bare board, and a test that reads the
      /// board's own motion field cannot see that.
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index f55a24bd..b9d0d13e 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -184,6 +184,31 @@
+@@ -231,6 +231,31 @@ pub struct SdioHostTransfer {
      pub read_after_write: bool,
  }
  
@@ -137,5 +138,5 @@ diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
 +/// field order is documented here and at each hook instead
 +/// of redesigning the surface fork-locally.
  pub trait SocBus: Bus {
-     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
-     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
+     /// Install the virtual controller's hooks over `elf`'s symbols (`--ble`). Once the ELF is
+     /// accepted, a patch the previous hooks left in the flash is put back

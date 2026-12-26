@@ -1,6 +1,8 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index a0dd7010..040140b1 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -187,6 +187,11 @@
+@@ -187,6 +187,11 @@ pub struct SocBus {
      /// Host input is queued on a UART or an INT_ENA latency is pending: the only time the tick and the idle
      /// deadline look at the UARTs, so an ordinary run pays one flag test for them.
      pub(crate) uart_busy: bool,
@@ -12,7 +14,7 @@
      pub gpio_events: Option<Vec<(u64, u8, bool)>>,
      pub debug: esp_soc::DebugFlags,
      /// the core the machine is running, for the core-local CLIC window (`Soc::select_core`)
-@@ -208,7 +213,7 @@
+@@ -208,7 +213,7 @@ impl SocBus {
              mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
              code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
              periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
@@ -21,7 +23,7 @@
          }
      }
  
-@@ -334,6 +339,7 @@
+@@ -334,6 +339,7 @@ impl SocBus {
      fn clic_view(&self, a: u32) -> u32 { if self.cur_core == 1 && (CLIC_LOW..CLIC_HIGH).contains(&a) { a ^ 0x1_0000 } else { a } }
  
      fn periph_read(&mut self, addr: u32, size: u32) -> u32 {
@@ -29,7 +31,7 @@
          let a = self.clic_view(addr & !3);
          let uart = UART_FIFOS.iter().position(|&f| f == a);
          let before = uart.map(|i| self.periph.uart[i].irq());
-@@ -347,18 +353,20 @@
+@@ -347,18 +353,20 @@ impl SocBus {
      }
  
      fn periph_write(&mut self, addr: u32, v: u32, size: u32) {
@@ -51,15 +53,15 @@
              return;
          }
          // A sub-word store to a UART FIFO must not read (pop) a received byte to merge into.
-@@ -383,6 +391,7 @@
-             Some(i) => { if self.ena_latency.on_write(old_ena, self.periph.uart[i].int_ena) { self.irq_dirty = true; } else { self.uart_busy = true; } }
-             None => self.irq_dirty = true,
+@@ -385,6 +393,7 @@ impl SocBus {
          }
+         // A write that enables the receive timeout while bytes wait starts its count (`Uart::needs_time`).
+         if let Some(i) = UART_FIFOS.iter().position(|&f| f == a & !0xfff) { if self.periph.uart[i].needs_time() { self.uart_busy = true; } }
 +        self.refresh_tick_budget();   // the write may have armed something
      }
  
      /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
-@@ -396,6 +405,7 @@
+@@ -398,6 +407,7 @@ impl SocBus {
              }
          }
          for (pin, level) in self.board.input_levels() { self.irq_dirty |= self.periph.gpio.g.set_input(pin, level); }
@@ -67,7 +69,7 @@
      }
  
      /// I2S1's transmit DMA through the AHB-GDMA (trigger 4), paced by the frame rate: the frames
-@@ -684,6 +694,64 @@
+@@ -686,6 +696,64 @@ impl SocBus {
          }
      }
  
@@ -132,7 +134,7 @@
      fn devices(&mut self, cycles: u32) {
          if self.periph.spi_exec { self.run_spi(); }
          // board time first, its input edges after the peripherals (as the S3 bus does)
-@@ -782,11 +850,16 @@
+@@ -784,11 +852,16 @@ impl Bus for SocBus {
      fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
          match self.fetch_bytes(pc) { Some(r) => Ok(r), None => { self.last_fault = Some((pc, false)); Err(Fault::Unmapped) } }
      }
@@ -152,7 +154,7 @@
      }
      #[inline(always)]
      fn note_pc(&mut self, pc: u32) { self.periph.misc.cur_pc = pc; }
-@@ -1261,6 +1334,26 @@
+@@ -1263,6 +1336,26 @@ mod tests {
          assert_eq!(runs[0].1 > 0, riscv_rv32::jit::AVAILABLE && std::env::var_os("RV32_JIT").is_none_or(|v| v != "0"), "the outer loop was compiled where there is a JIT");
      }
  
@@ -179,9 +181,11 @@
      #[test]
      fn byte_writes_merge_into_clic_control_words() {
          let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 6c45f445..fa79fb50 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
-@@ -108,7 +108,7 @@
+@@ -108,7 +108,7 @@ impl<R: Revision> Soc for Esp32p4<R> {
      const ROM_ELF: &'static str = R::ROM_ELF;
      const CPU_HZ: u64 = periph::CPU_HZ;
      const CORES: usize = 2;
@@ -190,7 +194,7 @@
      const ROM_BOOT_DEFAULT: bool = true;
      /// 12-byte (dst_start, dst_end, rom_src) entries, as on the C6.
      const ROM_DATA_TABLE: &'static [&'static str] = &["_data_table_start"];
-@@ -154,15 +154,13 @@
+@@ -154,15 +154,13 @@ impl<R: Revision> Soc for Esp32p4<R> {
  
  impl esp_soc::SocBus for SocBus {
      fn cycles(&self) -> u64 { self.cycles }
@@ -212,7 +216,7 @@
      fn misc(&mut self) -> &mut Misc { &mut self.periph.misc }
      fn load_bytes(&mut self, addr: u32, data: &[u8]) -> Result<(), String> { SocBus::load_bytes(self, addr, data) }
      fn write_flash(&mut self, offset: usize, data: &[u8]) -> Result<(), String> { SocBus::write_flash(self, offset, data) }
-@@ -247,6 +245,7 @@
+@@ -247,6 +245,7 @@ impl esp_soc::SocBus for SocBus {
          self.mmu_psram_index = 0;
          self.invalidate_code();
          self.reservation = [None; 2];
@@ -220,7 +224,7 @@
          self.board.guest_reset(self.cycles, cause);
          self.attach_board_devices();                     // the board's I2C devices, on the new controller
          for area in self.debug.iter() { esp_periph::Dispatch::debug(&mut self.periph, area, true); }
-@@ -270,6 +269,7 @@
+@@ -270,6 +269,7 @@ impl esp_soc::SocBus for SocBus {
          u.host_input_queued(data);   // paced by the bus tick (`pace_uart_input`)
          self.uart_busy = true;
          self.irq_dirty |= before != u.irq();
