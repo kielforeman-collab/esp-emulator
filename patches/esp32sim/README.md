@@ -23,8 +23,8 @@ they are our delta (calls/loops/misc, FPU, PIE/MAC16, W^X,
 null-TLB, panic guard) reworked onto upstream's merged backend
 (`host.rs` + `emu-core` encoder, HOT=32 retained). See
 `docs/upstream-rebase-20261225.md`. Pristine `60e94fc` + patches
-0001–0025 applies clean and is byte-identical to the tested tree
-(0025 added 2026-12-25, see its bullet).
+0001–0026 applies clean and is byte-identical to the tested tree
+(0025 added 2026-12-25, 0026 added 2026-12-26; see their bullets).
 
 The bridge (`tools/esp-emu-bridge`) builds against that checkout via
 path dependencies, so the patch state is always visible as a diff in
@@ -567,7 +567,7 @@ other than the bridge window (destination decode error event).
 
 ## Verification (2026-12-25, RV32 JIT inline fast memory)
 
-- Pristine `60e94fc` + 0001–0025 applies clean on the HP; the five
+- Pristine `60e94fc` + 0001–0026 applies clean on the HP; the five
   files 0025 touches are byte-identical to the tested tree.
 - Tests: riscv-rv32 all suites (incl. blocks_differential and the new
   jit_fast_mem differential), esp32p4 lib 74/74, emu-core 4/4,
@@ -575,3 +575,14 @@ other than the bridge window (destination decode error event).
 - Residuals: clippy not installed on the HP toolchain; AArch64/wasm
   RV32 backends keep the helper path and were not compiled here;
   GUI-mode ratio is display-pipeline-bound (see the report).
+- `0026-rv32-block-cache-assoc.patch` (4 files, +66/-25): RV32 block
+  cache becomes 64k sets x 4 ways, multiplicative hash of halfword pc,
+  round-robin eviction; arena cap decoupled (2M insns); JIT HOT
+  32 -> 256. Profile (HP, muse 30 guest s): distinct blocks 91,062 in
+  the old 64k direct-mapped table (128 KiB aliasing period) built
+  952,449 blocks, 901,578 (95%) collisions, 0 version misses. After:
+  91,982 built, ~1.5k collisions, compiled regions 60,810 -> 12,272
+  (HOT), muse wall 19.96/20.00 s -> 19.66/19.62 s; AGC builds
+  24,797 -> 19,981, wall 1.70/1.71 s -> 1.78/1.79 s (HOT cost,
+  AGC headroom is large). See
+  `docs/core-speed-block-cache-report.md`.
