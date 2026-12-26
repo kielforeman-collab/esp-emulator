@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use winit::keyboard::KeyCode;
 
-/// Display scaling. pixels ties the texture filter to the scaling
-/// mode (pixels 0.17 `ScalingRenderer`): PixelPerfect uses the
+/// Display scaling. surface.rs ties the texture filter to the scaling
+/// mode (surface.rs): PixelPerfect uses the
 /// nearest-neighbour sampler with integer scaling and a letterbox
 /// border; Fill uses the linear sampler and scales (aspect
 /// preserved) to fit the window. Nearest is the default — it is
@@ -37,10 +37,10 @@ impl Default for Scaling {
 }
 
 impl Scaling {
-    pub fn pixels_mode(self) -> pixels::ScalingMode {
+    pub fn pixels_mode(self) -> crate::surface::ScalingMode {
         match self {
-            Scaling::Nearest => pixels::ScalingMode::PixelPerfect,
-            Scaling::Linear => pixels::ScalingMode::Fill,
+            Scaling::Nearest => crate::surface::ScalingMode::PixelPerfect,
+            Scaling::Linear => crate::surface::ScalingMode::Fill,
         }
     }
 

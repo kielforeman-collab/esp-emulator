@@ -18,7 +18,7 @@ use crate::frame::{Frame, SharedFrame};
 use crate::input::window_to_guest;
 use crate::library;
 use crate::settings::{self, BindingAction};
-use pixels::Pixels;
+use crate::surface::Pixels;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -258,7 +258,7 @@ fn present_accounting(
 /// reported while actually presenting).
 pub(crate) struct App {
     pub(crate) window: Arc<Window>,
-    pub(crate) pixels: Pixels<'static>,
+    pub(crate) pixels: Pixels,
     pub(crate) pixels_width: u32,
     pub(crate) pixels_height: u32,
     pub(crate) chrome: Chrome,
@@ -317,6 +317,8 @@ pub(crate) struct App {
     /// stay in the same order of magnitude as elapsed seconds,
     /// not 10k+/s.
     pub(crate) chrome_passes: Arc<AtomicU64>,
+    pub(crate) upload_bytes: Arc<AtomicU64>,
+    pub(crate) upload_bands: Arc<AtomicU64>,
     // Event-loop state.
     pub(crate) last_presented_gen: u64,
     pub(crate) last_title_update: Instant,
@@ -388,10 +390,9 @@ pub(crate) struct App {
     pub(crate) recent_tap: Option<(u16, u16, Instant)>,
 }
 
-
 /// Minimum interval between chrome-only (no new guest frame,
 /// no unevaluated input) egui passes. Each such pass re-uploads
-/// the whole guest texture (`pixels` `write_texture`, 4 MiB at
+/// the whole guest texture (4 MiB at
 /// 1280x800) and re-renders/presents the full surface, so at
 /// the old 16 ms cap a static guest still cost ~59 full
 /// uploads/s plus an egui pass each (HP muse profile
@@ -1122,12 +1123,14 @@ impl App {
             // Belt and braces for the same panic path:
             // never copy into a buffer of a different
             // size than the frame.
-            if self.pixels.frame_mut().len() == f.rgba.len() {
-                self.pixels.frame_mut().copy_from_slice(&f.rgba);
+            if self.pixels.frame().len() == f.rgba.len() {
+                // Dirty-band path: diff rows, copy + queue
+                // only changed bands for upload.
+                self.pixels.update_frame(&f.rgba);
             } else {
                 log_warn!(
                     "gui: frame buffer {} bytes != guest frame {} bytes; skipping copy",
-                    self.pixels.frame_mut().len(),
+                    self.pixels.frame().len(),
                     f.rgba.len()
                 );
             }
@@ -1341,17 +1344,16 @@ impl App {
             // it, one present. A chrome-only redraw still
             // presents the current guest frame — that is not
             // a new guest present and is not counted.
-            let render_result = self.pixels.render_with(|encoder, view, context| {
-                context.scaling_renderer.render(encoder, view);
-                let pass = encoder.begin_render_pass(&pixels::wgpu::RenderPassDescriptor {
+            let render_result = self.pixels.render_with(|encoder, view| {
+                let pass = encoder.begin_render_pass(&crate::surface::wgpu::RenderPassDescriptor {
                     label: Some("egui"),
-                    color_attachments: &[Some(pixels::wgpu::RenderPassColorAttachment {
+                    color_attachments: &[Some(crate::surface::wgpu::RenderPassColorAttachment {
                         view,
                         depth_slice: None,
                         resolve_target: None,
-                        ops: pixels::wgpu::Operations {
-                            load: pixels::wgpu::LoadOp::Load,
-                            store: pixels::wgpu::StoreOp::Store,
+                        ops: crate::surface::wgpu::Operations {
+                            load: crate::surface::wgpu::LoadOp::Load,
+                            store: crate::surface::wgpu::StoreOp::Store,
                         },
                     })],
                     depth_stencil_attachment: None,
@@ -1425,11 +1427,15 @@ impl App {
     /// semantics, and it is what both arms do now.
     fn present(
         &mut self,
-        render_result: Result<(), pixels::Error>,
+        render_result: Result<(), crate::surface::Error>,
         guest_dirty: bool,
         content: bool,
         gen: u64,
     ) {
+        self.upload_bytes
+            .store(self.pixels.upload_bytes(), Ordering::Relaxed);
+        self.upload_bands
+            .store(self.pixels.upload_bands(), Ordering::Relaxed);
         match render_result {
             Ok(()) => {
                 if guest_dirty {

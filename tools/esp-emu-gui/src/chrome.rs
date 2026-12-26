@@ -8,7 +8,7 @@
 //! texture, not through it: the guest framebuffer still goes
 //! through `pixels`' scaling renderer untouched, and egui
 //! draws its panels in a second render pass on the same
-//! surface (via `Pixels::render_with`, sharing pixels' wgpu
+//! surface (via `Pixels::render_with`, sharing surface.rs wgpu
 //! 29 device — which is why this crate pins egui 0.35).
 //! Hiding the chrome skips the egui pass entirely. With the
 //! drawers closed (the default) the guest is full-bleed
@@ -221,7 +221,7 @@ pub struct ChromeFrame {
 impl Chrome {
     pub fn new(
         window: &winit::window::Window,
-        pixels: &pixels::Pixels,
+        pixels: &crate::surface::Pixels,
         settings: Settings,
         boards: Vec<String>,
         firmware_files: Vec<String>,
@@ -423,7 +423,7 @@ impl Chrome {
     pub fn frame(
         &mut self,
         window: &winit::window::Window,
-        pixels: &pixels::Pixels,
+        pixels: &crate::surface::Pixels,
         hud: &HudData,
         console: &ConsoleLog,
     ) -> Option<ChromeFrame> {
@@ -491,12 +491,11 @@ impl Chrome {
             size_in_pixels: [size.width, size.height],
             pixels_per_point,
         };
-        let mut encoder =
-            pixels
-                .device()
-                .create_command_encoder(&pixels::wgpu::CommandEncoderDescriptor {
-                    label: Some("egui_upload"),
-                });
+        let mut encoder = pixels.device().create_command_encoder(
+            &crate::surface::wgpu::CommandEncoderDescriptor {
+                label: Some("egui_upload"),
+            },
+        );
         let cbs = self.renderer.update_buffers(
             pixels.device(),
             pixels.queue(),
@@ -1636,7 +1635,7 @@ impl Chrome {
 
     pub fn render(
         &self,
-        pass: &mut pixels::wgpu::RenderPass<'static>,
+        pass: &mut crate::surface::wgpu::RenderPass<'static>,
         paint_jobs: &[egui::ClippedPrimitive],
         screen_descriptor: &egui_wgpu::ScreenDescriptor,
     ) {
