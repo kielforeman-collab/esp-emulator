@@ -1,0 +1,661 @@
+diff --git a/emu-core/src/bus.rs b/emu-core/src/bus.rs
+index 6b88c98..6f59228 100644
+--- a/emu-core/src/bus.rs
++++ b/emu-core/src/bus.rs
+@@ -294,6 +294,20 @@ pub trait Bus {
+     /// `Some` bus just stays slow. `Some` asserts the full contract on [`Bus`],
+     /// [`FastMem`] and [`TlbEntry`]; when in doubt return `None`.
+     fn fast_mem(&mut self) -> Option<FastMem> { None }
++    /// A plain-memory access at `addr` just succeeded through an accessor on behalf of
++    /// generated code (the RV32 JIT's load/store helpers): the bus may publish a
++    /// [`TlbEntry`] for it in the table `fast_mem` returns, so the next access to the
++    /// same mapping is a probe hit instead of a helper call. Default: publish nothing.
++    /// A bus that publishes must clear entries whose mapping stops being true (remap,
++    /// resize, reset) before generated code can probe again; see [`TlbEntry`].
++    fn note_plain_access(&mut self, addr: u32) { let _ = addr; }
++    /// A word generated code must clear when a plain store lands on the reservation it
++    /// names, or null for no watch. The word holds `(addr & !3) | 2` for a held
++    /// reservation of that word by another hart and `1` for none; a generated store
++    /// whose address matches the named word stores `1` before it returns, exactly as
++    /// the accessor path breaks the reservation. Only meaningful alongside a `Some`
++    /// `fast_mem`; the pointer follows its validity window.
++    fn fast_store_watch(&mut self) -> *mut u32 { std::ptr::null_mut() }
+     /// Copy guest memory at `addr` into `out` in one piece when the whole range is plain
+     /// memory with no device behind it. `false` changes nothing and means the caller must use
+     /// the per-access reads, which also report where a fault is. A fast path for vector loads.
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 9d2261b..227af6f 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -11,7 +11,7 @@
+ //! cores run decoded blocks and their JIT (EX265, EX269).
+ 
+ use crate::periph::Peripherals;
+-use riscv_rv32::bus::{Bus, Fault};
++use riscv_rv32::bus::{tlb_index, Bus, FastMem, Fault, TlbEntry, TLB_ENTRIES};
+ 
+ pub const ROM_LOW: u32 = 0x4FC0_0000;
+ pub const ROM_HIGH: u32 = 0x4FC2_0000;
+@@ -226,8 +226,13 @@ pub struct SocBus {
+     pub debug: esp_soc::DebugFlags,
+     /// the core the machine is running, for the core-local CLIC window (`Soc::select_core`)
+     pub cur_core: usize,
+-    /// each hart's LR reservation (the word); a store by the other hart to it breaks it
+-    pub reservation: [Option<u32>; 2],
++    /// each hart's LR reservation, encoded for generated code (`Bus::fast_store_watch`):
++    /// `(word & !3) | 2` held, 1 none; a store by the other hart to it breaks it
++    pub reservation: [u32; 2],
++    /// Fast-memory TLB for the RV32 JIT's inline loads/stores (`Bus::fast_mem`): plain
++    /// mappings published by `note_plain_access`, cleared whenever a mapping can move
++    /// (MMU write, resize, `invalidate_code`)
++    tlb: Box<[TlbEntry; TLB_ENTRIES]>,
+     /// the core whose store requested the pending software reset, and that store's PC
+     pub reset_request: Option<(usize, u32)>,
+     /// where each core was when the reset took effect (`SocBus::note_core_pcs`)
+@@ -248,7 +253,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [None; 2], reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, scanout_pool: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [1; 2], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -288,7 +293,53 @@ impl SocBus {
+ 
+     /// Decoded code may no longer match anything: after loading or changing memory, the MMUs or
+     /// the memory sizes from outside the guest's own accesses.
+-    pub fn invalidate_code(&mut self) { for v in &mut self.code_ver { *v = v.wrapping_add(1); } }
++    pub fn invalidate_code(&mut self) {
++        for v in &mut self.code_ver { *v = v.wrapping_add(1); }
++        self.tlb.fill(TlbEntry::EMPTY);
++    }
++
++    /// Publish the plain mapping at `addr` in the fast-memory TLB, if it has one:
++    /// a whole fixed region, or one 64 KiB MMU page of flash (read-only) or PSRAM,
++    /// clipped to what is backed. The uncached alias publishes under its own
++    /// addresses, pointing at the same bytes and versions.
++    fn fill_tlb(&mut self, addr: u32) {
++        let alias = if (0x8000_0000..0x9000_0000).contains(&addr) { UNCACHED_OFFSET } else { 0 };
++        let a = addr - alias;
++        // (lo, hi, base, vbase, writable) in canonical addresses
++        let m: Option<(u32, u32, *mut u8, u32, u16)> = match a {
++            L2MEM_LOW..=0x4FFB_FFFF => Some((L2MEM_LOW, L2MEM_HIGH, self.l2mem.as_mut_ptr(), L2_CODE as u32, 1)),
++            TCM_LOW..=0x3010_1FFF => Some((TCM_LOW, TCM_HIGH, self.tcm.as_mut_ptr(), TCM_CODE as u32, 1)),
++            LP_RAM_LOW..=0x5010_FFFF => Some((LP_RAM_LOW, LP_RAM_HIGH, self.lp_ram.as_mut_ptr(), LP_CODE as u32, 1)),
++            ROM_LOW..=0x4FC1_FFFF => Some((ROM_LOW, ROM_HIGH, self.rom.as_mut_ptr(), ROM_CODE as u32, 0)),
++            LP_ROM_LOW..=0x5010_3FFF => Some((LP_ROM_LOW, LP_ROM_HIGH, self.lp_rom.as_mut_ptr(), ROM_CODE as u32, 0)),
++            FLASH_LOW..=0x43FF_FFFF => {
++                let page = ((a - FLASH_LOW) >> MMU_PAGE_SHIFT) as usize;
++                let entry = self.mmu_flash[page];
++                let phys = ((entry & MMU_FLASH_PAGE_MASK) as usize) << MMU_PAGE_SHIFT;
++                (entry & MMU_FLASH_VALID != 0 && phys < self.flash.len()).then(|| {
++                    let lo = FLASH_LOW + ((page as u32) << MMU_PAGE_SHIFT);
++                    let hi = lo + ((1 << MMU_PAGE_SHIFT).min(self.flash.len() - phys) as u32);
++                    // SAFETY: phys < flash.len() (checked), so the pointer is in the allocation
++                    (lo, hi, unsafe { self.flash.as_mut_ptr().add(phys) }, (FLASH_CODE + page) as u32, 0)
++                })
++            }
++            PSRAM_LOW..=0x4BFF_FFFF => self.psram_phys(a).map(|off| {
++                let phys = off & !0xffff;
++                let lo = a & !0xffff;
++                let hi = lo + ((1 << MMU_PAGE_SHIFT).min(self.psram.len() - phys) as u32);
++                // SAFETY: phys <= off < psram.len() (psram_phys checked off)
++                (lo, hi, unsafe { self.psram.as_mut_ptr().add(phys) }, (PSRAM_CODE + (phys >> CODE_PAGE_SHIFT)) as u32, 1)
++            }),
++            _ => None,
++        };
++        let Some((lo, hi, base, vbase, writable)) = m else { return };
++        let entry = TlbEntry { lo: lo + alias, hi: hi + alias, base, vbase, writable, code: 1, off: 0, src: 0,
++            #[cfg(target_arch = "wasm32")] span: 0 }.with_span();
++        let slot = &mut self.tlb[tlb_index(addr)];
++        if slot.lo != entry.lo || slot.hi != entry.hi || slot.base != entry.base || slot.writable != entry.writable {
++            *slot = entry;
++        }
++    }
+ 
+     /// `bytes` of PSRAM (0 = none), zeroed, with a code version per page. The versions never
+     /// shrink: compiled code reads them without a bounds check.
+@@ -357,13 +408,16 @@ impl SocBus {
+             (Mmu::Flash, SPI_MMU_ITEM_INDEX) => self.mmu_flash_index = v & 0x3ff,
+             (Mmu::Flash, _) => {
+                 let i = self.mmu_flash_index as usize % MMU_ENTRIES;
+-                if self.mmu_flash[i] != v & 0x3fff { self.mmu_flash[i] = v & 0x3fff; self.code_ver[FLASH_CODE + i] = self.code_ver[FLASH_CODE + i].wrapping_add(1); }
++                if self.mmu_flash[i] != v & 0x3fff { self.mmu_flash[i] = v & 0x3fff; self.code_ver[FLASH_CODE + i] = self.code_ver[FLASH_CODE + i].wrapping_add(1); self.tlb.fill(TlbEntry::EMPTY); }
+             }
+             (Mmu::Psram, SPI_MMU_ITEM_INDEX) => self.mmu_psram_index = v & 0x3ff,
+             (Mmu::Psram, _) => {
+                 let i = self.mmu_psram_index as usize % MMU_ENTRIES;
+                 let old = std::mem::replace(&mut self.mmu_psram[i], v & 0x1fff);
+-                if old != v & 0x1fff && old & MMU_PSRAM_VALID != 0 { bump(&mut self.code_ver, PSRAM_CODE, ((old & MMU_PSRAM_PAGE_MASK) as usize) << MMU_PAGE_SHIFT, 1 << MMU_PAGE_SHIFT); }
++                if old != v & 0x1fff {
++                    self.tlb.fill(TlbEntry::EMPTY);
++                    if old & MMU_PSRAM_VALID != 0 { bump(&mut self.code_ver, PSRAM_CODE, ((old & MMU_PSRAM_PAGE_MASK) as usize) << MMU_PAGE_SHIFT, 1 << MMU_PAGE_SHIFT); }
++                }
+             }
+         }
+     }
+@@ -1275,8 +1329,8 @@ impl SocBus {
+     /// A store by the running hart breaks the other hart's reservation of the same word.
+     #[inline(always)]
+     fn break_reservation(&mut self, addr: u32) {
+-        let other = &mut self.reservation[self.cur_core ^ 1];
+-        if *other == Some(addr & !3) { *other = None; }
++        let other = &mut self.reservation[(self.cur_core & 1) ^ 1];
++        if *other == (addr & !3) | 2 { *other = 1; }
+     }
+ }
+ 
+@@ -1304,8 +1358,16 @@ impl Bus for SocBus {
+     /// `fetch` without its fault record.
+     #[inline(always)]
+     fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch_bytes(pc) }
+-    fn reserve(&mut self, addr: u32) { self.reservation[self.cur_core] = Some(addr & !3); }
+-    fn reservation_held(&mut self, addr: u32) -> bool { self.reservation[self.cur_core].take() == Some(addr & !3) }
++    fn reserve(&mut self, addr: u32) { self.reservation[self.cur_core & 1] = (addr & !3) | 2; }
++    fn reservation_held(&mut self, addr: u32) -> bool {
++        std::mem::replace(&mut self.reservation[self.cur_core & 1], 1) == (addr & !3) | 2
++    }
++    fn fast_mem(&mut self) -> Option<FastMem> {
++        // SMP access stats count accessor calls; inline hits would undercount them
++        (!self.smp_stats).then(|| FastMem { tlb: self.tlb.as_ptr(), page_ver: self.code_ver.as_mut_ptr() })
++    }
++    fn note_plain_access(&mut self, addr: u32) { self.fill_tlb(addr); }
++    fn fast_store_watch(&mut self) -> *mut u32 { &mut self.reservation[(self.cur_core & 1) ^ 1] }
+     fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+         if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 2 } else { 0 }] += 1; }
+         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 1) as u8); }
+@@ -2159,4 +2221,58 @@ mod tests {
+         assert_eq!(b.read32(ctrl).unwrap(), 0x40c0_0100);
+         assert_eq!(b.read8(ctrl + 3).unwrap(), 0x40);
+     }
++
++    /// Fast-memory TLB publication for the RV32 JIT: plain mappings fill on
++    /// access (L2 whole, one PSRAM/flash MMU page clipped to backing, alias
++    /// under its own addresses), an MMU remap or `invalidate_code` clears
++    /// every entry, and the store watch names the other hart's reservation.
++    #[test]
++    fn fast_mem_tlb_fills_and_clears_on_remap() {
++        let mut b = SocBus::new(0x2_0000, [0; 6], (1, 0));
++        b.resize_psram(0x2_0000);
++        b.mmu_psram[2] = MMU_PSRAM_VALID | 1;
++        b.mmu_flash[1] = MMU_FLASH_VALID | 1;
++        let slot = |b: &SocBus, a: u32| b.tlb[tlb_index(a)];
++        b.note_plain_access(L2MEM_LOW + 0x1234);
++        let e = slot(&b, L2MEM_LOW + 0x1234);
++        assert_eq!((e.lo, e.hi, e.writable, e.vbase), (L2MEM_LOW, L2MEM_HIGH, 1, L2_CODE as u32));
++        assert_eq!(e.base, b.l2mem.as_mut_ptr());
++        b.note_plain_access(PSRAM_LOW + 0x2_0100);
++        let e = slot(&b, PSRAM_LOW + 0x2_0100);
++        assert_eq!((e.lo, e.hi, e.writable), (PSRAM_LOW + 0x2_0000, PSRAM_LOW + 0x3_0000, 1));
++        assert_eq!(e.vbase, (PSRAM_CODE + (0x1_0000 >> CODE_PAGE_SHIFT)) as u32);
++        // SAFETY: comparing pointers only
++        assert_eq!(e.base, unsafe { b.psram.as_mut_ptr().add(0x1_0000) });
++        b.note_plain_access(FLASH_LOW + 0x1_0040);
++        let e = slot(&b, FLASH_LOW + 0x1_0040);
++        assert_eq!((e.lo, e.hi, e.writable), (FLASH_LOW + 0x1_0000, FLASH_LOW + 0x2_0000, 0));
++        b.note_plain_access(0x8FF0_0100); // L2 uncached alias
++        let e = slot(&b, 0x8FF0_0100);
++        assert_eq!((e.lo, e.hi), (L2MEM_LOW + UNCACHED_OFFSET, L2MEM_HIGH + UNCACHED_OFFSET));
++        assert_eq!(e.base, b.l2mem.as_mut_ptr());
++        // a peripheral address publishes nothing
++        b.note_plain_access(0x500C_A000);
++        assert!(slot(&b, 0x500C_A000).hi <= slot(&b, 0x500C_A000).lo
++            || slot(&b, 0x500C_A000).lo != 0x500C_A000 & !0xffff);
++        // remapping the PSRAM page clears the table
++        b.periph_write(PSRAM_MSPI0 + SPI_MMU_ITEM_INDEX, 2, 4);
++        b.periph_write(PSRAM_MSPI0 + SPI_MMU_ITEM_CONTENT, MMU_PSRAM_VALID, 4);
++        assert!(b.tlb.iter().all(|e| e.hi <= e.lo), "MMU remap cleared the TLB");
++        // and so does invalidate_code
++        b.note_plain_access(L2MEM_LOW);
++        assert!(b.tlb.iter().any(|e| e.hi > e.lo));
++        b.invalidate_code();
++        assert!(b.tlb.iter().all(|e| e.hi <= e.lo));
++        // the watch is the other hart's reservation slot, encoded
++        b.cur_core = 0;
++        b.reserve(L2MEM_LOW + 0x40);
++        b.cur_core = 1;
++        assert_eq!(unsafe { *b.fast_store_watch() }, (L2MEM_LOW + 0x40) | 2);
++        b.cur_core = 0;
++        assert_eq!(unsafe { *b.fast_store_watch() }, 1);
++        // SMP stats refuse fast memory (inline hits would undercount)
++        assert!(b.fast_mem().is_some());
++        b.smp_stats = true;
++        assert!(b.fast_mem().is_none());
++    }
+ }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 69fc7b2..9c32d45 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -248,7 +248,7 @@ impl esp_soc::SocBus for SocBus {
+         self.mmu_flash_index = 0;
+         self.mmu_psram_index = 0;
+         self.invalidate_code();
+-        self.reservation = [None; 2];
++        self.reservation = [1; 2];
+         self.reset_tick_state();
+         self.board.guest_reset(self.cycles, cause);
+         self.attach_board_devices();                     // the board's I2C devices, on the new controller
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index edc9668..2ed1a21 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -15,8 +15,12 @@
+ //! - Integer, multiply/divide, bit-manipulation and control-transfer instructions are host code
+ //!   (`mulhsu`, `cpop` and `orc.b` are host code on x86-64 — `cpop` only where the host has
+ //!   `popcnt`, else it takes the helper — and helper calls on the other backends).
+-//!   Loads and stores call `h_load`/`h_store`, which make the interpreter's bus access and trap
+-//!   exactly; everything else calls `h_exec` (`exec::exec_insn`). The region ends
++//!   Loads and stores probe the bus's fast-memory TLB (`Bus::fast_mem`) inline on the
++//!   x86-64 backend — a hit is the plain-memory access itself, version bump and
++//!   reservation break included — and call `h_load`/`h_store` on a miss, which make the
++//!   interpreter's bus access, trap exactly, and let the bus publish the mapping
++//!   (`Bus::note_plain_access`) for the next probe. Everything else calls `h_exec`
++//!   (`exec::exec_insn`). The region ends
+ //!   after a helper as the loop would end it: on a trap, on `block_break`, after a hardware-loop
+ //!   instruction, and (checked in the compiled code) after a store that moved its block's code
+ //!   versions with instructions left in the block.
+@@ -45,6 +49,7 @@ use crate::bus::Bus;
+ use crate::decode::{Insn, Op};
+ use crate::state::{exc, Cpu};
+ use emu_core::core::pc_bit;
++use emu_core::bus::{TlbEntry, TLB_ENTRIES};
+ use emu_core::Trap;
+ 
+ /// Why `Jit::compile` made no code: no room left (the caller discards all of it and tries again),
+@@ -78,11 +83,23 @@ pub struct Ctx {
+     pub last_pc: u32,
+     /// the bus's code versions (`Bus::page_versions`)
+     pub pv: *const u32,
++    /// the bus's fast-memory TLB (`Bus::fast_mem`), or an all-empty table when it
++    /// publishes none: compiled probes then always miss into the helpers, so code
++    /// compiled against a fast bus stays exact on a slow one (bus switch)
++    pub tlb: *const TlbEntry,
++    /// the reservation word a generated store must clear (`Bus::fast_store_watch`)
++    pub watch: *mut u32,
+     pub trap: Option<Trap>,
+ }
+ 
++/// The probe table for a bus with no fast memory: every entry empty, every probe a miss.
++static EMPTY_TLB: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
++
+ impl Ctx {
+-    pub fn new<B: Bus>(bus: &B) -> Ctx { Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), trap: None } }
++    pub fn new<B: Bus>(bus: &mut B) -> Ctx {
++        let tlb = bus.fast_mem().map_or(EMPTY_TLB.as_ptr(), |f| f.tlb);
++        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), trap: None }
++    }
+ }
+ 
+ 
+@@ -155,7 +172,7 @@ extern "C" fn h_load<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32,
+             _ => bus.read16(va).map(|v| v as u32),
+         };
+         match r {
+-            Ok(v) => { cpu.retired_count += 1; v as u64 | if bus.block_break() { (STOP as u64) << 32 } else { 0 } }
++            Ok(v) => { bus.note_plain_access(va); cpu.retired_count += 1; v as u64 | if bus.block_break() { (STOP as u64) << 32 } else { 0 } }
+             Err(_) => {
+                 let c = exc::LOAD_ACCESS_FAULT;
+                 cpu.trap(c, va, pc); ctx.trap = Some(Trap::Exception(c)); (TRAP as u64) << 32
+@@ -175,6 +192,7 @@ extern "C" fn h_store<B: Bus>(cpu: *mut Cpu, bus: *mut B, ctx: *mut Ctx, va: u32
+             let c = exc::STORE_ACCESS_FAULT;
+             cpu.trap(c, va, pc); ctx.trap = Some(Trap::Exception(c)); return TRAP;
+         }
++        bus.note_plain_access(va);
+         cpu.retired_count += 1;
+         if bus.block_break() { STOP } else { END }
+     }, TRAP)
+@@ -393,9 +411,11 @@ mod x64 {
+     }
+ 
+     // stack slots (frame is 48 bytes; [rsp] is h_store's seventh argument)
++    const TLB: u8 = 8;
+     const REM: u8 = 16;
+     const PV: u8 = 24;
+     const STATUS: u8 = 32;
++    const WATCH: u8 = 40;
+ 
+     #[derive(Clone, Copy)]
+     struct Label(u32);
+@@ -456,6 +476,25 @@ mod x64 {
+         }
+     }
+ 
++    /// TLB probe for a `size`-byte access at va in ecx (preserved): on a hit r10 is
++    /// the entry, r11 its base and eax the offset in it; on a miss, jump to `slow`
++    /// with ecx (and r8d, a store's value) untouched. The slot is the bus contract's
++    /// `tlb_index`; the whole access must lie in [lo, hi).
++    fn probe(e: &mut E, size: u32, slow: Label) {
++        e.b(&[0x89, 0xc8, 0xc1, 0xe8, 16]);         // mov eax, ecx; shr eax, 16
++        e.b(&[0x89, 0xca, 0xc1, 0xea, 24]);         // mov edx, ecx; shr edx, 24
++        e.b(&[0x31, 0xd0, 0x25]); e.i32((TLB_ENTRIES - 1) as u32); // xor eax, edx; and eax, 511
++        e.b(&[0xc1, 0xe0, 5]);                      // shl eax, 5 (entry = 32 bytes)
++        e.b(&[0x4c, 0x8b, 0x54, 0x24, TLB]);        // mov r10, [rsp+TLB]
++        e.b(&[0x4d, 0x8d, 0x14, 0x02]);             // lea r10, [r10+rax]
++        e.b(&[0x41, 0x3b, 0x0a]); e.jcc(CC_B, slow);   // cmp ecx, [r10+lo]; jb slow
++        e.b(&[0x41, 0x3b, 0x4a, 4]); e.jcc(CC_AE, slow); // cmp ecx, [r10+hi]; jae slow
++        e.b(&[0x41, 0x8b, 0x42, 4, 0x29, 0xc8]);    // mov eax, [r10+hi]; sub eax, ecx
++        e.b(&[0x83, 0xf8, size as u8]); e.jcc(CC_B, slow); // cmp eax, size; jb slow
++        e.b(&[0x89, 0xc8]); e.b(&[0x41, 0x2b, 0x02]); // mov eax, ecx; sub eax, [r10] (offset)
++        e.b(&[0x4d, 0x8b, 0x5a, 8]);                // mov r11, [r10+base]
++    }
++
+     fn emit(r: &Region, tables: &[Box<[Insn]>], popcnt: bool) -> (Vec<u8>, Vec<usize>) {
+         let mut e = E::new();
+         let epilogue = e.label();
+@@ -473,6 +512,10 @@ mod x64 {
+             e.b(&[0x45, 0x31, 0xff]);                                  // xor r15d, r15d (used)
+             e.b(&[0x49, 0x8b, 0x46, offset_of!(Ctx, pv) as u8]);       // mov rax, [r14+pv]
+             e.b(&[0x48, 0x89, 0x44, 0x24, PV]);                        // mov [rsp+PV], rax
++            e.b(&[0x49, 0x8b, 0x46, offset_of!(Ctx, tlb) as u8]);      // mov rax, [r14+tlb]
++            e.b(&[0x48, 0x89, 0x44, 0x24, TLB]);                       // mov [rsp+TLB], rax
++            e.b(&[0x49, 0x8b, 0x46, offset_of!(Ctx, watch) as u8]);    // mov rax, [r14+watch]
++            e.b(&[0x48, 0x89, 0x44, 0x24, WATCH]);                     // mov [rsp+WATCH], rax
+             e.jmp(l);
+         }
+         let mut exits: Vec<Exit> = Vec::new();
+@@ -521,6 +564,18 @@ mod x64 {
+                 Kind::Load(w) => {
+                     p.insns += 1;
+                     ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32); // va in ecx
++                    // Inline TLB probe (ecx = va, preserved for the helper): a hit is
++                    // the plain access itself and retires here; a miss falls into
++                    // h_load, which traps exactly and publishes the mapping.
++                    let slow = e.label(); let done = e.label();
++                    probe(e, [1, 2, 4, 1, 2][w as usize], slow);
++                    e.b(&[0x41, match w { 0 => 0x0f, 1 => 0x0f, 2 => 0x8b, 3 => 0x0f, _ => 0x0f },
++                          match w { 0 => 0xbe, 1 => 0xbf, 2 => 0x04, 3 => 0xb6, _ => 0xb7 }]);
++                    if w == 2 { e.b(&[0x03]); } else { e.b(&[0x04, 0x03]); } // [r11+rax]
++                    st_eax(e, i.rd);
++                    add_counter(e, offset_of!(Cpu, retired_count), 1); // the helper counts its own on the slow path
++                    e.jmp(done);
++                    e.bind(slow);
+                     helper_args(e);
+                     e.b(&[0x41, 0xb8]); e.i32(pc);          // mov r8d, pc
+                     e.b(&[0x41, 0xb9]); e.i32(w);           // mov r9d, kind
+@@ -534,11 +589,49 @@ mod x64 {
+                     e.b(&[0x85, 0xd2]);                     // test edx, edx
+                     let out = e.label(); e.jcc(CC_NE, out);
+                     exits.push(Exit { at: out, k: k32, pc, pend: p, set_pc: Some(next), status: None });
++                    e.bind(done);
+                 }
+                 Kind::Store(w) => {
+                     p.insns += 1;
+                     ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
+                     if i.rs2 == 0 { e.b(&[0x45, 0x31, 0xc0]); } else { e.b(&[0x44, 0x8b, 0x83]); e.i32(xo(i.rs2)); } // mov r8d, value
++                    // Inline TLB probe (ecx = va, r8d = value, both preserved): a
++                    // writable hit clear of the version-page edges stores, breaks
++                    // the other hart's reservation of the word and bumps the code
++                    // version, as the bus store does; anything else is h_store's.
++                    let slow = e.label(); let done = e.label();
++                    let size = [1u32, 2, 4][w as usize];
++                    probe(e, size, slow);
++                    e.b(&[0x66, 0x41, 0x83, 0x7a, offset_of!(TlbEntry, writable) as u8, 0]); // cmp word [r10+writable], 0
++                    e.jcc(CC_E, slow);
++                    e.b(&[0x89, 0xc8, 0x25]); e.i32(0xff);  // mov eax, ecx; and eax, 255
++                    e.b(&[0x83, 0xe8, 3]);                  // sub eax, 3 (prev-page rule)
++                    e.b(&[0x3d]); e.i32(256 - 3 - size);    // cmp eax, 253-size
++                    e.jcc(0x7, slow);                       // ja slow (edge/crossing)
++                    // reservation break: clear the watch word if it names this word
++                    e.b(&[0x48, 0x8b, 0x54, 0x24, WATCH]);  // mov rdx, [rsp+WATCH]
++                    e.b(&[0x48, 0x85, 0xd2]);               // test rdx, rdx
++                    let watched = e.label(); e.jcc(CC_NE, watched);
++                    let stored = e.label(); e.jmp(stored);
++                    e.bind(watched);
++                    e.b(&[0x89, 0xc8, 0x83, 0xe0, 0xfc, 0x83, 0xc8, 2]); // eax = (va & !3) | 2
++                    e.b(&[0x39, 0x02]);                     // cmp [rdx], eax
++                    e.jcc(CC_NE, stored);
++                    e.b(&[0xc7, 0x02]); e.i32(1);           // mov dword [rdx], 1
++                    e.bind(stored);
++                    e.b(&[0x89, 0xc8]); e.b(&[0x41, 0x2b, 0x02]); // mov eax, ecx; sub eax, [r10] (offset)
++                    match w {
++                        0 => e.b(&[0x45, 0x88, 0x04, 0x03]),       // mov [r11+rax], r8b
++                        1 => e.b(&[0x66, 0x45, 0x89, 0x04, 0x03]), // mov [r11+rax], r8w
++                        _ => e.b(&[0x45, 0x89, 0x04, 0x03]),       // mov [r11+rax], r8d
++                    }
++                    e.b(&[0xc1, 0xe8, 8]);                  // shr eax, 8
++                    e.b(&[0x41, 0x03, 0x42, offset_of!(TlbEntry, vbase) as u8]); // add eax, [r10+vbase]
++                    e.b(&[0x48, 0x8b, 0x54, 0x24, PV]);     // mov rdx, [rsp+PV]
++                    e.b(&[0xff, 0x04, 0x82]);               // inc dword [rdx+rax*4]
++                    add_counter(e, offset_of!(Cpu, retired_count), 1); // as the load hit
++                    e.jmp(done);
++                    e.bind(slow);
+                     helper_args(e);
+                     e.b(&[0x41, 0xb9]); e.i32(pc);          // mov r9d, pc
+                     e.b(&[0xc7, 0x04, 0x24]); e.i32(w);     // mov [rsp], kind (7th arg)
+@@ -550,6 +643,7 @@ mod x64 {
+                     e.b(&[0x85, 0xc0]);                     // test eax, eax
+                     let out = e.label(); e.jcc(CC_NE, out);
+                     exits.push(Exit { at: out, k: k32, pc, pend: p, set_pc: Some(next), status: None });
++                    e.bind(done);
+                     if more {
+                         let stale = e.label();
+                         check_versions(e, b, stale);
+diff --git a/riscv-rv32/tests/jit_fast_mem.rs b/riscv-rv32/tests/jit_fast_mem.rs
+new file mode 100644
+index 0000000..6627f9c
+--- /dev/null
++++ b/riscv-rv32/tests/jit_fast_mem.rs
+@@ -0,0 +1,221 @@
++//! RV32 JIT inline TLB-probe loads/stores against the interpreter: a bus that
++//! publishes fast memory (whole-RAM writable entry, a read-only ROM page, the
++//! reservation watch word) must leave bit-identical state to stepping, across
++//! misaligned accesses, version-page edge stores, self-modifying code, a store
++//! to the read-only page (trap), and a plain store breaking another hart's
++//! reservation through the watch word.
++use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
++use emu_core::{Bus, Core, Fault, Trap};
++use riscv_rv32::Cpu;
++
++const RAM: u32 = 0x4038_0000;
++const RAM_SIZE: usize = 0x1_0000;
++const ROM: u32 = 0x4000_0000;
++const CODE: u32 = RAM + 0x1000;
++const DATA: u32 = RAM + 0x8000;
++
++#[derive(Clone)]
++struct FastBus {
++    ram: Vec<u8>,
++    rom: Vec<u8>,
++    ver: Vec<u32>,
++    tlb: Vec<TlbEntry>,
++    watch: u32,
++    reservation: u32,
++}
++impl FastBus {
++    fn new() -> Self {
++        FastBus { ram: vec![0; RAM_SIZE], rom: vec![0x5a; 0x1000], ver: vec![0; RAM_SIZE >> 8],
++                  tlb: vec![TlbEntry::EMPTY; TLB_ENTRIES], watch: 1, reservation: 1 }
++    }
++    fn off(a: u32, n: usize) -> Option<usize> {
++        let o = a.wrapping_sub(RAM) as usize;
++        (o.checked_add(n)? <= RAM_SIZE).then_some(o)
++    }
++    fn bump(&mut self, o: usize, n: usize) {
++        let first = o.saturating_sub(3) >> 8;
++        for v in &mut self.ver[first..=((o + n - 1) >> 8)] { *v = v.wrapping_add(1); }
++    }
++}
++impl Bus for FastBus {
++    fn note_code_page(&mut self, _vidx: u32) {}
++    fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.read32(a).map(|v| v as u8) }
++    fn read16(&mut self, a: u32) -> Result<u16, Fault> {
++        if let Some(o) = Self::off(a, 2) { return Ok(u16::from_le_bytes(self.ram[o..o + 2].try_into().unwrap())); }
++        if (ROM..ROM + 0xffe).contains(&a) { let o = (a - ROM) as usize; return Ok(u16::from_le_bytes(self.rom[o..o + 2].try_into().unwrap())); }
++        Err(Fault::Unmapped)
++    }
++    fn read32(&mut self, a: u32) -> Result<u32, Fault> {
++        if let Some(o) = Self::off(a, 4) { return Ok(u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap())); }
++        if (ROM..ROM + 0xffc).contains(&a) { let o = (a - ROM) as usize; return Ok(u32::from_le_bytes(self.rom[o..o + 4].try_into().unwrap())); }
++        Err(Fault::Unmapped)
++    }
++    fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 1).ok_or(Fault::Prohibited)?;
++        self.ram[o] = v;
++        self.bump(o, 1);
++        Ok(())
++    }
++    fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 2).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 2].copy_from_slice(&v.to_le_bytes());
++        self.bump(o, 2);
++        Ok(())
++    }
++    fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 4).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
++        self.bump(o, 4);
++        Ok(())
++    }
++    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
++        let o = Self::off(pc, 2).ok_or(Fault::Unmapped)?;
++        let mut b = [0; 4];
++        for (i, x) in b.iter_mut().enumerate() { if o + i < RAM_SIZE { *x = self.ram[o + i]; } }
++        Ok(b)
++    }
++    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
++    fn page_versions(&self) -> &[u32] { &self.ver }
++    fn code_page(&mut self, pc: u32) -> u32 { match Self::off(pc, 1) { Some(o) => (o >> 8) as u32, None => u32::MAX } }
++    fn reserve(&mut self, addr: u32) { self.reservation = (addr & !3) | 2; }
++    fn reservation_held(&mut self, addr: u32) -> bool {
++        std::mem::replace(&mut self.reservation, 1) == (addr & !3) | 2
++    }
++    fn fast_mem(&mut self) -> Option<FastMem> {
++        Some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.ver.as_mut_ptr() })
++    }
++    fn note_plain_access(&mut self, addr: u32) {
++        let e = if Self::off(addr, 1).is_some() {
++            TlbEntry { lo: RAM, hi: RAM + RAM_SIZE as u32, base: self.ram.as_mut_ptr(),
++                       vbase: 0, writable: 1, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else if (ROM..ROM + 0x1000).contains(&addr) {
++            TlbEntry { lo: ROM, hi: ROM + 0x1000, base: self.rom.as_mut_ptr(),
++                       vbase: 0, writable: 0, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else { return };
++        self.tlb[tlb_index(addr)] = e.with_span();
++    }
++    fn fast_store_watch(&mut self) -> *mut u32 { &mut self.watch }
++}
++
++/// lui/addi helpers for building the program.
++fn lui(rd: u32, imm20: u32) -> u32 { (imm20 << 12) | (rd << 7) | 0x37 }
++fn addi(rd: u32, rs1: u32, imm: i32) -> u32 { ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13 }
++fn load(f3: u32, rd: u32, rs1: u32, imm: i32) -> u32 {
++    ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | 0x03
++}
++fn store(f3: u32, rs2: u32, rs1: u32, imm: i32) -> u32 {
++    let i = imm as u32 & 0xfff;
++    ((i >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((i & 0x1f) << 7) | 0x23
++}
++fn bne(rs1: u32, rs2: u32, imm: i32) -> u32 {
++    let i = imm as u32;
++    (((i >> 12) & 1) << 31) | (((i >> 5) & 0x3f) << 25) | (rs2 << 20) | (rs1 << 15)
++        | (1 << 12) | (((i >> 1) & 0xf) << 8) | (((i >> 11) & 1) << 7) | 0x63
++}
++
++fn program() -> Vec<u32> {
++    // a1 = DATA, a2 = ROM, t0 = counter; loop body mixes every load/store width
++    // at aligned, misaligned and version-page-edge offsets, then a ROM load.
++    let mut p = vec![
++        lui(11, DATA >> 12),            // a1 = DATA
++        lui(12, ROM >> 12),             // a2 = ROM
++        addi(5, 0, 40),                // t0 = 40 iterations
++        // loop:
++        store(2, 5, 11, 0),             // sw t0, 0(a1)
++        load(2, 6, 11, 0),              // lw t1, 0(a1)
++        store(1, 6, 11, 0xfd),          // sh t1, 253(a1)  (edge: crosses page)
++        store(1, 6, 11, 0x100),         // sh t1, 256(a1)  (edge: prev-page rule)
++        store(0, 6, 11, 2),             // sb t1, 2(a1)
++        load(0, 7, 11, 1),              // lb t2, 1(a1)
++        load(4, 8, 11, 3),              // lbu t3, 3(a1)
++        load(1, 9, 11, 1),              // lh t4, 1(a1) misaligned
++        load(5, 10, 11, 0xff),          // lhu a0, 255(a1) crossing
++        load(2, 13, 11, 2),             // lw a3, 2(a1) misaligned
++        load(2, 14, 12, 0x40),          // lw a4, 64(a2) ROM (read-only entry)
++        store(2, 14, 11, 0x40),         // sw a4, 64(a1)
++        addi(5, 5, -1),                 // t0--
++    ];
++    let loop_at = 3 * 4;
++    let bne_at = p.len() * 4;
++    p.push(bne(5, 0, loop_at as i32 - bne_at as i32));
++    // plain store to the watched word (DATA+0x80), then a store to the ROM page
++    p.push(store(2, 6, 11, 0x80));      // sw t1, 128(a1) breaks the watch
++    p.push(store(2, 6, 12, 0x40));      // sw t1, 64(a2) -> store access fault
++    p.push(addi(5, 0, 0x123 & 0x7ff)); // unreachable
++    p
++}
++
++fn run(jit: bool) -> (Cpu, FastBus, Option<Trap>) {
++    let mut bus = FastBus::new();
++    for (k, w) in program().iter().enumerate() {
++        bus.write32(CODE + 4 * k as u32, *w).unwrap();
++    }
++    bus.watch = (DATA + 0x80) | 2; // another hart holds a reservation there
++    let mut cpu = Cpu::new_esp32p4();
++    cpu.pc = CODE;
++    cpu.blocks.set_jit_hot(1);
++    if !jit { cpu.set_jit(false); }
++    let mut trap = None;
++    for _ in 0..100 {
++        let (_, t) = cpu.run(&mut bus, 10_000);
++        if t.is_some() { trap = t; break; }
++    }
++    (cpu, bus, trap)
++}
++
++#[test]
++fn inline_tlb_loads_stores_match_interpreter() {
++    let (a, ba, ta) = run(true);
++    let (b, bb, tb) = run(false);
++    assert_eq!(ta, tb);
++    assert!(matches!(ta, Some(Trap::Exception(_))), "ROM store traps: {ta:?}");
++    assert_eq!((a.pc, a.x, a.retired_count, a.insn_count), (b.pc, b.x, b.retired_count, b.insn_count));
++    assert_eq!(ba.ram, bb.ram);
++    assert_eq!(ba.ver, bb.ver, "code versions bump identically");
++    assert_eq!(ba.watch, 1, "plain store broke the other hart's reservation");
++    assert_eq!(ba.watch, bb.watch);
++    assert_eq!(a.x[5], 0, "loop ran to completion");
++}
++
++#[test]
++fn inline_store_to_code_page_invalidates_region() {
++    // sw overwrites a later instruction in the same block; the version check
++    // after the inline store must drop the rest of the compiled region.
++    let prog = [
++        lui(11, CODE >> 12),        // a1 = CODE
++        lui(5, 0x00200),            // t0 = 0x00200000
++        addi(5, 5, 0x313),          // t0 = addi t1, x0, 2
++        store(2, 5, 11, 20),        // sw t0, 20(a1)  (overwrites insn 5)
++        lui(12, DATA >> 12),        // a2 = DATA
++        addi(6, 0, 1),              // t1 = 1  (becomes t1 = 2)
++        store(2, 6, 12, 0),         // sw t1, 0(a2)
++        0x0010_0073,                // ebreak
++    ];
++    let run = |jit: bool| {
++        let mut bus = FastBus::new();
++        for (k, w) in prog.iter().enumerate() { bus.write32(CODE + 4 * k as u32, *w).unwrap(); }
++        let mut cpu = Cpu::new_esp32p4();
++        cpu.pc = CODE;
++        cpu.blocks.set_jit_hot(1);
++        if !jit { cpu.set_jit(false); }
++        let mut trap = None;
++        for _ in 0..10 {
++            let (_, t) = cpu.run(&mut bus, 1000);
++            if t.is_some() { trap = t; break; }
++        }
++        (cpu, bus, trap)
++    };
++    let (a, ba, ta) = run(true);
++    let (b, bb, tb) = run(false);
++    assert_eq!(ta, tb);
++    assert_eq!((a.pc, a.x, a.retired_count), (b.pc, b.x, b.retired_count));
++    assert_eq!(a.x[6], 2, "the overwritten instruction ran");
++    assert_eq!(ba.ram, bb.ram);
++    assert_eq!(ba.ver, bb.ver);
++    assert!(ba.tlb.iter().any(|e| e.lo == RAM), "TLB was published and probed");
++}
