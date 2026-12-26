@@ -614,3 +614,25 @@ other than the bridge window (destination decode error event).
   101.006/99.117 s, new 98.789/101.033 s — flat within noise after
   0027; next lever is tick/after_round. See
   `docs/core-speed-atomics-report.md`.
+- `0029-p4-tick-batching.patch` (8 files, +322/-5): tick/after_round
+  batching on the P4. Upstream's virtual-quanta (EX133) and round-batching
+  (EX177) machinery was native-off (vq/bb defaults 1) and the P4 bus could
+  not defer, so every 64-cycle round paid the full scheduling loop and
+  after_round. The RV32 executor now stops in front of a device-register
+  access while deferral is armed — interpreter blocks, the non-block run
+  loop, and the JIT helpers (new DEFER status, instruction uncounted, pc
+  naming it; inline TLB hits are plain memory and never stop) — the P4 bus
+  arms deferral with a ±128 margin around its register windows, and the
+  native vq/bb defaults become 1024/128 (only a can_defer bus ever arms;
+  P4 can_defer is x86-64 Linux only until the a64/wasm DEFER exits are
+  verified there). Device timing/interrupt semantics are the machinery's
+  own: batches are bounded by next_deadline, rounds close in one fold,
+  and a refused access finishes its round disarmed at exact device time.
+  New jit_defer differential 4/4 (armed stop uncounted/MMIO untouched,
+  batched == straight bit-identical compiled and interpreted, flw h_exec
+  refusal, refused-first uses zero). HP alternating A/B headless
+  board-none unpaced: muse guest@20wall old 33.628/33.867 s, new
+  66.906/66.156 s (1.68x -> 3.32x); AGC guest@10wall old
+  115.217/117.822 s, new 152.533/151.511 s (11.6x -> 15.2x). Frames and
+  insns per guest second unchanged. See
+  `docs/core-speed-tick-batching-report.md`.
