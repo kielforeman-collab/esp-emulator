@@ -1,0 +1,207 @@
+diff --git a/docs/cli.md b/docs/cli.md
+index 1fb122d8..0eeeee13 100644
+--- a/docs/cli.md
++++ b/docs/cli.md
+@@ -234,7 +234,7 @@ Pads, units and the voltage curve are in [peripherals.md](peripherals.md#host-ad
+ Environment: `ESP_EMU_DEBUG=wifi,spi,net` is `--debug` for every run (the older
+ `ESP_EMU_DEBUG_SPI`, `ESP_EMU_DEBUG_NET`, `ESP_EMU_LOG_ALL`, `ESP_EMU_RT_LOG`... still work as aliases).
+ `RV32_JIT=0` keeps the RISC-V chips' decoded blocks (C3, C5, C6, P4 and S31) but runs them through the interpreter
+-(`--no-jit` runs no blocks either), and `RV32_JIT_HOT=N` compiles a block after N whole runs instead of 32.
++(`--no-jit` runs no blocks either), and `RV32_JIT_HOT=N` compiles a block after N whole runs instead of 256.
+ Both are read once per process. The RV32 JIT has AArch64 and WebAssembly backends; on other hosts the blocks run
+ without it. The Xtensa JIT (classic ESP32, S3) also has an x86-64 backend. There, `XTENSA_JIT_HOT=N`
+ compiles an Xtensa block at its Nth entry (default 32; 0 compiles it as it is decoded); a resumed
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 227af6f1..b4f79582 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -1970,7 +1970,7 @@ mod tests {
+             let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
+             for (k, w) in prog.iter().enumerate() { b.write32(L2MEM_LOW + 0x100 + 4 * k as u32, *w).unwrap(); }
+             b.irq_dirty = false;
+-            let mut c = Cpu::new_esp32p4_rev3(); c.pc = L2MEM_LOW + 0x100; c.set_hwlp_state(1); c.set_jit(jit);
++            let mut c = Cpu::new_esp32p4_rev3(); c.pc = L2MEM_LOW + 0x100; c.set_hwlp_state(1); c.set_jit(jit); c.blocks.set_jit_hot(32);
+             let mut trace = Vec::new();
+             for budget in (0..400).map(|i| 1 + (i * 37) % 523) { c.run(&mut b, budget); trace.push(state(&c)); }
+             assert_eq!(c.blocks.builds > 0, jit);
+diff --git a/riscv-rv32/src/block.rs b/riscv-rv32/src/block.rs
+index fd241b15..69bbe941 100644
+--- a/riscv-rv32/src/block.rs
++++ b/riscv-rv32/src/block.rs
+@@ -30,12 +30,21 @@ use emu_core::core::pc_bit;
+ /// Instructions per block. A block spans at most two version pages (pages are >= 256 bytes and
+ /// a block at most 128), checked while building.
+ pub const MAX_LEN: usize = 32;
+-/// Direct-mapped block table, indexed by halfword pc.
+-const ENTRIES: usize = 1 << 16;
++/// Block table: `SETS` sets of `WAYS` entries, indexed by a multiplicative hash of the
++/// halfword pc. Direct mapping by pc alone aliased every 128 KiB of code onto itself;
++/// muse's 91k distinct blocks in a 64k table rebuilt 952k blocks in 30 guest seconds,
++/// 95% of them collisions. Hashing plus four ways holds the working set.
++const SETS: usize = 1 << 16;
++const WAYS: usize = 4;
++const ENTRIES: usize = SETS * WAYS;
++
++/// The set a pc's block lives in.
++#[inline(always)]
++fn set_of(pc: u32) -> usize { ((pc >> 1).wrapping_mul(0x9E37_79B1) >> 16) as usize & (SETS - 1) }
+ /// Decoded instructions kept before everything is thrown away and rebuilt on demand. A new block
+-/// reuses the slot of the one it evicts when that is long enough, so the arena stays below
+-/// `ENTRIES * MAX_LEN` and this is only a backstop.
+-const ARENA_CAP: usize = ENTRIES * MAX_LEN;
++/// reuses the slot of the one it evicts when that is long enough; this caps the arena when
++/// evicted slots are too short to reuse.
++const ARENA_CAP: usize = 1 << 21;
+ /// No version: this pc is not cacheable.
+ const NO_PAGE: u32 = u32::MAX;
+ 
+@@ -61,6 +70,8 @@ pub struct Blocks {
+     /// `Core::set_jit`: false runs the interpreter only
+     pub on: bool,
+     entries: Vec<Entry>,
++    /// next way to evict in each set (round-robin)
++    victim: Vec<u8>,
+     arena: Vec<Insn>,
+     /// the ISA word the arena was decoded for
+     isa: u32,
+@@ -126,7 +137,7 @@ fn settings() -> Option<u16> {
+ impl Default for Blocks {
+     fn default() -> Self {
+         let jit = settings().map(|hot| Box::new(State { hot, compiled: 0, code: None, slots: Vec::new(), regions: Default::default() }));
+-        Blocks { on: true, entries: Vec::new(), arena: Vec::new(), isa: 0, builds: 0, flushes: 0, jit }
++        Blocks { on: true, entries: Vec::new(), victim: Vec::new(), arena: Vec::new(), isa: 0, builds: 0, flushes: 0, jit }
+     }
+ }
+ 
+@@ -181,14 +192,28 @@ impl Cpu {
+ 
+ /// Look up, or build, the block at `pc`; `None` when there is none to run (the caller steps).
+ #[inline(always)]
+-fn lookup<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32) -> Option<Entry> {
+-    if cpu.blocks.entries.is_empty() { cpu.blocks.entries = vec![EMPTY; ENTRIES]; }
+-    let ei = (pc >> 1) as usize & (ENTRIES - 1);
+-    let e = cpu.blocks.entries[ei];
+-    if e.pc == pc {
+-        let pv = bus.page_versions();
+-        if pv.get(e.vidx[0] as usize) == Some(&e.ver[0]) && pv.get(e.vidx[1] as usize) == Some(&e.ver[1]) { return Some(e); }
++fn lookup<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32) -> Option<(Entry, usize)> {
++    if cpu.blocks.entries.is_empty() { cpu.blocks.entries = vec![EMPTY; ENTRIES]; cpu.blocks.victim = vec![0; SETS]; }
++    let base = set_of(pc) * WAYS;
++    let mut empty = None;
++    for w in 0..WAYS {
++        let e = cpu.blocks.entries[base + w];
++        if e.pc == pc {
++            let pv = bus.page_versions();
++            if pv.get(e.vidx[0] as usize) == Some(&e.ver[0]) && pv.get(e.vidx[1] as usize) == Some(&e.ver[1]) { return Some((e, base + w)); }
++            return build(cpu, bus, pc, base + w);
++        }
++        if e.pc == EMPTY.pc && empty.is_none() { empty = Some(base + w); }
+     }
++    let ei = match empty {
++        Some(ei) => ei,
++        None => {
++            let set = base / WAYS;
++            let w = cpu.blocks.victim[set] as usize % WAYS;
++            cpu.blocks.victim[set] = (w + 1) as u8;
++            base + w
++        }
++    };
+     build(cpu, bus, pc, ei)
+ }
+ 
+@@ -249,7 +274,7 @@ pub(crate) fn decode_block<B: Bus>(cpu: &Cpu, bus: &mut B, pc: u32) -> Option<De
+ 
+ #[cold]
+ #[inline(never)]
+-fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32, ei: usize) -> Option<Entry> {
++fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32, ei: usize) -> Option<(Entry, usize)> {
+     let isa = cpu.isa();
+     let b = &mut cpu.blocks;
+     if b.isa != isa || b.arena.len() + MAX_LEN > ARENA_CAP { b.flush(); b.isa = isa; }
+@@ -271,7 +296,7 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32, ei: usize) -> Option<Entry
+         j.slots[ei] = NO_SLOT;
+     }
+     b.builds += 1;
+-    Some(e)
++    Some((e, ei))
+ }
+ 
+ /// The compiled code of the block in entry `ei`, compiling its region once the block is hot.
+@@ -340,10 +365,10 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+     let mut used = 0u32;
+     // A block that ran whole, stored nothing and branched back to its own start is still valid
+     // and the interrupt test still passes: nothing in it could change either.
+-    let mut again: Option<Entry> = None;
++    let mut again: Option<(Entry, usize)> = None;
+     while used < budget {
+         let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+-        let Some(e) = e else {
++        let Some((e, ei)) = e else {
+             used += 1;
+             match step_one(cpu, bus) {
+                 Err(t) => return (used, Some(t)),
+@@ -354,7 +379,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+         let n = (e.n as u32).min(budget - used);
+         // a whole block, no hardware loop counting, no break pending: its compiled code
+         if cpu.blocks.jit.is_some() && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break() {
+-            if let Some(code) = jit_code(cpu, bus, (e.pc >> 1) as usize & (ENTRIES - 1)) {
++            if let Some(code) = jit_code(cpu, bus, ei) {
+                 let mut ctx = Ctx::new(bus);
+                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and
+                 // the entry block's versions were just checked by `lookup`; `jit_code` checked
+@@ -402,7 +427,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+         }
+         used += done;
+         if cpu.boundary_bloom != 0 && cpu.boundary_bloom & pc_bit(cpu.pc) != 0 { return (used, None); }
+-        if done == e.n as u32 && e.writes == 0 && e.plain_end && cpu.pc == e.pc { again = Some(e); }
++        if done == e.n as u32 && e.writes == 0 && e.plain_end && cpu.pc == e.pc { again = Some((e, ei)); }
+     }
+     (budget, None)
+ }
+@@ -421,7 +446,7 @@ mod bus_switch_tests {
+     struct Ram { mem: Vec<u8>, vers: [u32; 8], pv_len: usize, member_page: bool }
+     impl Ram {
+         fn new(words: &[u32], pv_len: usize, member_page: bool) -> Ram {
+-            let mut mem = vec![0u8; 0x80];
++            let mut mem = vec![0u8; 0x8_0000];
+             for (i, w) in words.iter().enumerate() { mem[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes()); }
+             Ram { mem, vers: [0; 8], pv_len, member_page }
+         }
+@@ -583,4 +608,18 @@ mod bus_switch_tests {
+         assert_eq!(payload.downcast_ref::<&str>(), Some(&"helper panic test"));
+         if crate::jit::AVAILABLE { assert!(cpu.blocks.compiled() > 0, "the panic must come from a compiled helper, compiled={}", cpu.blocks.compiled()); }
+     }
++
++    /// Two pcs in the same set (the old direct map aliased every 128 KiB) both stay
++    /// cached: alternating lookups build each once, not on every switch.
++    #[test]
++    fn same_set_pcs_coexist() {
++        let mut ram = Ram::new(&[0x0000_0013], 1, false);
++        let pc2 = (1..0x4_0000).map(|i| BASE + 2 * i).find(|&pc| set_of(pc) == set_of(BASE)).expect("a same-set pc");
++        let mut cpu = Cpu::new();
++        for _ in 0..10 {
++            assert!(lookup(&mut cpu, &mut ram, BASE).is_some());
++            assert!(lookup(&mut cpu, &mut ram, pc2).is_some());
++        }
++        assert_eq!(cpu.blocks.builds, 2);
++    }
+ }
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 2ed1a216..21675e01 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -66,9 +66,11 @@ pub const STOP: u32 = 2;
+ /// The rest of the block must not run (stale code, a hardware loop): look up `pc` again.
+ pub const LEAVE: u32 = 3;
+ 
+-/// Whole runs of a block before its region is compiled (`Blocks::set_jit_hot`); compiling a wasm
+-/// module costs the page far more than a native region.
+-pub const HOT: u16 = if cfg!(target_arch = "wasm32") { 256 } else { 32 };
++/// Whole runs of a block before its region is compiled (`Blocks::set_jit_hot`). At 32, muse
++/// compiled 60,810 regions in 30 guest seconds and compile time ate the JIT's gain; 256
++/// compiles 12,272 and runs faster on the HP (19.6 s vs 20.0 s wall for 30 guest seconds),
++/// at a small cost to already-fast AGC (1.78 s vs 1.70 s).
++pub const HOT: u16 = 256;
+ /// Blocks per region.
+ const MAX_BLOCKS: usize = 24;
+ 
