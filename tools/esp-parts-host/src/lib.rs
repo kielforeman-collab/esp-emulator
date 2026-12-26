@@ -19,8 +19,11 @@
 //!   drain; `ESP_PARTS_FUEL=<n>` overrides every budget and
 //!   `ESP_PARTS_FUEL_DEBUG=1` logs fuel used per call.
 //! - Claim router: every claim kind is conflict-checked at
-//!   registration (exclusive pads/ports/channels named on
-//!   refusal) and malformed claims are refused at load. The
+//!   registration (upstream 1.6 part-links rules: shared pads
+//!   AND / latest voltage, I2C switches, SPI chains, shared
+//!   UART/TWAI nodes, nets from 64 up between parts; what no
+//!   board can wire is named on refusal) and malformed claims
+//!   are refused at load. The
 //!   bridge wires kinds to esp32sim board callbacks where the
 //!   chip model exposes one and logs a named gate at board load
 //!   where it does not (see tools/esp-emu-bridge/src/parts.rs
@@ -124,9 +127,15 @@ const MAX_PART_NAME: usize = 256;
 /// BGR888 frame is ~6 MiB.
 pub const MAX_PANEL_FRAME_BYTES: usize = 32 << 20;
 /// GPIO pads are numbered below 64 on every modelled chip
-/// (pin masks are u64); a claim naming a pad at or past 64
-/// is malformed, never truncated into a real pad.
+/// (pin masks are u64). From 64 up a pin number is a net only
+/// parts are on (upstream 1.6 part links), never truncated
+/// into a real pad; nets are board numbers, capped here so a
+/// part-supplied number cannot size host state unboundedly.
 pub const MAX_GPIO_PIN: u32 = 64;
+pub const MAX_NET_PIN: u32 = 1 << 20;
+pub fn is_net(pin: u32) -> bool {
+    (MAX_GPIO_PIN..MAX_NET_PIN).contains(&pin)
+}
 
 type Limiter = wasmi::StoreLimits;
 
@@ -343,6 +352,10 @@ impl Part {
             validate_claim(board_name, claim, buffer_len)?;
         }
         Ok(part)
+    }
+
+    pub fn has_on_message(&self) -> bool {
+        self.f_on_message.is_some()
     }
 
     pub fn failed(&self) -> Option<&str> {
@@ -622,6 +635,7 @@ pub fn claim_kind(claim: &Claim) -> &'static str {
         Some(claim::What::Sdio(_)) => "sdio",
         Some(claim::What::SdioHost(_)) => "sdio-host",
         Some(claim::What::Lcd(_)) => "lcd",
+        Some(claim::What::I2cSwitch(_)) => "i2c-switch",
         None => "empty",
     }
 }
@@ -636,24 +650,40 @@ pub fn claim_kind(claim: &Claim) -> &'static str {
 /// and an SPI-master claim its chip select.
 fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<(), String> {
     let refuse = |why: &str| Err(format!("part {board_name}: {why}; refused at load"));
-    // Every pad a claim names must be a GPIO number (audit
-    // medium 20): downstream code narrows pads to u8, and a
-    // pad of 256 must refuse here, not truncate onto GPIO0.
+    // Pads are GPIO numbers below 64; from 64 up is a net only
+    // parts are on, where the proto allows one (audit medium
+    // 20: downstream code narrows pads to u8, so a number that
+    // is neither a pad nor an allowed net must refuse here,
+    // never truncate onto GPIO0).
     let pad = |p: Option<u32>| p.is_none_or(|p| p < MAX_GPIO_PIN);
+    let pad_or_net = |p: Option<u32>| p.is_none_or(|p| p < MAX_NET_PIN);
+    // A bus/line is the chip's pads or nets, never one of each.
+    let same_class = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => (a < MAX_GPIO_PIN) == (b < MAX_GPIO_PIN),
+        _ => true,
+    };
     let pads_ok = match &claim.what {
-        Some(claim::What::I2c(i)) => pad(i.scl_pin) && pad(i.sda_pin),
-        Some(claim::What::Spi(spi)) => [
-            spi.cs_pin,
-            spi.clk_pin,
-            spi.mosi_pin,
-            spi.miso_pin,
-            spi.wp_pin,
-            spi.hd_pin,
-        ]
-        .iter()
-        .all(|p| pad(*p)),
-        Some(claim::What::Uart(u)) => pad(u.tx_pin) && pad(u.rx_pin),
-        Some(claim::What::Analog(a)) => a.pin < MAX_GPIO_PIN,
+        Some(claim::What::I2c(i)) => pad_or_net(i.scl_pin) && pad_or_net(i.sda_pin),
+        Some(claim::What::I2cSwitch(w)) => {
+            pad_or_net(w.scl_pin)
+                && pad_or_net(w.sda_pin)
+                && w.channels.len() <= 32
+                && w.channels
+                    .iter()
+                    .all(|c| is_net(c.scl_pin) && is_net(c.sda_pin) && c.channel <= 31)
+        }
+        // cs/clk/wp/hd are always the chip's pads; mosi/miso may
+        // be nets placing the device in a chain (proto SpiClaim).
+        Some(claim::What::Spi(spi)) => {
+            pad(spi.cs_pin)
+                && pad(spi.clk_pin)
+                && pad(spi.wp_pin)
+                && pad(spi.hd_pin)
+                && pad_or_net(spi.mosi_pin)
+                && pad_or_net(spi.miso_pin)
+        }
+        Some(claim::What::Uart(u)) => pad_or_net(u.tx_pin) && pad_or_net(u.rx_pin),
+        Some(claim::What::Analog(a)) => a.pin < MAX_NET_PIN,
         Some(claim::What::I2s(i)) => [i.bclk_pin, i.ws_pin, i.dout_pin, i.din_pin]
             .iter()
             .all(|p| pad(*p)),
@@ -668,11 +698,13 @@ fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<
         Some(claim::What::SpiMaster(m)) => [m.cs_pin, m.clk_pin, m.mosi_pin, m.miso_pin]
             .iter()
             .all(|p| pad(*p)),
-        Some(claim::What::Twai(t)) => pad(t.tx_pin) && pad(t.rx_pin),
+        Some(claim::What::Twai(t)) => pad_or_net(t.tx_pin) && pad_or_net(t.rx_pin),
         _ => true,
     };
     if !pads_ok {
-        return refuse("claim names a pad at or past GPIO64, which no modelled chip has");
+        return refuse(
+            "claim names a pad/net number this host cannot wire (pads below GPIO64, nets 64 up where the proto allows)",
+        );
     }
     match &claim.what {
         Some(claim::What::I2c(i)) if i.addr > 0x7f => {
@@ -681,12 +713,40 @@ fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<
         Some(claim::What::I2c(i)) if i.scl_pin.is_none() || i.sda_pin.is_none() => {
             refuse("I2cClaim needs scl_pin and sda_pin")
         }
+        Some(claim::What::I2c(i)) if !same_class(i.scl_pin, i.sda_pin) => {
+            refuse("I2cClaim mixes a chip pad and a net (both pads or both nets)")
+        }
+        Some(claim::What::I2c(i)) if i.scl_pin == i.sda_pin => {
+            refuse("I2cClaim scl_pin and sda_pin are the same")
+        }
+        Some(claim::What::I2cSwitch(w)) if w.scl_pin.is_none() || w.sda_pin.is_none() => {
+            refuse("I2cSwitchClaim needs scl_pin and sda_pin")
+        }
+        Some(claim::What::I2cSwitch(w)) if !same_class(w.scl_pin, w.sda_pin) => {
+            refuse("I2cSwitchClaim upstream mixes a chip pad and a net")
+        }
+        Some(claim::What::I2cSwitch(w)) if w.scl_pin == w.sda_pin => {
+            refuse("I2cSwitchClaim scl_pin and sda_pin are the same")
+        }
+        Some(claim::What::I2cSwitch(w))
+            if w.channels.iter().any(|c| c.scl_pin == c.sda_pin)
+                || (0..w.channels.len()).any(|i| {
+                    w.channels[i + 1..]
+                        .iter()
+                        .any(|c| c.channel == w.channels[i].channel)
+                }) =>
+        {
+            refuse("I2cSwitchClaim channel repeated or its nets are the same")
+        }
         Some(claim::What::Dsi(d)) if d.virtual_channel > 3 => {
             refuse("DsiClaim virtual_channel is outside 0..=3")
         }
         Some(claim::What::Uart(u)) => match (u.tx_pin, u.rx_pin) {
-            (Some(tx), Some(rx)) if tx != rx => Ok(()),
-            _ => refuse("UartClaim needs tx_pin and rx_pin, different pads"),
+            (Some(tx), Some(rx)) if tx != rx && same_class(u.tx_pin, u.rx_pin) => Ok(()),
+            (Some(_), Some(_)) if !same_class(u.tx_pin, u.rx_pin) => {
+                refuse("UartClaim mixes a chip pad and a net (both pads or both nets)")
+            }
+            _ => refuse("UartClaim needs tx_pin and rx_pin, different pads/nets"),
         },
         Some(claim::What::Spi(spi)) if spi.cs_pin.is_none() => {
             refuse("SpiClaim without a chip-select pad")
@@ -708,7 +768,10 @@ fn validate_claim(board_name: &str, claim: &Claim, buffer_len: usize) -> Result<
         }
         Some(claim::What::Twai(t)) if t.rx_pin.is_none() => refuse("TwaiClaim without an rx_pin"),
         Some(claim::What::Twai(t)) if t.tx_pin.is_some() && t.tx_pin == t.rx_pin => {
-            refuse("TwaiClaim tx_pin and rx_pin are the same pad")
+            refuse("TwaiClaim tx_pin and rx_pin are the same pad/net")
+        }
+        Some(claim::What::Twai(t)) if !same_class(t.tx_pin, t.rx_pin) => {
+            refuse("TwaiClaim mixes a chip pad and a net (both pads or both nets)")
         }
         Some(claim::What::SpiMaster(m)) if m.cs_pin.is_none() => {
             refuse("SpiMasterClaim without a chip-select pad")
@@ -818,11 +881,41 @@ impl PanelFeed {
     }
 }
 
-/// The claim router: exclusive claims checked at registration
-/// (all-or-nothing, conflict named), routed lookups by claim.
+/// The claim router: claims checked at registration
+/// (all-or-nothing, conflict named; shared pads/nets per the
+/// upstream 1.6 part-links rules), routed lookups by claim,
+/// net forwarding between parts, I2C switch routing and SPI
+/// chain clocking. The bridge owns chip-side effects (GPIO
+/// inputs, ADC, UART/TWAI controllers); this router owns
+/// part-to-part semantics so they are testable at host level.
 #[derive(Default)]
 pub struct Router {
     pub parts: Vec<Part>,
+    /// Net wires from the board: net number -> member part
+    /// indices (board.rs validates names/pins before this).
+    nets: std::collections::BTreeMap<u32, Vec<usize>>,
+    /// `pads` wires joining two chip pads (bridge mirrors
+    /// GPIO/UART across them; see main.rs / parts.rs).
+    pub pad_wires: Vec<(u32, u32)>,
+    /// Open channels per switch part (I2cSwitchState); every
+    /// channel starts closed.
+    switch_open: std::collections::HashMap<usize, u32>,
+    /// Poll messages captured right after part_on_bus /
+    /// part_on_message (PART_ABI.md), drained by poll_all /
+    /// take_pending. I2cSwitchState is applied at capture,
+    /// before the bus reply reaches the bridge.
+    pending: Vec<(usize, EmulatorMessage)>,
+    /// Level each sender holds a net/pad at: (pin, part).
+    net_level: std::collections::HashMap<(u32, usize), bool>,
+    /// AND level last sent to each net member: (net, part).
+    net_sent_level: std::collections::HashMap<(u32, usize), bool>,
+    /// Latest AnalogDrive/PwmDrive on a net, for a member
+    /// accepted/wired later: net -> (sender, message as sent).
+    net_latest: std::collections::HashMap<u32, (usize, EmulatorMessage)>,
+    /// Who has sent what kind on a net, for the short warning.
+    net_senders: std::collections::HashMap<u32, Vec<(usize, &'static str)>>,
+    warned: std::collections::HashSet<String>,
+    last_now_ns: u64,
 }
 
 impl Router {
@@ -1003,7 +1096,9 @@ impl Router {
     /// match any claim for the address (bridge bus attach, where
     /// esp32sim routes by bus index, not pads).
     pub fn i2c_part(&self, addr: u32, pads: Option<(u32, u32)>) -> Option<usize> {
-        self.parts.iter().position(|p| {
+        // Latest claim answers, as on a net / behind a switch;
+        // i2c_route is the switch-aware form the bridge uses.
+        self.parts.iter().rposition(|p| {
             p.claims.iter().any(|c| match &c.what {
                 Some(claim::What::I2c(i2c)) => {
                     i2c.addr == addr
@@ -1168,49 +1263,798 @@ impl Router {
     }
 
     pub fn on_pins_all(&mut self, levels: u64, now_ns: u64) {
+        self.last_now_ns = now_ns;
         for p in &mut self.parts {
             p.on_pins(levels, now_ns);
         }
     }
 
     /// Poll every part; returns (board_name, message) in order.
+    /// Messages captured after on_bus/on_message come first
+    /// (they were said first); I2cSwitchState is applied here
+    /// and not returned — it is router state, not a drive.
     pub fn poll_all(&mut self, now_ns: u64) -> Vec<(String, EmulatorMessage)> {
-        let mut out = Vec::new();
-        for p in &mut self.parts {
-            for m in p.poll(now_ns) {
-                out.push((p.board_name.clone(), m));
+        self.last_now_ns = now_ns;
+        let mut out: Vec<(String, EmulatorMessage)> = self
+            .take_pending()
+            .into_iter()
+            .filter_map(|(idx, m)| self.parts.get(idx).map(|p| (p.board_name.clone(), m)))
+            .collect();
+        for idx in 0..self.parts.len() {
+            for m in self.parts[idx].poll(now_ns) {
+                if let Some(emulator_message::Payload::I2cSwitchState(st)) = &m.payload {
+                    self.apply_switch_state(idx, st.open);
+                } else {
+                    out.push((self.parts[idx].board_name.clone(), m));
+                }
             }
         }
         out
     }
 }
 
-/// Exclusive-claim conflicts, per the proto claim comments.
-/// `same_part` adds the one-per-consumer rules (a second pad
-/// of one I2S direction, a second DVP/CSI/SPI-master/USB-host/
+impl Router {
+    fn warn_once(&mut self, key: String, msg: String) {
+        if self.warned.insert(key) {
+            eprintln!("[parts-host] {msg}");
+        }
+    }
+
+    /// Install the board's wires. Net members are part indices;
+    /// board.rs has already checked each named part has the
+    /// net's number among its pins. A member without
+    /// part_on_message is named here and the board runs
+    /// (PART_ABI.md); each member is then sent the net as it
+    /// stands (AND level, latest voltage/waveform).
+    pub fn set_wires(
+        &mut self,
+        nets: Vec<(u32, Vec<usize>)>,
+        pad_wires: Vec<(u32, u32)>,
+    ) -> Result<(), String> {
+        for (net, members) in &nets {
+            if members.len() < 2 {
+                return Err(format!(
+                    "wire net {net}: a net wire names two parts or more"
+                ));
+            }
+            if self.nets.contains_key(net) {
+                return Err(format!("wire net {net}: two net wires have this number"));
+            }
+            for (i, m) in members.iter().enumerate() {
+                if *m >= self.parts.len() {
+                    return Err(format!("wire net {net}: no part index {m}"));
+                }
+                if members[i + 1..].contains(m) {
+                    return Err(format!("wire net {net}: a part is named twice"));
+                }
+            }
+        }
+        for (a, b) in &pad_wires {
+            if a == b || *a >= MAX_GPIO_PIN || *b >= MAX_GPIO_PIN {
+                return Err(format!(
+                    "wire pads {a}, {b}: pads are two different chip pads below GPIO64"
+                ));
+            }
+        }
+        self.pad_wires = pad_wires;
+        for (net, members) in nets {
+            for m in &members {
+                if !self.parts[*m].has_on_message() {
+                    eprintln!(
+                        "[parts-host] part {} is on net {net} but exports no part_on_message; it will not hear the net",
+                        self.parts[*m].board_name
+                    );
+                }
+            }
+            self.nets.insert(net, members.clone());
+            for m in members {
+                self.deliver_net_state(m, net);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn net_members(&self, net: u32) -> &[usize] {
+        self.nets.get(&net).map_or(&[], |v| v)
+    }
+
+    pub fn is_on_net(&self, part: usize, net: u32) -> bool {
+        self.net_members(net).contains(&part)
+    }
+
+    /// Pad groups joined by `pads` wires (transitive).
+    pub fn pad_groups(&self) -> Vec<Vec<u32>> {
+        let mut groups: Vec<Vec<u32>> = Vec::new();
+        for (a, b) in &self.pad_wires {
+            let ia = groups.iter().position(|g| g.contains(a));
+            let ib = groups.iter().position(|g| g.contains(b));
+            match (ia, ib) {
+                (Some(i), Some(j)) if i != j => {
+                    let other = groups.remove(j.max(i));
+                    let keep = j.min(i);
+                    groups[keep].extend(other);
+                }
+                (Some(i), _) => {
+                    if !groups[i].contains(b) {
+                        groups[i].push(*b);
+                    }
+                }
+                (_, Some(j)) => groups[j].push(*a),
+                (None, None) => groups.push(vec![*a, *b]),
+            }
+        }
+        groups
+    }
+
+    /// Send one member the net as it stands: the AND of the
+    /// levels the others hold it at (resting high), and the
+    /// latest voltage/waveform if another part sent one.
+    fn deliver_net_state(&mut self, part: usize, net: u32) {
+        let level = self.net_and(net, part);
+        self.net_sent_level.insert((net, part), level);
+        self.deliver(
+            part,
+            EmulatorMessage {
+                sim_time_ns: self.last_now_ns,
+                payload: Some(emulator_message::Payload::GpioDrive(GpioDrive {
+                    pin: net,
+                    level,
+                })),
+            },
+        );
+        if let Some((sender, msg)) = self.net_latest.get(&net).cloned() {
+            if sender != part {
+                self.deliver(part, msg);
+            }
+        }
+    }
+
+    fn net_and(&self, net: u32, exclude: usize) -> bool {
+        self.net_level
+            .iter()
+            .filter(|((pin, sender), _)| *pin == net && *sender != exclude)
+            .all(|(_, level)| *level)
+    }
+
+    /// AND of every level parts hold `pin` at, None when no
+    /// part has driven it. The chip pad reads this (shared
+    /// open-drain line), whoever claimed it.
+    pub fn gpio_and(&self, pin: u32) -> Option<bool> {
+        let mut seen = false;
+        let mut and = true;
+        for ((p, _), level) in &self.net_level {
+            if *p == pin {
+                seen = true;
+                and &= *level;
+            }
+        }
+        seen.then_some(and)
+    }
+
+    /// Record an analog sender on a pin: a voltage beside
+    /// another sender is a short, named once (proto Register
+    /// claims), whether or not a net wire carries it.
+    pub fn note_analog_drive(&mut self, part: usize, pin: u32) {
+        let senders = self.net_senders.entry(pin).or_default();
+        if !senders.contains(&(part, "voltage")) {
+            senders.push((part, "voltage"));
+        }
+        let distinct: std::collections::HashSet<usize> = senders.iter().map(|(s, _)| *s).collect();
+        if distinct.len() > 1 {
+            let names: Vec<String> = distinct
+                .iter()
+                .map(|s| self.parts[*s].board_name.clone())
+                .collect();
+            self.warn_once(
+                format!("net-short-{pin}"),
+                format!(
+                    "net {pin}: {} all send on it, and not only levels",
+                    names.join(", ")
+                ),
+            );
+        }
+    }
+
+    /// Record a part's level on a pin (chip pad or net).
+    pub fn note_gpio_drive(&mut self, part: usize, pin: u32, level: bool) {
+        self.net_level.insert((pin, part), level);
+    }
+
+    /// Hand a one-way message to a part, then poll it right
+    /// after (PART_ABI.md); what it says is captured pending,
+    /// with I2cSwitchState applied at once.
+    pub fn deliver(&mut self, part: usize, msg: EmulatorMessage) {
+        if part >= self.parts.len() {
+            return;
+        }
+        self.parts[part].on_message(&msg);
+        self.capture_poll(part);
+    }
+
+    fn capture_poll(&mut self, part: usize) {
+        let now = self.last_now_ns;
+        for m in self.parts[part].poll(now) {
+            if let Some(emulator_message::Payload::I2cSwitchState(st)) = &m.payload {
+                self.apply_switch_state(part, st.open);
+            } else {
+                self.pending.push((part, m));
+            }
+        }
+    }
+
+    pub fn take_pending(&mut self) -> Vec<(usize, EmulatorMessage)> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// part_on_bus plus the poll right after it, whose
+    /// I2cSwitchState lands before the reply is returned — a
+    /// switch opening channels is routed by for the very next
+    /// transaction (proto I2cSwitchState).
+    pub fn on_bus_routed(
+        &mut self,
+        part: usize,
+        request: &BusRequest,
+        expect: bool,
+    ) -> Result<Option<BusReply>, String> {
+        let reply = self.parts[part].on_bus_expect(request, expect)?;
+        self.capture_poll(part);
+        Ok(reply)
+    }
+
+    pub fn holds_switch(&self, part: usize) -> bool {
+        self.parts.get(part).is_some_and(|p| {
+            p.claims
+                .iter()
+                .any(|c| matches!(&c.what, Some(claim::What::I2cSwitch(_))))
+        })
+    }
+
+    /// Record which channels a switch part has open. False
+    /// when the part holds no I2cSwitchClaim.
+    pub fn apply_switch_state(&mut self, part: usize, open: u32) -> bool {
+        if !self.holds_switch(part) {
+            let name = self
+                .parts
+                .get(part)
+                .map_or("?", |p| p.board_name.as_str())
+                .to_string();
+            self.warn_once(
+                format!("switch-state-unclaimed-{part}"),
+                format!("I2cSwitchState from part {name} without an I2cSwitchClaim dropped"),
+            );
+            return false;
+        }
+        self.switch_open.insert(part, open);
+        true
+    }
+
+    pub fn switch_open(&self, part: usize) -> u32 {
+        self.switch_open.get(&part).copied().unwrap_or(0)
+    }
+
+    /// Forward a drive on a net to every other member.
+    /// Returns true when the sender is on a net wire for the
+    /// pin (the message was carried, whatever the chip also
+    /// does with it below GPIO64). A PwmDrive on no net is
+    /// dropped and said once (proto PwmDrive).
+    pub fn forward_net(&mut self, sender: usize, msg: &EmulatorMessage) -> bool {
+        use emulator_message::Payload;
+        let (pin, kind) = match &msg.payload {
+            Some(Payload::GpioDrive(d)) => (d.pin, "level"),
+            Some(Payload::AnalogDrive(a)) => (a.pin, "voltage"),
+            Some(Payload::PwmDrive(d)) => (d.pin, "PWM waveform"),
+            Some(Payload::PulseDrive(d)) => (d.pin, "waveform"),
+            Some(Payload::AnalogWave(w)) => (w.pin, "voltages"),
+            _ => return false,
+        };
+        if !self.is_on_net(sender, pin) {
+            if kind == "PWM waveform" {
+                let name = self.parts[sender].board_name.clone();
+                self.warn_once(
+                    format!("pwm-no-net-{sender}-{pin}"),
+                    format!(
+                        "{name} drives PWM on pin {pin}, and no net joins it to another part there"
+                    ),
+                );
+            }
+            return false;
+        }
+        // Several senders on a part-only net, not all levels:
+        // a short on a board, named once; latest is heard.
+        {
+            let senders = self.net_senders.entry(pin).or_default();
+            if !senders.contains(&(sender, kind)) {
+                senders.push((sender, kind));
+            }
+            let distinct: std::collections::HashSet<usize> =
+                senders.iter().map(|(s, _)| *s).collect();
+            if is_net(pin) && distinct.len() > 1 && senders.iter().any(|(_, k)| *k != "level") {
+                let names: Vec<String> = distinct
+                    .iter()
+                    .map(|s| self.parts[*s].board_name.clone())
+                    .collect();
+                self.warn_once(
+                    format!("net-short-{pin}"),
+                    format!(
+                        "net {pin}: {} all send on it, and not only levels",
+                        names.join(", ")
+                    ),
+                );
+            }
+        }
+        let members: Vec<usize> = self
+            .net_members(pin)
+            .iter()
+            .copied()
+            .filter(|m| *m != sender)
+            .collect();
+        match &msg.payload {
+            Some(Payload::GpioDrive(d)) => {
+                self.note_gpio_drive(sender, pin, d.level);
+                for m in members {
+                    let level = self.net_and(pin, m);
+                    if self.net_sent_level.get(&(pin, m)) != Some(&level) {
+                        self.net_sent_level.insert((pin, m), level);
+                        self.deliver(
+                            m,
+                            EmulatorMessage {
+                                sim_time_ns: msg.sim_time_ns,
+                                payload: Some(Payload::GpioDrive(GpioDrive { pin, level })),
+                            },
+                        );
+                    }
+                }
+            }
+            Some(Payload::AnalogDrive(_)) | Some(Payload::PwmDrive(_)) => {
+                if kind == "PWM waveform" && pin < MAX_GPIO_PIN {
+                    let name = self.parts[sender].board_name.clone();
+                    self.warn_once(
+                        format!("pwm-chip-net-{pin}"),
+                        format!(
+                            "net {pin} is the chip's GPIO{pin}: the parts on it hear the PWM {name} drives, the chip does not"
+                        ),
+                    );
+                }
+                self.net_latest.insert(pin, (sender, msg.clone()));
+                for m in members {
+                    self.deliver(m, msg.clone());
+                }
+            }
+            Some(Payload::PulseDrive(d)) => {
+                // Pieces of at most 32 widths; the width
+                // between pieces is the gap between stamps.
+                let widths = &d.widths_ns[..d.widths_ns.len().min(8192)];
+                let mut pieces: Vec<EmulatorMessage> = Vec::new();
+                let mut at = msg.sim_time_ns;
+                let mut level = d.first_level;
+                let mut i = 0;
+                while i < widths.len() || pieces.is_empty() {
+                    let take = (widths.len() - i).min(32);
+                    pieces.push(EmulatorMessage {
+                        sim_time_ns: at,
+                        payload: Some(Payload::PulseDrive(PulseDrive {
+                            pin,
+                            first_level: level,
+                            widths_ns: widths[i..i + take].to_vec(),
+                        })),
+                    });
+                    i += take;
+                    if i >= widths.len() {
+                        break;
+                    }
+                    // The gap width: level toggles past the
+                    // piece's widths and the gap width itself.
+                    let gap = u64::from(widths[i]);
+                    let piece_span: u64 = widths[i - take..i].iter().map(|w| u64::from(*w)).sum();
+                    at = at.saturating_add(piece_span).saturating_add(gap);
+                    if (take + 1) % 2 == 1 {
+                        level = !level;
+                    }
+                    i += 1;
+                }
+                for m in members {
+                    for piece in &pieces {
+                        self.deliver(m, piece.clone());
+                    }
+                }
+            }
+            Some(Payload::AnalogWave(w)) => {
+                let values = &w.millivolts[..w.millivolts.len().min(4096)];
+                let pieces: Vec<EmulatorMessage> = values
+                    .chunks(32)
+                    .enumerate()
+                    .map(|(k, chunk)| EmulatorMessage {
+                        sim_time_ns: msg
+                            .sim_time_ns
+                            .saturating_add((k as u64 * 32).saturating_mul(w.period_ns)),
+                        payload: Some(Payload::AnalogWave(AnalogWave {
+                            pin,
+                            period_ns: w.period_ns,
+                            millivolts: chunk.to_vec(),
+                        })),
+                    })
+                    .collect();
+                for m in members {
+                    for piece in &pieces {
+                        self.deliver(m, piece.clone());
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+
+    /// Every (part, claim index) answering `addr` on the bus
+    /// (scl, sda): direct claims there, plus devices behind
+    /// every open switch channel on it, recursively for a
+    /// switch behind a switch. Closed channels are not asked.
+    fn i2c_candidates(
+        &self,
+        addr: u32,
+        bus: (u32, u32),
+        visited: &mut Vec<(u32, u32)>,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        if visited.contains(&bus) {
+            return; // switch loop: joins nothing new
+        }
+        visited.push(bus);
+        for (pi, part) in self.parts.iter().enumerate() {
+            for (ci, claim) in part.claims.iter().enumerate() {
+                match &claim.what {
+                    Some(claim::What::I2c(i))
+                        if i.addr == addr
+                            && i.scl_pin == Some(bus.0)
+                            && i.sda_pin == Some(bus.1) =>
+                    {
+                        out.push((pi, ci));
+                    }
+                    Some(claim::What::I2cSwitch(w))
+                        if w.scl_pin == Some(bus.0) && w.sda_pin == Some(bus.1) =>
+                    {
+                        let open = self.switch_open(pi);
+                        for ch in &w.channels {
+                            if ch.channel <= 31 && open & (1u32 << ch.channel) != 0 {
+                                self.i2c_candidates(addr, (ch.scl_pin, ch.sda_pin), visited, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The part a transaction to `addr` on bus (scl, sda)
+    /// goes to. Several that would answer are a clash, named
+    /// once; the latest claim answers (proto I2cSwitchClaim).
+    pub fn i2c_route(&mut self, addr: u32, bus: (u32, u32)) -> Option<usize> {
+        let mut found = Vec::new();
+        self.i2c_candidates(addr, bus, &mut Vec::new(), &mut found);
+        if found.len() > 1 {
+            let names: Vec<String> = found
+                .iter()
+                .map(|(pi, _)| self.parts[*pi].board_name.clone())
+                .collect();
+            self.warn_once(
+                format!("i2c-clash-{addr}-{bus:?}-{}", names.join(",")),
+                format!(
+                    "I2C {:#04x} on SCL{}/SDA{}: {} would all answer; the latest claim answers",
+                    addr,
+                    bus.0,
+                    bus.1,
+                    names.join(", ")
+                ),
+            );
+        }
+        found.into_iter().max().map(|(pi, _)| pi)
+    }
+
+    /// Root buses to attach a chip-side device for: every
+    /// (addr, scl, sda) with scl/sda chip pads that a claim
+    /// answers on directly or behind switches (open or not —
+    /// routing decides at transaction time, so a closed
+    /// channel NACKs at the address phase).
+    pub fn i2c_upstreams(&self) -> Vec<(u32, u32, u32)> {
+        fn roots(
+            router: &Router,
+            bus: (u32, u32),
+            visited: &mut Vec<(u32, u32)>,
+            out: &mut Vec<(u32, u32)>,
+        ) {
+            if bus.0 < MAX_GPIO_PIN && bus.1 < MAX_GPIO_PIN {
+                if !out.contains(&bus) {
+                    out.push(bus);
+                }
+                return;
+            }
+            if visited.contains(&bus) {
+                return;
+            }
+            visited.push(bus);
+            // A switch channel on these nets: its upstream.
+            for part in &router.parts {
+                for claim in &part.claims {
+                    if let Some(claim::What::I2cSwitch(w)) = &claim.what {
+                        if w.channels.iter().any(|c| (c.scl_pin, c.sda_pin) == bus) {
+                            if let (Some(scl), Some(sda)) = (w.scl_pin, w.sda_pin) {
+                                roots(router, (scl, sda), visited, out);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<(u32, u32, u32)> = Vec::new();
+        for part in &self.parts {
+            for claim in &part.claims {
+                if let Some(claim::What::I2c(i)) = &claim.what {
+                    if let (Some(scl), Some(sda)) = (i.scl_pin, i.sda_pin) {
+                        let mut buses = Vec::new();
+                        roots(self, (scl, sda), &mut Vec::new(), &mut buses);
+                        for (rscl, rsda) in buses {
+                            let entry = (i.addr, rscl, rsda);
+                            if !out.contains(&entry) {
+                                out.push(entry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The SPI chain on chip select `cs`, head first: the
+    /// device whose MOSI is no net, then each device whose
+    /// MOSI is the net the one before drives with MISO.
+    /// Warned once each: a net two devices drive, a net two
+    /// take data from (latest handed it), a loop, a device
+    /// the chain does not reach (proto SpiClaim).
+    pub fn spi_chain(&mut self, cs: u32) -> Vec<(usize, SpiClaim)> {
+        let claims: Vec<(usize, SpiClaim)> = self
+            .parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.claims.iter().filter_map(move |c| match &c.what {
+                    Some(claim::What::Spi(s)) if s.cs_pin == Some(cs) => Some((i, *s)),
+                    _ => None,
+                })
+            })
+            .collect();
+        if claims.len() <= 1 {
+            return claims;
+        }
+        let heads: Vec<&(usize, SpiClaim)> = claims
+            .iter()
+            .filter(|(_, s)| !s.mosi_pin.is_some_and(is_net))
+            .collect();
+        if heads.len() != 1 {
+            let names: Vec<String> = claims
+                .iter()
+                .map(|(i, _)| self.parts[*i].board_name.clone())
+                .collect();
+            self.warn_once(
+                format!("spi-chain-head-{cs}"),
+                format!(
+                    "SPI chip select GPIO{cs}: {} share it with {} chain heads; answered undriven",
+                    names.join(", "),
+                    heads.len()
+                ),
+            );
+            return Vec::new();
+        }
+        let mut chain: Vec<(usize, SpiClaim)> = vec![*heads[0]];
+        loop {
+            let Some(net) = chain
+                .last()
+                .and_then(|(_, s)| s.miso_pin)
+                .filter(|p| is_net(*p))
+            else {
+                break;
+            };
+            let drivers = claims
+                .iter()
+                .filter(|(_, s)| s.miso_pin == Some(net))
+                .count();
+            if drivers > 1 {
+                self.warn_once(
+                    format!("spi-chain-net-drivers-{net}"),
+                    format!("SPI chain net {net}: {drivers} devices drive it"),
+                );
+            }
+            let takers: Vec<&(usize, SpiClaim)> = claims
+                .iter()
+                .filter(|(_, s)| s.mosi_pin == Some(net))
+                .collect();
+            if takers.len() > 1 {
+                self.warn_once(
+                    format!("spi-chain-net-takers-{net}"),
+                    format!(
+                        "SPI chain net {net}: {} devices take data from it; the latest claim is handed it",
+                        takers.len()
+                    ),
+                );
+            }
+            let Some(next) = takers.last() else { break };
+            if chain.iter().any(|(i, s)| *i == next.0 && s == &next.1) {
+                self.warn_once(
+                    format!("spi-chain-loop-{cs}"),
+                    format!("SPI chain on chip select GPIO{cs} loops at net {net}"),
+                );
+                break;
+            }
+            chain.push(**next);
+        }
+        if chain.len() < claims.len() {
+            let unreached: Vec<String> = claims
+                .iter()
+                .filter(|c| !chain.contains(c))
+                .map(|(i, _)| self.parts[*i].board_name.clone())
+                .collect();
+            self.warn_once(
+                format!("spi-chain-unreached-{cs}"),
+                format!(
+                    "SPI chip select GPIO{cs}: {} not reached by the chain",
+                    unreached.join(", ")
+                ),
+            );
+        }
+        chain
+    }
+
+    /// One SPI transfer on chip select `cs`, through its
+    /// chain: clocked full duplex (longer of tx/rx_len), each
+    /// device but the last asked rx_len = bytes clocked even
+    /// for a write, its answer the next device's tx (short or
+    /// unacknowledged leaves 0xFF), the last asked as the chip
+    /// asked. cmd/addr reach the first device alone. Returns
+    /// the last device's reply (None: a write nothing waited
+    /// on), or None overall when nobody claims the select.
+    pub fn spi_transfer(
+        &mut self,
+        cs: u32,
+        template: SpiTransfer,
+        correlation_id: u64,
+    ) -> Result<Option<BusReply>, String> {
+        let chain = self.spi_chain(cs);
+        if chain.is_empty() {
+            return Ok(None);
+        }
+        let clocked = template.tx.len().max(template.rx_len as usize);
+        let mut tx = template.tx.clone();
+        let last = chain.len() - 1;
+        for (n, (part, _claim)) in chain.iter().enumerate() {
+            let mut xfer = template.clone();
+            xfer.tx = tx.clone();
+            if n > 0 {
+                xfer.cmd = None;
+                xfer.addr = None;
+            }
+            let (rx_len, expect) = if n == last {
+                (template.rx_len, template.rx_len > 0)
+            } else {
+                (clocked as u32, clocked > 0)
+            };
+            xfer.rx_len = rx_len;
+            let req = BusRequest {
+                correlation_id: correlation_id + n as u64,
+                op: Some(bus_request::Op::Spi(xfer)),
+            };
+            let reply = self.on_bus_routed(*part, &req, expect)?;
+            if n == last {
+                return Ok(reply);
+            }
+            tx = match reply {
+                Some(r) if r.ack => {
+                    let mut data = r.data;
+                    data.resize(clocked, 0xFF);
+                    data.truncate(clocked);
+                    data
+                }
+                _ => vec![0xFF; clocked],
+            };
+        }
+        unreachable!()
+    }
+
+    /// Every UART claim: (part, claim). Several may share a
+    /// line (proto UartClaim).
+    pub fn uart_claims(&self) -> Vec<(usize, UartClaim)> {
+        self.parts
+            .iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                p.claims.iter().filter_map(move |c| match &c.what {
+                    Some(claim::What::Uart(u)) => Some((i, *u)),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    /// Parts whose serial line the chip transmits to on
+    /// `tx_pin`: every node of a shared line.
+    pub fn uart_parts_on_tx(&self, tx_pin: u32) -> Vec<usize> {
+        self.uart_claims()
+            .into_iter()
+            .filter(|(_, u)| u.tx_pin == Some(tx_pin))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Parts that hear `sender`'s UartRx: it talks on its
+    /// rx_pin, a hearer listens on its tx_pin — crossed
+    /// lines, a listener on the chip's RX pad, or identical
+    /// claims (nodes of one shared line hear each other).
+    pub fn uart_hearers(&self, sender: usize) -> Vec<usize> {
+        let Some((s_tx, s_rx)) = self.uart_claim(sender) else {
+            return Vec::new();
+        };
+        self.uart_claims()
+            .into_iter()
+            .filter(|(i, u)| {
+                *i != sender
+                    && (u.tx_pin == Some(s_rx)
+                        || (u.tx_pin == Some(s_tx) && u.rx_pin == Some(s_rx)))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Other nodes of the TWAI bus `claim` names (same rx).
+    pub fn twai_nodes(&self, part: usize, claim: &TwaiClaim) -> Vec<usize> {
+        self.twai_claims()
+            .into_iter()
+            .filter(|(i, t)| *i != part && t.rx_pin == claim.rx_pin)
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// Claim conflicts, per the proto claim comments (upstream
+/// 1.6 part links: shared pads/nets are wiring, not errors —
+/// GPIO levels AND, analog latest wins, UART/TWAI nodes share
+/// a line, an SPI device chained by a net MOSI shares its
+/// chip select, I2C devices at one address on one pair of
+/// nets are not refused). `same_part` adds the
+/// one-per-consumer rules (UART, I2C switch, a second pad of
+/// one I2S direction, a second DVP/CSI/SPI-master/USB-host/
 /// SDIO claim in one part); across parts those kinds conflict
 /// only on the exclusive pad/port itself. TimeClaim is the
 /// opposite: several holders are the design, so only a
 /// duplicate in one part conflicts.
 fn claim_conflict(a: &Claim, b: &Claim, same_part: bool) -> Option<String> {
     match (&a.what, &b.what) {
+        // Same address on the chip's pads: refused. On one
+        // pair of nets: not refused across parts (the latest
+        // claim answers); a duplicate in one part still is.
         (Some(claim::What::I2c(x)), Some(claim::What::I2c(y)))
-            if x.addr == y.addr && x.scl_pin == y.scl_pin && x.sda_pin == y.sda_pin =>
+            if x.addr == y.addr
+                && x.scl_pin == y.scl_pin
+                && x.sda_pin == y.sda_pin
+                && (same_part || !x.scl_pin.is_some_and(is_net)) =>
         {
             Some(format!(
                 "I2C address {:#04x} on SCL{:?}/SDA{:?}",
                 x.addr, x.scl_pin, x.sda_pin
             ))
         }
-        (Some(claim::What::Gpio(x)), Some(claim::What::Gpio(y)))
-            if x.drive_pins & y.drive_pins != 0 =>
-        {
-            Some(format!(
-                "GPIO drive pins {:#x}",
-                x.drive_pins & y.drive_pins
-            ))
+        // One switch per consumer: its I2cSwitchState names none.
+        (Some(claim::What::I2cSwitch(_)), Some(claim::What::I2cSwitch(_))) if same_part => {
+            Some("second I2cSwitchClaim".into())
         }
-        (Some(claim::What::Spi(x)), Some(claim::What::Spi(y))) if x.cs_pin == y.cs_pin => {
+        // GPIO drive pins are shared: levels AND.
+        // A chip select is shared by a chain: a device whose
+        // MOSI is a net is never refused for sharing it; two
+        // whose MOSI is not are.
+        (Some(claim::What::Spi(x)), Some(claim::What::Spi(y)))
+            if x.cs_pin == y.cs_pin
+                && !x.mosi_pin.is_some_and(is_net)
+                && !y.mosi_pin.is_some_and(is_net) =>
+        {
             Some(format!("SPI chip-select pad {:?}", x.cs_pin))
         }
         (Some(claim::What::Dsi(x)), Some(claim::What::Dsi(y)))
@@ -1219,25 +2063,14 @@ fn claim_conflict(a: &Claim, b: &Claim, same_part: bool) -> Option<String> {
             Some(format!("DSI virtual channel {}", x.virtual_channel))
         }
         (Some(claim::What::Lcd(_)), Some(claim::What::Lcd(_))) => Some("LCD panel".into()),
-        (Some(claim::What::Uart(x)), Some(claim::What::Uart(y)))
-            if [x.tx_pin, x.rx_pin]
-                .iter()
-                .flatten()
-                .any(|pad| Some(*pad) == y.tx_pin || Some(*pad) == y.rx_pin) =>
-        {
-            Some("UART pad".into())
+        // Shared serial lines are nodes, not conflicts; one
+        // UartClaim per consumer (a UartRx names no port).
+        (Some(claim::What::Uart(_)), Some(claim::What::Uart(_))) if same_part => {
+            Some("second UartClaim".into())
         }
-        (Some(claim::What::Analog(x)), Some(claim::What::Analog(y))) if x.pin == y.pin => {
-            Some(format!("analog pad GPIO{}", x.pin))
-        }
-        // One source per analog pad: another part's GPIO drive
-        // on it conflicts too (the same part may claim both).
-        (Some(claim::What::Analog(x)), Some(claim::What::Gpio(y)))
-        | (Some(claim::What::Gpio(y)), Some(claim::What::Analog(x)))
-            if x.pin < 64 && y.drive_pins & (1u64 << x.pin) != 0 =>
-        {
-            Some(format!("analog pad GPIO{} (GPIO drive)", x.pin))
-        }
+        // Analog pads/nets are shared: latest voltage wins,
+        // beside a GPIO drive or another voltage (named once
+        // as a short when it happens, not refused).
         (Some(claim::What::I2s(x)), Some(claim::What::I2s(y))) => {
             if x.dout_pin.is_some() && x.dout_pin == y.dout_pin {
                 Some(format!("I2S data-out pad {:?}", x.dout_pin))
@@ -1288,11 +2121,13 @@ fn claim_conflict(a: &Claim, b: &Claim, same_part: bool) -> Option<String> {
                 None
             }
         }
+        // TWAI nodes share a bus (same rx); a pad of one bus
+        // claimed as another pad of a bus is refused, as is a
+        // duplicate bus in one part (messages name it by rx).
         (Some(claim::What::Twai(x)), Some(claim::What::Twai(y)))
-            if [x.tx_pin, x.rx_pin]
-                .iter()
-                .flatten()
-                .any(|pad| Some(*pad) == y.tx_pin || Some(*pad) == y.rx_pin) =>
+            if x.rx_pin == y.tx_pin
+                || x.tx_pin.is_some() && x.tx_pin == y.rx_pin
+                || same_part && x.rx_pin == y.rx_pin =>
         {
             Some("TWAI pad".into())
         }
@@ -1434,55 +2269,6 @@ mod tests {
             .err()
             .expect("must refuse");
         assert!(err.contains("part_buffer"), "{err}");
-    }
-
-    #[test]
-    fn router_refuses_uart_and_analog_conflicts() {
-        let uart = |tx, rx| {
-            wat_part_claims(vec![Claim {
-                what: Some(claim::What::Uart(UartClaim {
-                    tx_pin: Some(tx),
-                    rx_pin: Some(rx),
-                })),
-            }])
-        };
-        let mut router = Router::default();
-        router
-            .add(Part::load("a", &uart(4, 5), &PartConfig::default()).unwrap())
-            .unwrap();
-        assert_eq!(router.uart_part(4), Some(0));
-        assert_eq!(router.uart_claim(0), Some((4, 5)));
-        // Same pad in the other direction still conflicts.
-        let err = router
-            .add(Part::load("b", &uart(6, 4), &PartConfig::default()).unwrap())
-            .unwrap_err();
-        assert!(err.contains("UART pad"), "{err}");
-
-        let analog = |pin| {
-            wat_part_claims(vec![Claim {
-                what: Some(claim::What::Analog(AnalogClaim { pin })),
-            }])
-        };
-        let mut router = Router::default();
-        router
-            .add(Part::load("knob", &analog(3), &PartConfig::default()).unwrap())
-            .unwrap();
-        assert!(router.analog_claimed(0, 3));
-        let err = router
-            .add(Part::load("ntc", &analog(3), &PartConfig::default()).unwrap())
-            .unwrap_err();
-        assert!(err.contains("analog pad GPIO3"), "{err}");
-        // Another part driving that pad as GPIO conflicts too.
-        let gpio = wat_part_claims(vec![Claim {
-            what: Some(claim::What::Gpio(GpioClaim {
-                drive_pins: 1 << 3,
-                ..Default::default()
-            })),
-        }]);
-        let err = router
-            .add(Part::load("led", &gpio, &PartConfig::default()).unwrap())
-            .unwrap_err();
-        assert!(err.contains("analog pad GPIO3"), "{err}");
     }
 
     #[test]
@@ -1839,6 +2625,536 @@ mod tests {
             .add(Part::load("t2", &time, &PartConfig::default()).unwrap())
             .unwrap();
         assert_eq!(router.parts_with("time"), [0, 1]);
+    }
+
+    /// A part that records the last part_on_message frame and
+    /// hands it back from the next poll, so net delivery is
+    /// observable through pending/poll_all.
+    fn recording_part(claims: Vec<Claim>) -> Vec<u8> {
+        let register = Register {
+            proto_version: 1,
+            name: "rec".into(),
+            claims,
+        }
+        .encode_to_vec();
+        let reply = BusReply {
+            correlation_id: 0,
+            ack: true,
+            data: vec![0x81],
+            op: BusOp::I2c as i32,
+        }
+        .encode_to_vec();
+        let esc = |b: &[u8]| b.iter().map(|x| format!("\\{x:02x}")).collect::<String>();
+        let wat = format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (global $len (mut i32) (i32.const 0))
+              (global $ready (mut i32) (i32.const 0))
+              (data (i32.const 2048) "{}")
+              (data (i32.const 3072) "{}")
+              (func (export "part_abi_version") (result i32) i32.const 1)
+              (func (export "part_buffer") (result i32) i32.const 1024)
+              (func (export "part_buffer_len") (result i32) i32.const 512)
+              (func (export "part_configure") (param i32))
+              (func (export "part_register") (result i32)
+                (memory.copy (i32.const 1024) (i32.const 2048) (i32.const {}))
+                i32.const {})
+              (func (export "part_on_pins") (param i64 i64))
+              (func (export "part_on_bus") (param i32) (result i32)
+                (memory.copy (i32.const 1024) (i32.const 3072) (i32.const {}))
+                i32.const {})
+              (func (export "part_poll") (param i64) (result i32)
+                (if (result i32) (global.get $ready)
+                  (then
+                    (global.set $ready (i32.const 0))
+                    (memory.copy (i32.const 1024) (i32.const 4096) (global.get $len))
+                    (global.get $len))
+                  (else (i32.const 0))))
+              (func (export "part_on_message") (param i32)
+                (global.set $len (local.get 0))
+                (memory.copy (i32.const 4096) (i32.const 1024) (local.get 0))
+                (global.set $ready (i32.const 1)))
+              (func (export "part_on_input") (param i32))
+            )"#,
+            esc(&register),
+            esc(&reply),
+            register.len(),
+            register.len(),
+            reply.len(),
+            reply.len()
+        );
+        wat::parse_str(wat).expect("wat")
+    }
+
+    fn claim(what: claim::What) -> Claim {
+        Claim { what: Some(what) }
+    }
+
+    fn recorded(router: &mut Router) -> Vec<(usize, emulator_message::Payload)> {
+        router
+            .take_pending()
+            .into_iter()
+            .filter_map(|(i, m)| m.payload.map(|p| (i, p)))
+            .collect()
+    }
+
+    #[test]
+    fn shared_pads_and_lines_are_not_refused() {
+        // Two buttons on one GPIO, two voltages on one pad, a
+        // voltage beside a GPIO drive: wiring, not errors.
+        let mut router = Router::default();
+        for name in ["b1", "b2"] {
+            router
+                .add(
+                    Part::load(
+                        name,
+                        &wat_part_claims(vec![claim(claim::What::Gpio(GpioClaim {
+                            drive_pins: 1 << 4,
+                            ..Default::default()
+                        }))]),
+                        &PartConfig::default(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        router.note_gpio_drive(0, 4, false);
+        router.note_gpio_drive(1, 4, true);
+        assert_eq!(router.gpio_and(4), Some(false), "either holds it low");
+        router.note_gpio_drive(0, 4, true);
+        assert_eq!(router.gpio_and(4), Some(true), "both up: released");
+
+        let mut router = Router::default();
+        for name in ["knob", "ntc"] {
+            router
+                .add(
+                    Part::load(
+                        name,
+                        &wat_part_claims(vec![claim(claim::What::Analog(AnalogClaim { pin: 3 }))]),
+                        &PartConfig::default(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        router
+            .add(
+                Part::load(
+                    "led",
+                    &wat_part_claims(vec![claim(claim::What::Gpio(GpioClaim {
+                        drive_pins: 1 << 3,
+                        ..Default::default()
+                    }))]),
+                    &PartConfig::default(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+
+        // UART nodes: identical claims and crossed lines hear
+        // each other; a second claim in one part is refused.
+        let uart = |tx, rx| {
+            wat_part_claims(vec![claim(claim::What::Uart(UartClaim {
+                tx_pin: Some(tx),
+                rx_pin: Some(rx),
+            }))])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("a", &uart(4, 5), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("b", &uart(4, 5), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("c", &uart(5, 4), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.uart_parts_on_tx(4), [0, 1]);
+        assert_eq!(router.uart_hearers(0), [1, 2], "node + crossed line");
+        let two = wat_part_claims(vec![
+            claim(claim::What::Uart(UartClaim {
+                tx_pin: Some(4),
+                rx_pin: Some(5),
+            })),
+            claim(claim::What::Uart(UartClaim {
+                tx_pin: Some(6),
+                rx_pin: Some(7),
+            })),
+        ]);
+        let err = Router::default()
+            .add(Part::load("d", &two, &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("second UartClaim"), "{err}");
+        // A line between parts on nets loads.
+        let mut router = Router::default();
+        router
+            .add(Part::load("gps", &uart(64, 65), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("log", &uart(65, 64), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(router.uart_hearers(0), [1]);
+
+        // TWAI nodes share a bus; a pad of one bus as another
+        // pad is refused.
+        let twai = |tx, rx| {
+            wat_part_claims(vec![claim(claim::What::Twai(TwaiClaim {
+                tx_pin: tx,
+                rx_pin: rx,
+                silent: false,
+            }))])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("ecu", &twai(Some(4), Some(5)), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("ecu2", &twai(Some(4), Some(5)), &PartConfig::default()).unwrap())
+            .unwrap();
+        assert_eq!(
+            router.twai_nodes(
+                0,
+                &TwaiClaim {
+                    tx_pin: Some(4),
+                    rx_pin: Some(5),
+                    silent: false
+                }
+            ),
+            [1]
+        );
+        let err = router
+            .add(Part::load("ecu3", &twai(Some(6), Some(4)), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("TWAI pad"), "{err}");
+        // Net-only TWAI bus loads.
+        let mut router = Router::default();
+        router
+            .add(Part::load("n1", &twai(Some(65), Some(64)), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("n2", &twai(Some(65), Some(64)), &PartConfig::default()).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn net_forwarding_gpio_analog_pwm_pulse_wave() {
+        let mut router = Router::default();
+        for name in ["src", "dst", "other"] {
+            router
+                .add(Part::load(name, &recording_part(vec![]), &PartConfig::default()).unwrap())
+                .unwrap();
+        }
+        router
+            .set_wires(vec![(64, vec![0, 1]), (1, vec![0, 1])], vec![(17, 16)])
+            .unwrap();
+        assert_eq!(router.pad_groups(), [vec![17, 16]]);
+        let _ = recorded(&mut router); // net-as-it-stands levels
+
+        let msg = |payload| EmulatorMessage {
+            sim_time_ns: 10,
+            payload: Some(payload),
+        };
+        // Level AND: src low reaches dst; other (not a member)
+        // hears nothing; dst's own low does not echo to itself.
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::GpioDrive(GpioDrive {
+                pin: 64,
+                level: false
+            }))
+        ));
+        assert_eq!(
+            recorded(&mut router),
+            [(
+                1,
+                emulator_message::Payload::GpioDrive(GpioDrive {
+                    pin: 64,
+                    level: false
+                })
+            )]
+        );
+        assert!(router.forward_net(
+            1,
+            &msg(emulator_message::Payload::GpioDrive(GpioDrive {
+                pin: 64,
+                level: false
+            }))
+        ));
+        assert_eq!(
+            recorded(&mut router),
+            [(
+                0,
+                emulator_message::Payload::GpioDrive(GpioDrive {
+                    pin: 64,
+                    level: false
+                })
+            )]
+        );
+        // src releases: dst still holds its own low, so the AND
+        // of the others for dst goes high; src hears dst's low
+        // unchanged (no new message).
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::GpioDrive(GpioDrive {
+                pin: 64,
+                level: true
+            }))
+        ));
+        assert_eq!(
+            recorded(&mut router),
+            [(
+                1,
+                emulator_message::Payload::GpioDrive(GpioDrive {
+                    pin: 64,
+                    level: true
+                })
+            )]
+        );
+
+        // Analog + PWM go on as sent, latest kept for a member
+        // wired later (deliver_net_state via a second wire set
+        // is board-load only; latest is checked through it).
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::AnalogDrive(AnalogDrive {
+                pin: 1,
+                millivolts: 1650
+            }))
+        ));
+        assert_eq!(
+            recorded(&mut router),
+            [(
+                1,
+                emulator_message::Payload::AnalogDrive(AnalogDrive {
+                    pin: 1,
+                    millivolts: 1650
+                })
+            )]
+        );
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::PwmDrive(PwmDrive {
+                pin: 64,
+                period_ns: 20_000,
+                high_ns: 5_000
+            }))
+        ));
+        assert_eq!(
+            recorded(&mut router),
+            [(
+                1,
+                emulator_message::Payload::PwmDrive(PwmDrive {
+                    pin: 64,
+                    period_ns: 20_000,
+                    high_ns: 5_000
+                })
+            )]
+        );
+        // PWM on no net is dropped (said once).
+        assert!(!router.forward_net(
+            2,
+            &msg(emulator_message::Payload::PwmDrive(PwmDrive {
+                pin: 65,
+                period_ns: 1,
+                high_ns: 1
+            }))
+        ));
+
+        // Pulse in pieces of at most 32 widths, gap between.
+        let widths: Vec<u32> = (0..70).map(|i| 100 + i).collect();
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::PulseDrive(PulseDrive {
+                pin: 64,
+                first_level: false,
+                widths_ns: widths.clone()
+            }))
+        ));
+        let pieces = recorded(&mut router);
+        assert_eq!(pieces.len(), 3, "32 + gap + 32 + gap + rest");
+        let total: usize = pieces
+            .iter()
+            .map(|(_, p)| match p {
+                emulator_message::Payload::PulseDrive(d) => d.widths_ns.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(total, 68, "two gap widths ride between pieces");
+
+        // AnalogWave in pieces of at most 32 voltages.
+        let values: Vec<u32> = (0..70).collect();
+        assert!(router.forward_net(
+            0,
+            &msg(emulator_message::Payload::AnalogWave(AnalogWave {
+                pin: 64,
+                period_ns: 1000,
+                millivolts: values
+            }))
+        ));
+        let pieces = recorded(&mut router);
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|(_, p)| match p {
+            emulator_message::Payload::AnalogWave(w) => w.millivolts.len() <= 32,
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn i2c_switch_routing_open_closed_and_clash() {
+        let switch = recording_part(vec![
+            claim(claim::What::I2c(I2cClaim {
+                addr: 0x70,
+                scl_pin: Some(6),
+                sda_pin: Some(5),
+            })),
+            claim(claim::What::I2cSwitch(I2cSwitchClaim {
+                scl_pin: Some(6),
+                sda_pin: Some(5),
+                channels: vec![
+                    I2cChannel {
+                        channel: 0,
+                        scl_pin: 65,
+                        sda_pin: 64,
+                    },
+                    I2cChannel {
+                        channel: 1,
+                        scl_pin: 67,
+                        sda_pin: 66,
+                    },
+                ],
+            })),
+        ]);
+        let sensor = |scl, sda| {
+            recording_part(vec![claim(claim::What::I2c(I2cClaim {
+                addr: 0x44,
+                scl_pin: Some(scl),
+                sda_pin: Some(sda),
+            }))])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("mux", &switch, &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("t0", &sensor(65, 64), &PartConfig::default()).unwrap())
+            .unwrap();
+        router
+            .add(Part::load("t1", &sensor(67, 66), &PartConfig::default()).unwrap())
+            .unwrap();
+        // Same address behind two channels: not refused.
+        assert_eq!(router.i2c_route(0x70, (6, 5)), Some(0));
+        assert_eq!(router.i2c_route(0x44, (6, 5)), None, "channels closed");
+        assert!(router.apply_switch_state(0, 0b01));
+        assert_eq!(router.i2c_route(0x44, (6, 5)), Some(1), "behind open ch0");
+        assert!(router.apply_switch_state(0, 0b10));
+        assert_eq!(router.i2c_route(0x44, (6, 5)), Some(2), "behind open ch1");
+        // Both open: clash, latest claim answers.
+        assert!(router.apply_switch_state(0, 0b11));
+        assert_eq!(router.i2c_route(0x44, (6, 5)), Some(2));
+        assert!(router.apply_switch_state(0, 0));
+        assert_eq!(router.i2c_route(0x44, (6, 5)), None);
+        // Upstreams to attach: mux + sensor addr on (6,5).
+        let ups = router.i2c_upstreams();
+        assert!(ups.contains(&(0x70, 6, 5)), "{ups:?}");
+        assert!(ups.contains(&(0x44, 6, 5)), "{ups:?}");
+        assert_eq!(ups.len(), 2, "{ups:?}");
+        // A switch state from a part without the claim drops.
+        assert!(!router.apply_switch_state(1, 1));
+    }
+
+    #[test]
+    fn spi_chain_claims_and_unreached() {
+        let dev = |mosi, miso| {
+            recording_part(vec![claim(claim::What::Spi(SpiClaim {
+                cs_pin: Some(10),
+                clk_pin: Some(12),
+                mosi_pin: mosi,
+                miso_pin: miso,
+                ..Default::default()
+            }))])
+        };
+        let mut router = Router::default();
+        router
+            .add(Part::load("sr1", &dev(Some(11), Some(68)), &PartConfig::default()).unwrap())
+            .unwrap();
+        // Chained after sr1: sharing CS10 is not refused.
+        router
+            .add(Part::load("sr2", &dev(Some(68), None), &PartConfig::default()).unwrap())
+            .unwrap();
+        let chain = router.spi_chain(10);
+        assert_eq!(chain.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1]);
+        // A second head on the same CS is refused.
+        let err = router
+            .add(Part::load("sr3", &dev(Some(11), None), &PartConfig::default()).unwrap())
+            .unwrap_err();
+        assert!(err.contains("SPI chip-select"), "{err}");
+    }
+
+    #[test]
+    fn net_claims_validated() {
+        // Mixed pad/net buses refused; both-nets accepted.
+        for claims in [
+            vec![claim(claim::What::I2c(I2cClaim {
+                addr: 0x44,
+                scl_pin: Some(65),
+                sda_pin: Some(5),
+            }))],
+            vec![claim(claim::What::Uart(UartClaim {
+                tx_pin: Some(64),
+                rx_pin: Some(5),
+            }))],
+            vec![claim(claim::What::Twai(TwaiClaim {
+                tx_pin: Some(64),
+                rx_pin: Some(5),
+                silent: false,
+            }))],
+            vec![claim(claim::What::Spi(SpiClaim {
+                cs_pin: Some(64),
+                ..Default::default()
+            }))],
+            vec![claim(claim::What::I2cSwitch(I2cSwitchClaim {
+                scl_pin: Some(6),
+                sda_pin: Some(5),
+                channels: vec![I2cChannel {
+                    channel: 32,
+                    scl_pin: 65,
+                    sda_pin: 64,
+                }],
+            }))],
+            vec![claim(claim::What::I2cSwitch(I2cSwitchClaim {
+                scl_pin: Some(6),
+                sda_pin: Some(5),
+                channels: vec![I2cChannel {
+                    channel: 0,
+                    scl_pin: 6,
+                    sda_pin: 64,
+                }],
+            }))],
+        ] {
+            assert!(
+                Part::load("bad", &wat_part_claims(claims), &PartConfig::default()).is_err(),
+                "mixed/malformed net claim must refuse"
+            );
+        }
+        for claims in [
+            vec![claim(claim::What::I2c(I2cClaim {
+                addr: 0x44,
+                scl_pin: Some(65),
+                sda_pin: Some(64),
+            }))],
+            vec![claim(claim::What::Analog(AnalogClaim { pin: 64 }))],
+            vec![claim(claim::What::Spi(SpiClaim {
+                cs_pin: Some(10),
+                mosi_pin: Some(68),
+                miso_pin: Some(69),
+                ..Default::default()
+            }))],
+        ] {
+            assert!(
+                Part::load("ok", &wat_part_claims(claims), &PartConfig::default()).is_ok(),
+                "net claim must load"
+            );
+        }
     }
 
     struct FuelGuard;

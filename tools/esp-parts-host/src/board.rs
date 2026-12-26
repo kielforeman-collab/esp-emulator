@@ -2,6 +2,13 @@
 //! "gt911.wasm", "pins": {"SCL": 8, "SDA": 7}, "addr": 93}}}`.
 //! A pin wired to the chip's EN is `"RESET": "EN"` (EN has no
 //! GPIO number); it lands in PartConfig.en_pins, not pins.
+//! Upstream 1.6 `wires`: `{"type":"net","net":64,"parts":
+//! ["mux","t0"]}` joins parts on a net (a GPIO for a net the
+//! chip shares, 64 up for one only parts are on) and
+//! `{"type":"pads","pads":[17,16]}` joins two chip pads.
+//! Other upstream wire/device kinds (regfile, sdcard, nand,
+//! rmt-loopback) are refused by name here, not silently
+//! ignored: this host does not model them.
 //!
 //! Module resolution (audit high 8): a module path must be
 //! relative with no `..` — a shared board.json cannot name a
@@ -30,7 +37,24 @@ const MAX_MODULE_BYTES: u64 = 16 << 20;
 
 #[derive(Deserialize)]
 struct BoardFile {
+    #[serde(default)]
     parts: BTreeMap<String, PartEntry>,
+    #[serde(default)]
+    wires: Vec<WireEntry>,
+    #[serde(default)]
+    devices: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct WireEntry {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    net: Option<u32>,
+    #[serde(default)]
+    parts: Vec<String>,
+    #[serde(default)]
+    pads: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +183,15 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
             crate::MAX_PARTS
         ));
     }
+    if !board.devices.is_empty() {
+        return Err(format!(
+            "board {}: devices ({}) are not modelled by this host (upstream regfile/sdcard/nand); refused rather than silently dropped",
+            path.display(),
+            board.devices.keys().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
     let mut router = Router::default();
+    let mut part_pins: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     for (name, entry) in &board.parts {
         let module_path = resolve_module(board_dir, parts_dir.as_deref(), &entry.module)
             .map_err(|e| format!("part {name}: {e}"))?
@@ -190,6 +222,7 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
                 }
             }
         }
+        part_pins.insert(name.clone(), pins.values().copied().collect());
         let config = PartConfig {
             pins,
             addr: entry.addr,
@@ -215,6 +248,77 @@ pub fn load_board(path: &Path) -> Result<Router, String> {
             }
         );
         router.add(part)?;
+    }
+    // Wires, validated as upstream states: a net wire names
+    // placed parts each with the net's number among its pins,
+    // two or more, none twice, one wire per number; a pads
+    // wire joins two different chip pads.
+    let mut nets: Vec<(u32, Vec<usize>)> = Vec::new();
+    let mut pad_wires: Vec<(u32, u32)> = Vec::new();
+    for wire in &board.wires {
+        match wire.kind.as_str() {
+            "net" => {
+                let net = wire.net.ok_or_else(|| {
+                    format!("board {}: net wire without a net number", path.display())
+                })?;
+                if nets.iter().any(|(n, _)| *n == net) {
+                    return Err(format!("wire net {net}: two net wires have this number"));
+                }
+                if wire.parts.len() < 2 {
+                    return Err(format!(
+                        "wire net {net}: a net wire names two parts or more"
+                    ));
+                }
+                let mut members = Vec::new();
+                for name in &wire.parts {
+                    let idx = router
+                        .parts
+                        .iter()
+                        .position(|p| &p.board_name == name)
+                        .ok_or_else(|| {
+                            format!("wire net {net}: the board has no part named {name}")
+                        })?;
+                    if members.contains(&idx) {
+                        return Err(format!("wire net {net}: part {name} is named twice"));
+                    }
+                    if !part_pins.get(name).is_some_and(|pins| pins.contains(&net)) {
+                        return Err(format!(
+                            "wire net {net}: part {name} has no pin wired to {net}"
+                        ));
+                    }
+                    members.push(idx);
+                }
+                nets.push((net, members));
+            }
+            "pads" => {
+                let [a, b] = wire.pads[..] else {
+                    return Err(format!(
+                        "board {}: pads wire names exactly two pads",
+                        path.display()
+                    ));
+                };
+                if a == b || a >= crate::MAX_GPIO_PIN || b >= crate::MAX_GPIO_PIN {
+                    return Err(format!(
+                        "wire pads {a}, {b}: pads are two different chip pads (a net from 64 up is a net wire)"
+                    ));
+                }
+                pad_wires.push((a, b));
+            }
+            other => {
+                return Err(format!(
+                    "board {}: wire type {other:?} is not modelled by this host; refused rather than silently dropped",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if !nets.is_empty() || !pad_wires.is_empty() {
+        eprintln!(
+            "[parts-host] board wires: {} net(s), {} pads wire(s)",
+            nets.len(),
+            pad_wires.len()
+        );
+        router.set_wires(nets, pad_wires)?;
     }
     Ok(router)
 }
@@ -340,5 +444,78 @@ mod tests {
             .is_some());
         std::fs::remove_dir_all(&board).ok();
         std::fs::remove_dir_all(&elsewhere).ok();
+    }
+
+    fn minimal_part_wasm() -> Vec<u8> {
+        // Register{proto_version:1, name:"t"} hand-encoded.
+        let register: &[u8] = &[0x08, 0x01, 0x12, 0x01, b't'];
+        let esc = register
+            .iter()
+            .map(|x| format!("\\{x:02x}"))
+            .collect::<String>();
+        wat::parse_str(format!(
+            r#"(module
+              (memory (export "memory") 1)
+              (data (i32.const 2048) "{esc}")
+              (func (export "part_abi_version") (result i32) i32.const 1)
+              (func (export "part_buffer") (result i32) i32.const 1024)
+              (func (export "part_buffer_len") (result i32) i32.const 512)
+              (func (export "part_configure") (param i32))
+              (func (export "part_register") (result i32)
+                (memory.copy (i32.const 1024) (i32.const 2048) (i32.const 5))
+                i32.const 5)
+              (func (export "part_on_pins") (param i64 i64))
+              (func (export "part_poll") (param i64) (result i32) i32.const 0)
+              (func (export "part_on_message") (param i32))
+              (func (export "part_on_input") (param i32))
+            )"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn board_wires_load_and_validate() {
+        let dir = temp_dir("wires");
+        write(&dir.join("a.wasm"), &minimal_part_wasm());
+        let board = |wires: &str| {
+            let text = format!(
+                r#"{{"parts":{{"knob":{{"module":"a.wasm","pins":{{"W":1}}}},"adc":{{"module":"a.wasm","pins":{{"A0":1,"SCL":6,"SDA":5}}}}}},"wires":{wires}}}"#
+            );
+            write(&dir.join("board.json"), text.as_bytes());
+            load_board(&dir.join("board.json"))
+        };
+        let router = board(
+            r#"[{"type":"net","net":1,"parts":["knob","adc"]},{"type":"pads","pads":[17,16]}]"#,
+        )
+        .unwrap();
+        assert_eq!(router.net_members(1).len(), 2);
+        assert_eq!(router.pad_wires, [(17, 16)]);
+        for (wires, want) in [
+            (
+                r#"[{"type":"net","net":1,"parts":["knob","nope"]}]"#,
+                "no part named",
+            ),
+            (
+                r#"[{"type":"net","net":2,"parts":["knob","adc"]}]"#,
+                "no pin wired",
+            ),
+            (
+                r#"[{"type":"net","net":1,"parts":["knob"]}]"#,
+                "two parts or more",
+            ),
+            (
+                r#"[{"type":"net","net":1,"parts":["knob","adc"]},{"type":"net","net":1,"parts":["knob","adc"]}]"#,
+                "two net wires",
+            ),
+            (
+                r#"[{"type":"pads","pads":[17,64]}]"#,
+                "two different chip pads",
+            ),
+            (r#"[{"type":"rmt-loopback","tx":0,"rx":2}]"#, "not modelled"),
+        ] {
+            let err = board(wires).err().expect("wire must refuse");
+            assert!(err.contains(want), "{err} lacks {want}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
