@@ -1,8 +1,8 @@
 diff --git a/cli/src/lib.rs b/cli/src/lib.rs
-index e8aa4d9..fbda53c 100644
+index 25617fd4..6b916fa1 100644
 --- a/cli/src/lib.rs
 +++ b/cli/src/lib.rs
-@@ -239,6 +239,8 @@ pub struct Opts {
+@@ -248,6 +248,8 @@ pub struct Opts {
      pub profile: bool, pub profile_blocks: bool, pub coverage: Option<Option<String>>, pub irq_latency: bool, pub vcd: Option<String>, pub buslog: Option<String>,
      pub regstat: Option<String>, pub regtrace: Option<String>, pub regtrace_max: u64, pub regtrace_from_pc: Option<u32>,
      pub stubs: Vec<String>, pub trace_fns: Vec<String>, pub stop_exc: u64, pub log_periph: bool, pub no_jit: bool, pub debug: Vec<String>,
@@ -11,7 +11,7 @@ index e8aa4d9..fbda53c 100644
      /// `--cooja`: run as a Cooja-NG external mote over NDJSON on stdin/stdout (ESP32-C6 only)
      pub cooja: bool, pub cooja_slice_us: u64, pub cooja_verbose: bool, pub cooja_rx_at_end: bool,
      /// `--coproc c6:KEY=VALUE,...`: an ESP32-C6 co-processor on the P4's SDIO bus (`cosim`)
-@@ -360,6 +362,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
+@@ -370,6 +372,7 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
              "--stop-after-exceptions" => o.stop_exc = next().parse().expect("count"),
              "--log-periph" => o.log_periph = true,
              "--no-jit" => o.no_jit = true,
@@ -19,7 +19,7 @@ index e8aa4d9..fbda53c 100644
              "--debug" => o.debug.push(next()),
              "--cooja" => o.cooja = true,
              "--coproc" => o.coproc = Some(next()),
-@@ -1328,6 +1331,14 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Option<Stop>, dt: f64) {
+@@ -1404,6 +1407,14 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Option<Stop>, dt: f64) {
      let reason = match &stop { Some(stop) => format!("{:?}", stop), None => "interrupted by a signal".to_string() };
      eprintln!("\n[emu] stop: {} — {} insns in {:.1}s wall = {:.1} Minsn/s; emulated {:.3}s ({} cycles); {} exceptions, {} interrupts",
                reason, per, dt, total as f64 / dt / 1e6, m.seconds(), m.bus.cycles(), m.exceptions, m.interrupts);
@@ -35,7 +35,7 @@ index e8aa4d9..fbda53c 100644
          if let Ok(b) = m.bus.fetch(pc) { eprintln!("[emu] unimplemented at {:08x} {}: {} (raw {:#x})", pc, m.sym(pc), m.cores[0].disasm(pc, b), raw); }
      }
 diff --git a/emu-core/src/core.rs b/emu-core/src/core.rs
-index 8e63178..2e336c0 100644
+index 8e631786..2e336c0c 100644
 --- a/emu-core/src/core.rs
 +++ b/emu-core/src/core.rs
 @@ -102,6 +102,9 @@ pub trait Core {
@@ -49,10 +49,10 @@ index 8e63178..2e336c0 100644
      fn set_irq(&mut self, irq: Self::Irq);
      /// An interrupt could be taken now (the idle skip is only allowed when this is false).
 diff --git a/esp-soc/src/machine.rs b/esp-soc/src/machine.rs
-index 7d5d55c..b930064 100644
+index 4b446ba0..7038e5a2 100644
 --- a/esp-soc/src/machine.rs
 +++ b/esp-soc/src/machine.rs
-@@ -173,6 +173,10 @@ pub struct Machine<S: Soc> {
+@@ -174,6 +174,10 @@ pub struct Machine<S: Soc> {
      /// EX177 counters: batches, whole rounds they covered, batches stopped at a device register,
      /// at waiti, batches that ran the whole grant, granted rounds, batches the bound refused, reserved.
      pub bb_stats: [u64; 8],
@@ -61,9 +61,9 @@ index 7d5d55c..b930064 100644
 +    /// only (virtual-quanta/batched rounds are not counted); always counted, printed on request.
 +    pub smp_rounds: [u64; 4],
      run_steps: u64,
- }
- 
-@@ -197,7 +201,7 @@ impl<S: Soc> Machine<S> {
+     /// The host's request to end the run (`stop_request`), read where a run can end.
+     stop: StopRequest,
+@@ -203,7 +207,7 @@ impl<S: Soc> Machine<S> {
          Machine {
              web_restart: false, web_ble_att: false, button_reset: false, mac, reboots: 0, stubs: HashMap::new(), stub_bloom: 0, probe_bloom: 0, stub_hits: 0, fn_probes: HashMap::new(),
              cores: (0..S::CORES).map(|i| S::new_core_with_bus(i, &bus)).collect(), core_held: (0..S::CORES).map(|i| i > 0).collect(), quantum: QUANTUM, run_steps: 0, vq_stats: [0; 4], vq_skip: 0, vq_penalty: 0, vq_max: std::env::var("ESP32SIM_VQ").ok().and_then(|v| v.parse().ok()).unwrap_or(VQ_DEFAULT),
@@ -72,7 +72,7 @@ index 7d5d55c..b930064 100644
              bus, symbols: BTreeMap::new(),
              dbg: Debug { stop_on_unimplemented: true, stop_after_exceptions: u64::MAX },
              observers: Vec::new(), probes: Wants::NONE, prev_irq: vec![0; S::CORES],
-@@ -733,12 +737,18 @@ impl<S: Soc> Machine<S> {
+@@ -763,6 +767,11 @@ impl<S: Soc> Machine<S> {
              }
              if let Some(stop) = self.observe_idle_pcs(&on[..S::CORES]) { self.drain_console(); return stop; }
              for (i, state) in idle.iter_mut().enumerate().take(S::CORES) { *state = !on[i] || (self.cores[i].waiting() && !self.cores[i].irq_pending()); }
@@ -84,15 +84,16 @@ index 7d5d55c..b930064 100644
              if idle[..S::CORES].iter().all(|&x| x) && !slow_path {
                  // Stop at every known source of new work, including core-local timers. Device
                  // deadlines alone do not include CCOMPARE or host-script actions.
-                 let limit = self.idle_chunk().min(max_insns - n).min(self.bus.cpu_cycles_for_bus(self.max_cycles - self.bus.cycles()));
-                 let chunk = self.idle_budget(limit, &on);
+@@ -774,6 +783,7 @@ impl<S: Soc> Machine<S> {
+                     if self.bus.cycles() >= self.max_cycles { return Stop::Halted; }
+                 }
                  for (i, &enabled) in on.iter().enumerate().take(S::CORES) { if enabled { self.cores[i].idle_advance(chunk as u32); } }
 +                self.smp_rounds[3] += chunk;
                  n += chunk;
                  self.run_steps += chunk;
                  self.after_round(chunk);
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index fcd7022..88a45cb 100644
+index eb599efe..f3d1867b 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -202,6 +202,11 @@ pub struct SocBus {
@@ -116,7 +117,7 @@ index fcd7022..88a45cb 100644
          }
      }
  
-@@ -824,26 +829,32 @@ impl Bus for SocBus {
+@@ -826,26 +831,32 @@ impl Bus for SocBus {
      fn reserve(&mut self, addr: u32) { self.reservation[self.cur_core] = Some(addr & !3); }
      fn reservation_held(&mut self, addr: u32) -> bool { self.reservation[self.cur_core].take() == Some(addr & !3) }
      fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
@@ -150,7 +151,7 @@ index fcd7022..88a45cb 100644
          self.store(addr, v.to_le_bytes())
      }
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index fa79fb5..8369276 100644
+index fa79fb50..83692764 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -326,6 +326,14 @@ impl esp_soc::SocBus for SocBus {
@@ -169,7 +170,7 @@ index fa79fb5..8369276 100644
          let b = self.board.report(); if !b.is_empty() { out.push(b); }
          out.join("\n")
 diff --git a/riscv-rv32/src/core.rs b/riscv-rv32/src/core.rs
-index bb97139..546a7b7 100644
+index 0833f9e4..fce769bf 100644
 --- a/riscv-rv32/src/core.rs
 +++ b/riscv-rv32/src/core.rs
 @@ -18,6 +18,7 @@ impl emu_core::Core for Cpu {

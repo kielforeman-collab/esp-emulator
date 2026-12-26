@@ -1,6 +1,8 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 786d359d..7374ff13 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -436,6 +436,15 @@
+@@ -438,6 +438,15 @@ impl SocBus {
  
      /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
      /// BSP bus), bus 1 on I2C0.
@@ -16,7 +18,7 @@
      pub fn attach_board_devices(&mut self) {
          self.uart_pins = self.board.uses_uart_pins();
          for (bus, address, device) in self.board.i2c_devices() {
-@@ -782,6 +791,151 @@
+@@ -784,6 +793,151 @@ impl SocBus {
          }
      }
  
@@ -168,7 +170,7 @@
      /// Devices that need a frequent tick because they have no deadline the budget
      /// can bound (the S3 bus's `cadence_active`): while one is active the deferral
      /// cap stays at the original 256-cycle cadence.
-@@ -792,6 +946,7 @@
+@@ -794,6 +948,7 @@ impl SocBus {
              || !p.gpio.g.changes.is_empty() || !p.gpio.g.input_changes.is_empty()
              || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
              || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
@@ -176,7 +178,7 @@
              || self.board.uses_gpio_edges()
      }
  
-@@ -876,6 +1031,7 @@
+@@ -878,6 +1033,7 @@ impl SocBus {
          if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
          if self.periph.i2s1.poll_active() { self.i2s1_tx(cycles as u64); }
          self.dw_gdma_pump();
@@ -184,7 +186,7 @@
          if self.periph.usb_otg.pending() { self.run_usb(); }
          if self.periph.sdmmc.timed { self.sd_time(); }
      }
-@@ -1028,6 +1184,72 @@
+@@ -1030,6 +1186,72 @@ mod tests {
          assert!(b.periph.ahb_dma.gdma.out[0].int_raw & 1 << 3 != 0, "OUT_TOTAL_EOF");
      }
  
@@ -257,7 +259,10 @@
      #[test]
      fn flash_window_and_its_uncached_alias_go_through_the_mmu() {
          let mut b = SocBus::new(0x40000, [0; 6], (1, 0));
---- a/esp32p4/src/emac.rs
+diff --git a/esp32p4/src/emac.rs b/esp32p4/src/emac.rs
+new file mode 100644
+index 00000000..05971a17
+--- /dev/null
 +++ b/esp32p4/src/emac.rs
 @@ -0,0 +1,382 @@
 +//! ESP32-P4 Ethernet MAC (EMAC, 0x50098000): the Synopsys GMAC register
@@ -642,9 +647,11 @@
 +        assert!(e.rx_accept(&frame([9; 6])));
 +    }
 +}
+diff --git a/esp32p4/src/lib.rs b/esp32p4/src/lib.rs
+index cb3660a1..b35fcf03 100644
 --- a/esp32p4/src/lib.rs
 +++ b/esp32p4/src/lib.rs
-@@ -14,6 +14,7 @@
+@@ -14,6 +14,7 @@ pub mod board;
  pub mod bus;
  pub mod coproc;
  pub mod dsi;
@@ -652,9 +659,11 @@
  pub mod periph;
  pub mod soc;
  
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index 95fe57b8..f9fcec24 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -54,6 +54,9 @@
+@@ -57,6 +57,9 @@ pub mod src {
      pub const DW_GDMA: usize = 24;
      pub const DSI_BRIDGE: usize = 86;
      pub const DSI_HOST: usize = 88;
@@ -664,7 +673,7 @@
      pub const COUNT: usize = 128;
      /// The name IDF gives a source, for diagnostics.
      pub fn name(s: usize) -> &'static str {
-@@ -62,7 +65,7 @@
+@@ -65,7 +68,7 @@ pub mod src {
              I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
              TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
              GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
@@ -673,7 +682,7 @@
          }
      }
  }
-@@ -576,6 +579,9 @@
+@@ -581,6 +584,9 @@ pub struct Peripherals {
      pub dsi: crate::dsi::Dsi,
      /// DW-GDMA (0x50081000): feeds the DSI bridge from PSRAM
      pub dw_gdma: crate::dsi::DwGdma,
@@ -683,7 +692,7 @@
      /// I2S1 (0x500C7000), the BSP's codec port (CONFIG_BSP_I2S_NUM 1): the shared model in the
      /// P4/S31 field layout (IDF v5.5.4 register/hw_ver3/soc/i2s_reg.h: TX_CONF1 BITS_MOD 18:14,
      /// TX_CONF MONO bit 6), its TX clock from HP_SYS_CLKRST (`i2s1_clock`). RX's clock is not read.
-@@ -618,6 +624,8 @@
+@@ -623,6 +629,8 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
      0x3ff10 "CACHE" (cache) => [];
      0x50081 "DW_GDMA" (dw_gdma) => [src::DW_GDMA];
      0x500a0 "DSI" (dsi) => [src::DSI_BRIDGE, src::DSI_HOST];
@@ -692,7 +701,7 @@
      0x50083 "SDMMC" (sdmmc) => [src::SDIO_HOST];
      0x50085 "AHB_DMA" (ahb_dma) => [src::AHB_DMA_OUT_CH0, src::AHB_DMA_OUT_CH0 + 1, src::AHB_DMA_OUT_CH0 + 2, NO_SOURCE, NO_SOURCE,
                                      src::AHB_DMA_IN_CH0, src::AHB_DMA_IN_CH0 + 1, src::AHB_DMA_IN_CH0 + 2, NO_SOURCE, NO_SOURCE];
-@@ -698,7 +706,7 @@
+@@ -703,7 +711,7 @@ impl Peripherals {
              spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
              sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
              lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
@@ -701,9 +710,11 @@
              misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
          }
      }
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 730aff84..3f060ef4 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
-@@ -229,6 +229,8 @@
+@@ -229,6 +229,8 @@ impl esp_soc::SocBus for SocBus {
          p.gpio.g.strap = old.gpio.g.strap;
          p.gpio.g.restore_external(&old.gpio.g);         // the board still drives its inputs
          p.i2s1.take_capture(&mut old.i2s1);   // keep the captured audio continuous
@@ -712,7 +723,7 @@
          // The card in the socket keeps its power and its state; IDF's init resets it with CMD0.
          p.sdmmc.devices = old.sdmmc.devices;
          p.sdmmc.stats = old.sdmmc.stats;
-@@ -334,6 +336,10 @@
+@@ -334,6 +336,10 @@ impl esp_soc::SocBus for SocBus {
                               d.setups, d.packets_in, d.bytes_in, d.packets_out, d.bytes_out, d.naks, d.stalls, k.transfers, k.resets, k.toggle_errors, d.dma_faults, d.fifo_errors));
          }
          if self.periph.spi2.transfers > 0 { out.push(format!("[emu] spi2: {} transfers", self.periph.spi2.transfers)); }

@@ -1,5 +1,5 @@
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index eafa06a..a33e611 100644
+index e5e2f4c7..6aa1e2ef 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -94,8 +94,9 @@ fn bump_flash(ver: &mut [u32], mmu: &[u32; MMU_ENTRIES], off: usize, n: usize) {
@@ -14,7 +14,7 @@ index eafa06a..a33e611 100644
  
  impl DmaView<'_> {
      /// The memory at `addr` and how many bytes of it are contiguous there, with where its code
-@@ -1019,7 +1020,7 @@ impl SocBus {
+@@ -1021,7 +1022,7 @@ impl SocBus {
          self.irq_dirty |= self.periph.tick(cycles as u64);
          if self.uart_busy { self.pace_uart_input(cycles); }
          if self.uart_pins {
@@ -24,10 +24,10 @@ index eafa06a..a33e611 100644
                  esp_soc::uart::uart_pin_input(&mut self.periph.uart, &input, &routes);
                  self.irq_dirty = true;
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index eb09fff..9c1a00d 100644
+index e18a7c26..84687666 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -40,7 +40,7 @@ pub mod src {
+@@ -43,7 +43,7 @@ pub mod src {
      pub const AXI_DMA_OUT_CH0: usize = 65;
      /// ETS_SDIO_HOST_INTR_SOURCE: the SDMMC host
      pub const SDIO_HOST: usize = 23;
@@ -36,7 +36,7 @@ index eb09fff..9c1a00d 100644
      pub const TG0_T0: usize = 46; pub const TG0_T1: usize = 47;
      pub const TG1_T0: usize = 49; pub const TG1_T1: usize = 50;
      pub const SYSTIMER_TARGET0: usize = 53;
-@@ -62,7 +62,7 @@ pub mod src {
+@@ -65,7 +65,7 @@ pub mod src {
      pub fn name(s: usize) -> &'static str {
          match s {
              USB_SERIAL_JTAG => "USB_SERIAL_JTAG", SDIO_HOST => "SDIO_HOST", GPSPI2 => "SPI2", I2C0 => "I2C0", I2C1 => "I2C1", LEDC => "LEDC",
@@ -45,7 +45,7 @@ index eb09fff..9c1a00d 100644
              TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
              GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
              USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
-@@ -532,7 +532,7 @@ pub const SIG_SD_WRITE_PRT: [usize; SLOTS] = [130, 131];
+@@ -535,7 +535,7 @@ pub const SIG_SD_WRITE_PRT: [usize; SLOTS] = [130, 131];
  fn pad_function(io_mux: &RegRam, pin: u8) -> u32 { io_mux.read(4 + 4 * pin as u32) >> 12 & 7 }
  
  pub struct Peripherals {
@@ -54,7 +54,7 @@ index eb09fff..9c1a00d 100644
      pub usb: UsbSerialJtag,
      pub systimer: SystimerP4,
      pub timg: [TimerGroup; 2],
-@@ -643,6 +643,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+@@ -648,6 +648,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
      0x500c3 "TIMG1" (timg[1]) => [src::TG1_T0, src::TG1_T1];
      0x500ca "UART0" (uart[0]) => [src::UART0];
      0x500cb "UART1" (uart[1]) => [src::UART1];
@@ -64,7 +64,7 @@ index eb09fff..9c1a00d 100644
      0x500d0 "SPI2" (spi2) => [src::GPSPI2];
      0x500d2 "USB_SERIAL_JTAG" (usb) => [src::USB_SERIAL_JTAG];
      0x500d3 "LEDC" (ledc) => [src::LEDC];
-@@ -699,7 +702,7 @@ impl Peripherals {
+@@ -704,7 +707,7 @@ impl Peripherals {
      /// GPIO_STRAP_REG reads 0x30F, SPI fast flash boot (include/soc/boot_mode.h).
      pub fn new(mac: [u8; 6], wafer: (u32, u32)) -> Self {
          Peripherals {
@@ -73,7 +73,7 @@ index eb09fff..9c1a00d 100644
              timg: [TimerGroup::new(), TimerGroup::new()], gpio: GpioP4::new(), io_mux: RegRam::new(),
              sdmmc: Sdmmc::new(SdmmcLayout::Esp32p4), sd_pins: Vec::new(), has_sdio: false, usb_otg: Dwc2::new(Dwc2Config::esp32p4_hs(CPU_HZ)),
              efuse: efuse_p4(mac, wafer, (0, 3)),
-@@ -971,6 +974,21 @@ mod tests {
+@@ -981,6 +984,21 @@ mod tests {
          assert_eq!(p.i2s1.sample_rate, 64000);
      }
  

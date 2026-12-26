@@ -1,5 +1,5 @@
 diff --git a/emu-core/src/bus.rs b/emu-core/src/bus.rs
-index 6a370eb..6b88c98 100644
+index 6a370ebd..6b88c98c 100644
 --- a/emu-core/src/bus.rs
 +++ b/emu-core/src/bus.rs
 @@ -1,6 +1,12 @@

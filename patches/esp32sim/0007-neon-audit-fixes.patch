@@ -1,8 +1,8 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index a4e16e4..be4bf16 100644
+index 2f609f4b..f67964db 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -103,9 +103,14 @@ pub trait BoardModel {
+@@ -144,9 +144,14 @@ pub trait BoardModel {
      /// Owned variant of `dsi_frame`: the scanout buffer moves to the
      /// board with no copy (Phase 3 display fast path). Default
      /// forwards to `dsi_frame`; boards that queue frames override
@@ -20,10 +20,10 @@ index a4e16e4..be4bf16 100644
      /// The board's display for the UI/PNG: (width, height, RGB565 pixels, change counter).
      fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
 diff --git a/esp-soc/src/devices/gt911.rs b/esp-soc/src/devices/gt911.rs
-index 9629273..0b85fcf 100644
+index 1ecee48e..9a5c2eed 100644
 --- a/esp-soc/src/devices/gt911.rs
 +++ b/esp-soc/src/devices/gt911.rs
-@@ -16,7 +16,12 @@ pub const GT911_ADDRESS_B: u8 = 0x14;
+@@ -18,7 +18,12 @@ pub const GT911_ADDRESS_B: u8 = 0x14;
  /// Config block 0x8047..=0x80FE; the checksum byte sits at 0x80FF.
  const CONFIG_LEN: usize = 0x80ff - 0x8047;
  
@@ -37,7 +37,7 @@ index 9629273..0b85fcf 100644
  impl Gt911 {
      pub fn new(touch: Arc<Mutex<TouchState>>, w: u16, h: u16) -> Self {
          let mut config = [0u8; CONFIG_LEN];
-@@ -24,12 +29,21 @@ impl Gt911 {
+@@ -26,12 +31,21 @@ impl Gt911 {
          config[1] = w as u8; config[2] = (w >> 8) as u8;
          config[3] = h as u8; config[4] = (h >> 8) as u8;
          config[5] = 5; // touch number
@@ -64,7 +64,7 @@ index 9629273..0b85fcf 100644
          match a {
              0x8140 => b'9', 0x8141 => b'1', 0x8142 => b'1', 0x8143 => 0, 0x8144 => 0x60, 0x8145 => 0x10, // "911", firmware 0x1060
              0x8047..=0x80fe => self.config[(a - 0x8047) as usize],
-@@ -50,6 +64,7 @@ impl I2cDevice for Gt911 {
+@@ -52,6 +66,7 @@ impl I2cDevice for Gt911 {
                  // Data byte at the current register: config writes stick, everything
                  // else (command 0x8040, status clear 0x814E) is accepted and ignored.
                  if (0x8047..=0x80fe).contains(&self.addr) { self.config[(self.addr - 0x8047) as usize] = b; }
@@ -72,7 +72,7 @@ index 9629273..0b85fcf 100644
                  self.addr = self.addr.wrapping_add(1);
              }
          }
-@@ -99,6 +114,28 @@ mod tests {
+@@ -101,6 +116,28 @@ mod tests {
          assert_eq!(read_regs(&mut d, 0x814e, 1), [0x80]); // then the release
      }
  
@@ -102,7 +102,7 @@ index 9629273..0b85fcf 100644
      fn config_writes_read_back_and_checksum_tracks() {
          let mut d = Gt911::new(Arc::default(), 800, 480);
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 88a45cb..6004a21 100644
+index f3d1867b..5ef94ede 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -115,6 +115,28 @@ impl DmaView<'_> {
@@ -154,7 +154,7 @@ index 88a45cb..6004a21 100644
          }
      }
  
-@@ -611,15 +637,20 @@ impl SocBus {
+@@ -613,15 +639,20 @@ impl SocBus {
      }
  
      /// DW-GDMA linked-list blocks into the DSI bridge window, paced at the DPI frame
@@ -183,7 +183,7 @@ index 88a45cb..6004a21 100644
          for ch in 0..4 {
              let c = self.periph.dw_gdma.ch[ch];
              if !c.enabled || !c.started { continue; }
-@@ -637,65 +668,98 @@ impl SocBus {
+@@ -639,65 +670,98 @@ impl SocBus {
              let mut mem = DmaView { l2mem: &mut self.l2mem, psram: &mut self.psram, mmu: &self.mmu_psram, ver: &mut self.code_ver };
              let word = |mem: &mut DmaView, a: u32| -> Option<u32> {
                  let mut b = [0u8; 4];
@@ -329,7 +329,7 @@ index 88a45cb..6004a21 100644
          }
      }
  
-@@ -716,8 +780,25 @@ impl SocBus {
+@@ -718,8 +782,25 @@ impl SocBus {
      /// deadline (timers, DSI vsync, DW-GDMA completion — `cycles_until_timer`
      /// covers every device with a deadline), queued UART input, a timed SD
      /// event, or the board's deadline, capped by the cadence above.
@@ -356,7 +356,7 @@ index 88a45cb..6004a21 100644
          let mut budget = (self.periph.cycles_until_timer() as u64).clamp(1, cap);
          if self.uart_busy {
              if let Some(d) = self.uart_deadline() { budget = budget.min(d.clamp(1, cap)); }
-@@ -726,8 +807,7 @@ impl SocBus {
+@@ -728,8 +809,7 @@ impl SocBus {
              if let Some(d) = self.timed_sd_deadline(u32::MAX) { budget = budget.min(d.clamp(1, cap)); }
          }
          if let Some(d) = self.board.next_deadline() {
@@ -366,7 +366,7 @@ index 88a45cb..6004a21 100644
          }
          self.tick_budget = budget as u32;
      }
-@@ -1358,6 +1438,19 @@ mod tests {
+@@ -1360,6 +1440,19 @@ mod tests {
          let _ = b.read32(0x500e_2000).unwrap();   // SYSTIMER: exact time
          assert_eq!(b.tick_pending, 0);
          assert!(b.periph.now_ns() > 0, "the read flushed device time");
@@ -386,7 +386,7 @@ index 88a45cb..6004a21 100644
          // The deadline bounds the batch: ticking past it flushes in `tick`.
          b.refresh_tick_budget();
          let budget = b.tick_budget;
-@@ -1365,6 +1458,54 @@ mod tests {
+@@ -1367,6 +1460,54 @@ mod tests {
          assert_eq!(b.tick_pending, 0);
      }
  
@@ -442,10 +442,10 @@ index 88a45cb..6004a21 100644
      fn byte_writes_merge_into_clic_control_words() {
          let mut b = SocBus::new(0x1000, [0; 6], (1, 0));
 diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
-index fd0e38d..ea8f36c 100644
+index cd10b1e2..8ea895a5 100644
 --- a/esp32p4/src/dsi.rs
 +++ b/esp32p4/src/dsi.rs
-@@ -60,7 +60,10 @@ pub struct Dsi {
+@@ -63,7 +63,10 @@ pub struct Dsi {
      /// Frames completed by scanout, waiting for the bus to hand to the board.
      pub frames: Vec<DsiFrame>,
      pub frames_total: u64,
@@ -457,7 +457,7 @@ index fd0e38d..ea8f36c 100644
      int_raw: u32,
      /// Host interrupt status (INT_ST0/1), never raised by this model.
      host_int: [u32; 2],
-@@ -174,7 +177,7 @@ impl Dsi {
+@@ -177,7 +180,7 @@ impl Dsi {
                        pixels.iter().filter(|&&b| b != 0).count());
          }
          self.frames.push(DsiFrame { width: w, height: h, raw_type, dpi_type, pixels });
@@ -466,7 +466,7 @@ index fd0e38d..ea8f36c 100644
      }
  
      fn phy_status(&self) -> u32 {
-@@ -220,8 +223,14 @@ impl Device for Dsi {
+@@ -223,8 +226,14 @@ impl Device for Dsi {
      }
      fn write(&mut self, off: u32, v: u32) -> WriteEffect {
          if self.log { eprintln!("[dsi] W +{off:#05x} <- {v:#010x}"); }
@@ -482,7 +482,7 @@ index fd0e38d..ea8f36c 100644
              0x06c => {
                  // GEN_HDR: dt[5:0], vc[7:6], ls_byte[15:8], ms_byte[23:16].
                  let dt = (v & 0x3f) as u8;
-@@ -248,8 +257,17 @@ impl Device for Dsi {
+@@ -251,8 +260,17 @@ impl Device for Dsi {
              _ => {}
          }
          self.ram.write(off, v);
@@ -502,7 +502,7 @@ index fd0e38d..ea8f36c 100644
          }
          WriteEffect::NONE
      }
-@@ -262,11 +280,17 @@ impl Device for Dsi {
+@@ -265,11 +283,17 @@ impl Device for Dsi {
      fn clock(&self) -> Option<ClockDomain> { Some(ClockDomain::Cpu) }
      fn tick(&mut self, ticks: u64) {
          self.cycles += ticks;
@@ -522,7 +522,7 @@ index fd0e38d..ea8f36c 100644
                  } else {
                      self.next_vsync = None;
                  }
-@@ -432,9 +456,21 @@ mod tests {
+@@ -435,9 +459,21 @@ mod tests {
          assert_eq!(d.frames.len(), 2);
          assert_eq!(d.frames[0].pixels.len(), 16);
          assert_eq!(d.frames_total, 2);
@@ -544,7 +544,7 @@ index fd0e38d..ea8f36c 100644
      }
  
      #[test]
-@@ -453,6 +489,36 @@ mod tests {
+@@ -456,6 +492,36 @@ mod tests {
          assert_eq!(d.frames_total, 3);
      }
  

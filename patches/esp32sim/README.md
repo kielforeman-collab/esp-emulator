@@ -10,17 +10,20 @@ the only supported use until that decision is made.
 
 ```
 git clone https://github.com/mikroverk/esp32sim ../esp32sim
-git -C ../esp32sim checkout 09d6678441d15be65fe33c1a1f292c8996dc0d6a
+git -C ../esp32sim checkout 60e94fc398c7
 git -C ../esp32sim apply "$PWD"/patches/esp32sim/*.patch
 ```
 
-Verified 2026-12-15: upstream `mikroverk/esp32sim` main is still
-exactly this pinned revision (`09d6678`, no commits since Dec 13),
-so the stack already sits on current upstream main — zero drift, no
-rebase changes needed. Fresh clone at that revision + patches
-0001–0024 applied clean (only the known 0009 blank-line-at-EOF
-warning); `cargo test --lib` esp-periph 173/173, esp32p4 72/72,
-esp32s3 174/174.
+Rebased 2026-12-25 onto upstream main `60e94fc` (204 upstream
+commits since the previous pin `09d6678`, including PR #502's
+Xtensa x86-64 JIT backend, #532 FP/PIE interpreter fixes, #511
+run-stop-on-event, #521 classic fast-mem, #529 I2C stretch).
+Patches 0008/0009/0011 are no longer a competing Xtensa backend:
+they are our delta (calls/loops/misc, FPU, PIE/MAC16, W^X,
+null-TLB, panic guard) reworked onto upstream's merged backend
+(`host.rs` + `emu-core` encoder, HOT=32 retained). See
+`docs/upstream-rebase-20261225.md`. Pristine `60e94fc` + patches
+0001–0024 applies clean and is byte-identical to the tested tree.
 
 The bridge (`tools/esp-emu-bridge`) builds against that checkout via
 path dependencies, so the patch state is always visible as a diff in
@@ -106,41 +109,27 @@ deliberately, re-apply, and re-run the firmware checks below.
   (`dsi_frame_owned` returns `Option<Vec<u8>>` for recycle), and
   tick-budget flush + quiet idle cap 32768 → 4194304 cycles.
 
-- `0008-xtensa-x86_64-jit.patch` (8 files, +1477/−21; amended Dec 15 audit: fast-compiled blocks run against an all-EMPTY TLB when the current bus has no fast memory instead of a null TLB, bus-switch regression test; mediums 12/14/19: code pages flip W^X with mprotect, never RWX, the 256 MiB code cache allocates lazily on first compile attempt — nothing is mapped at construction or with `XTENSA_JIT=0` — helper panics caught and re-raised in Rust frames, W^X/lazy/mmap-failure/helper-panic tests): ESP32-S3 Xtensa
-  LX7 x86_64 JIT (`xtensa-lx7/src/jit/x64.rs`, new), mirroring the
-  existing AArch64 backend's contract (same block layer, budget cut,
-  window-overflow pre-check, TLB probe, helper fallback) with a direct
-  byte emitter. Native: ALU/shifts/multiply/divide, extui/sext/clamps,
-  nsa/nsau, min/max, conditional moves, boolean ops, field-backed Rsr,
-  TLB-probed loads/stores (incl. L32e/S32e), branches, J/Jx, Call0/4/8/12
-  + Callx, Entry, Rotw, Movsp, Loop/Loopnez/Loopgtz, guarded Retw.
-  Interpreter fallback (honest): FPU arithmetic, PIE, MAC16, Wsr/Xsr/
-  Rur/Wur, system/trap ops, S32c1i, Lsi/Ssi. `XTENSA_JIT=0` disables
-  (mirrors `RV32_JIT`); the GUI core-controls toggle does not pass it
-  yet. New `xtensa-lx7/tests/jit_diff.rs` differential vs the
-  interpreter; existing JIT tests enabled on x86_64 Linux. Diffed
-  against pristine + 0001–0007 and verified applying there
-  byte-for-byte. CrowPanel firmware, VM, same binary 20 guest-seconds:
-  JIT 12.5–13.0 s wall (1.54–1.60× real-time) vs interpreter
-  16.5–16.7 s (1.20×), identical instruction/exception/frame counts
-  (561,828,491 + 7,916,453 insns, 613 RGB frames).
+- `0008-xtensa-jit-delta-calls-loops-safety.patch` (5 files,
+  +951/−44): our Xtensa JIT delta part 1, reworked onto upstream's
+  merged PR #502 x86-64 backend (2026-12-25 rebase; replaces the
+  old competing-backend 0008). Native additions upstream lacks:
+  Call0/4/8/12 + Callx, Entry, Rotw, Movsp, Loop/Loopnez/Loopgtz,
+  Jx, Ret/RetN, L32e/S32e/S32nb, Clamps, Nsa, field-backed Rsr
+  (62 SR numbers), boolean ops, Ritlb/Rdtlb/Pitlb/Pdtlb. Safety in
+  shared `host.rs` (AArch64 gets panic guard/null-TLB too): W^X
+  code cache (mprotect flips, never RWX), all-EMPTY TLB on
+  bus-switch instead of null, `catch_unwind` helper panic guard.
+  Encoder extended in `emu-core/src/jit_x64.rs` (+29 lines).
+  `XTENSA_JIT=0` honoured again (GUI toggle; upstream only
+  reads `XTENSA_JIT_HOT`).
+  New `xtensa-lx7/tests/jit_diff.rs` differential.
 
-- `0009-xtensa-fpu-pie-mac16-jit.patch` (2 files, +782/−1; amended Dec 15 audit mediums 13/19: `roundss` emitted only with host SSE4.1, else the float-to-int conversions take the interpreter helper; feature-absent emit test): native x86_64
-  codegen for the Xtensa FPU (all 50 ops: arithmetic via SSE/FMA,
-  conversions with interpreter-identical saturation, compares,
-  conditional moves, Lsi/Ssi/Lsx/Ssx + post-increment forms), a PIE
-  subset (105 of 219 table encodings: logic/zero/move, 128/64-bit
-  and broadcast loads/stores, saturating arithmetic incl.
-  ld/st.incp variants, compares, zip/unzip, shifts), and MAC16
-  non-memory forms. CP0/CP3-disabled and TLB misses fall back to
-  the interpreter, which raises exactly as before; FCR/FSR remain
-  untouched, matching the interpreter. Differential tests cover
-  FPU edge values (NaN payloads, infinities, subnormals,
-  saturation bounds), all 219 PIE encodings x 5 SAR values, and
-  148 MAC16 forms. The GUI core-controls JIT toggle now passes
-  `XTENSA_JIT` alongside `RV32_JIT` (bridge spawn only). Diffed
-  against pristine + 0001-0008 and verified applying there
-  byte-for-byte.
+- `0009-xtensa-fpu-jit.patch` (2 files, +436/−1): FPU all 50 ops
+  native on the upstream backend, matching post-#532 interpreter
+  semantics exactly: MADDN.S computes (FMA), RECIP0/RSQRT0 emit
+  `fp_seed`, LSIP/SSIP/LSXP/SSXP post-increment (aliasing-safe).
+  SSE/FMA, `roundss` SSE4.1-gated with helper fallback, CP0-off
+  and TLB misses restart in the interpreter.
 
 - `0010-board-channels-i2s-camera-p4-uart-spi.patch` (8 files, +281/−5; amended Dec 15 audit medium 16: full ESP-IDF v5.5.5 header+version at each UART/GPSPI2/I2S1 signal citation, no "as above"): the
   board-channel hooks Phase 1b slice 3 routes WASM parts through.
@@ -162,36 +151,12 @@ deliberately, re-apply, and re-run the firmware checks below.
   and verified applying there byte-for-byte (2026-12-14); esp-periph
   149/149 and esp32p4 50/50 lib tests on that stack.
 
-- `0011-xtensa-pie-mac16-remainder-jit.patch` (2 files): the remaining
-  PIE/MAC16 native forms in the x86_64 Xtensa JIT. PIE native coverage
-  105/219 -> 201/219 table encodings (the 18 `Unimpl` entries stay in
-  the interpreter, which traps Unimplemented; undefined
-  `ee.fft.cmul.s16.st.xp` sel/upd combinations likewise). New native:
-  Vmulas (48, accx/qacc, ld.ip/xp/ldbc, qup), Vsmulas (4), fft.cmul
-  ld/st (2), SrcQ/Srcmb/SrsAccx, Vrelu/Vprelu, Ldqa/Ldhbc16,
-  accx/qacc/ua_state load-store, Slcxxp/Srcxxp, MovQacc, and Arith
-  mul at every SAR (was SAR=0 only). MAC16 memory forms native:
-  LDINC/LDDEC and mula+load (op2 0/1/4/5/8/9); op2 10-15 stay
-  interpreter (Unimplemented). Memory forms probe the TLB before any
-  commit, so a miss restarts in the interpreter with its exact
-  accumulator-before-fault ordering; CP3-disabled likewise. The
-  approximate-PIE timing modes defer their charged forms to the
-  interpreter. Also fixes three pre-existing native bugs the wider
-  differential caught: `ee.ld.128.usar.*` sar_byte from the aligned
-  address, `ee.stf.64.*` storing 16 bytes (and `ee.ldf.64.*`
-  over-reading), and broadcast loads reading past the probed range.
-  Differential (`jit_diff.rs`, now with a TLB-backed fast-memory bus
-  so memory forms provably run native — zero helper calls asserted):
-  all 219 PIE encodings x 5 SAR x {valid, faulting, CP3-off} plus
-  aliased/straddle variants (4161 cases, 1000 native-verified);
-  MAC16 1352 cases (484 native-verified) incl. faulting loads.
-  xtensa-lx7 suite and esp32s3 lib (172/172) pass; clippy clean.
-  CrowPanel firmware, VM, same binary, 20 guest-seconds, JIT on/off
-  (old reset-looping image; ratio comparable same-binary only):
-  JIT 12.4 s wall both runs (1.61x real-time) vs interpreter
-  19.5/18.4 s (1.03-1.09x), identical counts (561,844,595 +
-  7,932,456 insns, 94,279 exceptions, 613 RGB frames). Dell ratio
-  unmeasured.
+- `0011-xtensa-pie-mac16-jit.patch` (2 files, +1242/−1): PIE
+  202/220 table encodings native (18 Unimpl stay interpreter;
+  #532 added `mv.qr`, covered) and MAC16 op2 0–9 native incl.
+  LDINC/LDDEC and mula+load memory forms. SSSE3+SSE4.1 gated,
+  else helper. Differential: PIE 4180 cases (1005 verified
+  native), MAC16 1352 cases (484 verified native).
 
 - `0012-esp32p4-emac.patch` (5 files, +588/-2): Phase 1c Ethernet
   (`docs/core-speed-phase1c-report.md`). ESP32-P4 EMAC model
@@ -562,3 +527,18 @@ other than the bridge window (destination decode error event).
   have the panic guard yet (the RV32 helpers are shared, so
   that guard covers its AArch64 backend in code, unexecuted
   here); `panic = "abort"` builds are unchanged by design.
+
+## Verification (2026-12-25, upstream rebase)
+
+- Pristine `60e94fc` + 0001–0024 applies clean, byte-identical
+  to the tested tree. Conflicts during rebase: 8 trivial unions
+  (devices/mod.rs, P4 bus tick, esp-soc lib.rs re-exports x4,
+  board.rs x2, S3 bus) plus the Xtensa backend replacement.
+- Bridge: one break fixed (`RunUntil::Requested`, upstream #511);
+  bridge tests 59 passed/3 ignored, parts-host 18/18 against the
+  rebased stack. Xtensa jit_diff 12/12. Three upstream
+  `jit_differential` tests fail pre-existing on the new base
+  (overflow in the test itself, verified without our delta).
+- Residuals: macOS x86-64 W^X compile-only, not runtime-verified;
+  feature-absent (SSSE3/SSE4.1/FMA) paths gated, not run on such
+  hardware; AArch64/macOS targets not compiled here.

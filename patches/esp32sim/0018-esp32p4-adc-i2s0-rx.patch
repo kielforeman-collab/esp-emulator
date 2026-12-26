@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index ab7fbb4b..f0a08d5d 100644
+index cfe6da62..bedb607e 100644
 --- a/README.md
 +++ b/README.md
-@@ -128,5 +128,5 @@ Third-party code, data and demo files keep their own licenses:
+@@ -137,5 +137,5 @@ Third-party code, data and demo files keep their own licenses:
  - xterm.js ([xtermjs/xterm.js](https://github.com/xtermjs/xterm.js), MIT), downloaded, not in the repo.
  - The Linux image ([svermigo/Linux-on-esp32-S3](https://github.com/svermigo/Linux-on-esp32-S3),
    GPL-3.0), downloaded, not in the repo.
@@ -297,10 +297,10 @@ index 00000000..0b9fb1b2
 +    }
 +}
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 642200ce..930819d7 100644
+index 858254e1..1d158bf5 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -459,17 +459,40 @@ impl SocBus {
+@@ -461,17 +461,40 @@ impl SocBus {
          self.refresh_tick_budget();
      }
  
@@ -345,7 +345,7 @@ index 642200ce..930819d7 100644
          let mut need = frames as usize * bpf;
          // the bytes of every descriptor taken, so a frame split between two stays whole
          let mut stream: Vec<u8> = Vec::with_capacity(need);
-@@ -511,10 +534,10 @@ impl SocBus {
+@@ -513,10 +536,10 @@ impl SocBus {
          let samples: Vec<i16> = stream.chunks_exact(bpf)
              .map(|f| if sample_bytes == 1 { (f[0] as i8 as i16) << 8 } else { i16::from_le_bytes([f[sample_bytes - 2], f[sample_bytes - 1]]) })
              .collect();
@@ -359,7 +359,7 @@ index 642200ce..930819d7 100644
          }
      }
  
-@@ -1013,7 +1036,7 @@ impl SocBus {
+@@ -1015,7 +1038,7 @@ impl SocBus {
      /// cap stays at the original 256-cycle cadence.
      fn cadence_active(&mut self) -> bool {
          let p = &mut self.periph;
@@ -368,7 +368,7 @@ index 642200ce..930819d7 100644
              || p.spi2.dma_tx_pending.is_some() || p.spi2.has_pending_transfer()
              || !p.gpio.g.changes.is_empty() || !p.gpio.g.input_changes.is_empty()
              || p.usb_otg.pending() || p.sdmmc.timed || p.sdmmc.pending()
-@@ -1101,7 +1124,12 @@ impl SocBus {
+@@ -1103,7 +1126,12 @@ impl SocBus {
          if edges { self.irq_dirty |= esp_soc::gpio::drain_board_inputs(&mut *self.board, &mut self.periph.gpio.g, &mut self.gpio_events, self.cycles); }
          if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
          if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
@@ -382,7 +382,7 @@ index 642200ce..930819d7 100644
          self.dw_gdma_pump();
          self.emac_pump();
          if self.periph.usb_otg.pending() { self.run_usb(); }
-@@ -1225,7 +1253,7 @@ mod tests {
+@@ -1227,7 +1255,7 @@ mod tests {
          b.periph.i2s1.write(0x24, 1 << 2);                            // TX_START
          let ch = &mut b.periph.ahb_dma.gdma.out[0];
          (ch.peri_sel, ch.running, ch.desc) = (4, true, 0xffff_fffc);
@@ -391,7 +391,7 @@ index 642200ce..930819d7 100644
          let ch = b.periph.ahb_dma.gdma.out[0];
          assert!(!ch.running && ch.int_raw & 1 << 2 != 0, "OUT_DSCR_ERR: {:#x}", ch.int_raw);
          // An owned descriptor of length 0 pointing at itself, in L2MEM.
-@@ -1233,11 +1261,40 @@ mod tests {
+@@ -1235,11 +1263,40 @@ mod tests {
          for (o, v) in [(0, 1u32 << 31), (4, d), (8, d)] { b.write32(d + o, v).unwrap(); }
          let ch = &mut b.periph.ahb_dma.gdma.out[0];
          (ch.running, ch.desc, ch.int_raw) = (true, d, 0);
@@ -433,7 +433,7 @@ index 642200ce..930819d7 100644
      /// A frame split between two descriptors (16-bit stereo, 6 bytes and then 2) is one frame,
      /// not a frame and a dropped tail.
      #[test]
-@@ -1251,7 +1308,7 @@ mod tests {
+@@ -1253,7 +1310,7 @@ mod tests {
          for (a, v) in [(d1 + 0x100, 0x2222_1111), (d1 + 0x104, 0x3333), (d1 + 0x200, 0x4444)] { b.write32(a, v).unwrap(); }
          let ch = &mut b.periph.ahb_dma.gdma.out[0];
          (ch.peri_sel, ch.running, ch.desc) = (4, true, d1);
@@ -442,7 +442,7 @@ index 642200ce..930819d7 100644
          assert_eq!(b.periph.i2s1.pcm, [0x1111, 0x3333], "the first slot of each frame");
          assert!(b.periph.ahb_dma.gdma.out[0].int_raw & 1 << 3 != 0, "OUT_TOTAL_EOF");
      }
-@@ -1659,7 +1716,7 @@ mod tests {
+@@ -1661,7 +1718,7 @@ mod tests {
          for (o, v) in [(0, 1u32 << 31 | 1 << 30 | 4 << 12 | 4), (4, d + 0x100), (8, 0)] { b.write32(d + o, v).unwrap(); }
          let ch = &mut b.periph.ahb_dma.gdma.out[0];
          (ch.peri_sel, ch.running, ch.desc, ch.conf0) = (4, true, d, 1 << 2);

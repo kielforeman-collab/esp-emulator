@@ -1,5 +1,5 @@
 diff --git a/esp-periph/src/i2s.rs b/esp-periph/src/i2s.rs
-index f7e21a87..8ff2fcc8 100644
+index baed5306..6e98f785 100644
 --- a/esp-periph/src/i2s.rs
 +++ b/esp-periph/src/i2s.rs
 @@ -31,6 +31,9 @@ pub struct I2s {
@@ -57,7 +57,7 @@ index f7e21a87..8ff2fcc8 100644
      /// TX or RX running.
      #[inline(always)]
      pub fn active(&self) -> bool { self.streaming }
-@@ -200,6 +232,21 @@ impl Device for I2s {
+@@ -207,6 +239,21 @@ impl Device for I2s {
  
  #[cfg(test)]
  mod v2_tests {
@@ -80,20 +80,20 @@ index f7e21a87..8ff2fcc8 100644
  
      /// 16 kHz, 16-bit stereo from XTAL as IDF programs it on the S31: MCLK = 256 fs = 40 MHz /
 diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
-index b75a4d19..cf7e504a 100644
+index edf91d68..b0765f5d 100644
 --- a/esp-soc/src/lib.rs
 +++ b/esp-soc/src/lib.rs
-@@ -38,4 +38,4 @@ pub use debug::DebugFlags;
+@@ -39,4 +39,4 @@ pub use debug::DebugFlags;
  pub use load::LoadKind;
  pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
  pub use observe::{Ctx, Observer, Wants};
--pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop};
-+pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop};
+-pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest};
++pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState};
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 315d3b56..9cf92e45 100644
+index b6c08070..f89e2786 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -115,6 +115,27 @@ impl GpioState {
+@@ -162,6 +162,27 @@ impl GpioState {
      }
  }
  
@@ -119,9 +119,9 @@ index 315d3b56..9cf92e45 100644
 +}
 +
  pub trait SocBus: Bus {
-     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
-     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
-@@ -264,6 +285,23 @@ pub trait SocBus: Bus {
+     /// Install the virtual controller's hooks over `elf`'s symbols (`--ble`). Once the ELF is
+     /// accepted, a patch the previous hooks left in the flash is put back
+@@ -340,6 +361,23 @@ pub trait SocBus: Bus {
      fn board_ref(&self) -> &dyn BoardModel;
      /// Host PCM source for an I2S controller, or None when the controller is absent.
      fn i2s_input(&mut self, _port: usize) -> Option<&mut esp_periph::i2s::PcmInput> { None }
@@ -146,7 +146,7 @@ index 315d3b56..9cf92e45 100644
      /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
      fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index 6004a218..48d0ccd8 100644
+index 5ef94ede..786d359d 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
 @@ -209,6 +209,9 @@ pub struct SocBus {
@@ -181,7 +181,7 @@ index 6004a218..48d0ccd8 100644
          // the store that asks for a software reset is where ASSIST_DEBUG finds this core
          if !resetting && self.periph.lp.sw_reset { self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc)); }
          if self.periph.spi_exec { self.run_spi(); }
-@@ -428,6 +437,7 @@ impl SocBus {
+@@ -430,6 +439,7 @@ impl SocBus {
      /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
      /// BSP bus), bus 1 on I2C0.
      pub fn attach_board_devices(&mut self) {
@@ -189,7 +189,7 @@ index 6004a218..48d0ccd8 100644
          for (bus, address, device) in self.board.i2c_devices() {
              match bus {
                  0 => self.periph.i2c1.attach(address, device),
-@@ -492,6 +502,10 @@ impl SocBus {
+@@ -494,6 +504,10 @@ impl SocBus {
              .map(|f| if sample_bytes == 1 { (f[0] as i8 as i16) << 8 } else { i16::from_le_bytes([f[sample_bytes - 2], f[sample_bytes - 1]]) })
              .collect();
          if !samples.is_empty() { self.periph.i2s1.capture(&samples); }
@@ -200,7 +200,7 @@ index 6004a218..48d0ccd8 100644
      }
  
      /// GPSPI2's transmit DMA through the AXI-GDMA (trigger 1): one finite gather per transaction,
-@@ -518,7 +532,12 @@ impl SocBus {
+@@ -520,7 +534,12 @@ impl SocBus {
              self.board.gpio_output_at(self.cycles, &changes, self.periph.gpio.g.enable, self.periph.gpio.g.out);
          }
          if let Some(transfer) = self.periph.spi2.take_transfer() {
@@ -214,7 +214,7 @@ index 6004a218..48d0ccd8 100644
              self.periph.spi2.finish_transfer(transfer, &rx);
              self.irq_dirty = true;
          }
-@@ -844,6 +863,13 @@ impl SocBus {
+@@ -846,6 +865,13 @@ impl SocBus {
          if edges { self.board.advance_to(self.cycles); }
          self.periph.tick(cycles as u64);
          if self.uart_busy { self.pace_uart_input(cycles); }
@@ -377,10 +377,10 @@ index 83692764..730aff84 100644
      fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
      /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
 diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
-index dbb9892d..ed78a948 100644
+index c6bdc8b7..fb2e9046 100644
 --- a/esp32s3/src/bus/dma.rs
 +++ b/esp32s3/src/bus/dma.rs
-@@ -370,6 +370,9 @@ impl SocBus {
+@@ -425,6 +425,9 @@ impl SocBus {
          let Some(ch) = self.periph.gdma.out_channel_for(if which == 0 { 3 } else { 4 }) else { return };
          let mut need = frames as usize * bpf;
          let mut samples: Vec<i16> = Vec::new();
@@ -390,7 +390,7 @@ index dbb9892d..ed78a948 100644
          let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
          'transfer: while need > 0 {
              let c = self.periph.gdma.out[ch];
-@@ -403,10 +406,24 @@ impl SocBus {
+@@ -458,10 +461,24 @@ impl SocBus {
                  samples.push(sample);
                  i += bpf;
              }
@@ -417,10 +417,10 @@ index dbb9892d..ed78a948 100644
  
      fn fail_dma_out(&mut self, ch: usize) {
 diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
-index 4273c936..750fb109 100644
+index d0da6e2e..19ba92c0 100644
 --- a/esp32s3/src/soc.rs
 +++ b/esp32s3/src/soc.rs
-@@ -340,6 +340,35 @@ impl esp_soc::SocBus for SocBus {
+@@ -355,6 +355,35 @@ impl esp_soc::SocBus for SocBus {
      fn audio_frames(&self) -> u64 { self.periph.audio().frames_out }
      fn keep_audio(&mut self) { self.periph.i2s0.keep_pcm = true; self.periph.i2s1.keep_pcm = true; }
      fn camera_frames(&self) -> u64 { self.periph.lcd_cam.frames }

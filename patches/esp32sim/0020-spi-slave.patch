@@ -1,5 +1,5 @@
 diff --git a/esp-periph/src/gpspi.rs b/esp-periph/src/gpspi.rs
-index c7a5909..7c28061 100644
+index c7a59098..7c280617 100644
 --- a/esp-periph/src/gpspi.rs
 +++ b/esp-periph/src/gpspi.rs
 @@ -42,11 +42,16 @@ pub struct GpSpi { pub regs: RegRam, pub w: [u32; 16], pub int_raw: u32, pub int
@@ -186,20 +186,20 @@ index c7a5909..7c28061 100644
 +    }
 +}
 diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
-index 887e2d0..5404cc7 100644
+index e7ca2e13..c201efa8 100644
 --- a/esp-soc/src/lib.rs
 +++ b/esp-soc/src/lib.rs
-@@ -38,4 +38,4 @@ pub use debug::DebugFlags;
+@@ -39,4 +39,4 @@ pub use debug::DebugFlags;
  pub use load::LoadKind;
  pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
  pub use observe::{Ctx, Observer, Wants};
--pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop, TwaiPortState};
-+pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, SpiSlavePortState, Stop, TwaiPortState};
+-pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState, TwaiPortState};
++pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState, TwaiPortState, SpiSlavePortState};
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 39b79af..2a1298c 100644
+index 98f4d246..2bc3f885 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -152,6 +152,17 @@ pub struct TwaiPortState {
+@@ -199,6 +199,17 @@ pub struct TwaiPortState {
      pub rx_pin: Option<u8>,
  }
  
@@ -215,9 +215,9 @@ index 39b79af..2a1298c 100644
 +}
 +
  pub trait SocBus: Bus {
-     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
-     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
-@@ -341,6 +352,19 @@ pub trait SocBus: Bus {
+     /// Install the virtual controller's hooks over `elf`'s symbols (`--ble`). Once the ELF is
+     /// accepted, a patch the previous hooks left in the flash is put back
+@@ -417,6 +428,19 @@ pub trait SocBus: Bus {
      /// transmission ACK-errors and retries to bus-off, as on a board
      /// whose bus connector is open; self-test mode still completes.
      fn twai_set_bus_ack(&mut self, _port: usize, _ack: bool) {}
@@ -238,10 +238,10 @@ index 39b79af..2a1298c 100644
      /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
      fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index f0b64f5..43de698 100644
+index 6712f556..81f2f49b 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -557,6 +557,46 @@ impl SocBus {
+@@ -559,6 +559,46 @@ impl SocBus {
          self.irq_dirty = true;
      }
  
@@ -289,10 +289,10 @@ index f0b64f5..43de698 100644
      fn deliver_board_events(&mut self) {
          let changes = std::mem::take(&mut self.periph.gpio.g.changes);
 diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
-index c2d2959..9d39401 100644
+index 72bc3eda..b0b4d1b3 100644
 --- a/esp32p4/src/periph.rs
 +++ b/esp32p4/src/periph.rs
-@@ -965,6 +965,18 @@ impl Peripherals {
+@@ -980,6 +980,18 @@ impl Peripherals {
          }
      }
  
@@ -312,7 +312,7 @@ index c2d2959..9d39401 100644
      pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
          dev.set_log(self.sdmmc.logging());
 diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
-index dc21dc3..69fc7b2 100644
+index dc21dc37..69fc7b2e 100644
 --- a/esp32p4/src/soc.rs
 +++ b/esp32p4/src/soc.rs
 @@ -358,6 +358,14 @@ impl esp_soc::SocBus for SocBus {
@@ -331,10 +331,10 @@ index dc21dc3..69fc7b2 100644
      fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
      /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
 diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
-index ed78a94..6846228 100644
+index fb2e9046..9901b606 100644
 --- a/esp32s3/src/bus/dma.rs
 +++ b/esp32s3/src/bus/dma.rs
-@@ -213,6 +213,33 @@ impl SocBus {
+@@ -237,6 +237,33 @@ impl SocBus {
          if let Some(data) = self.periph.gpspi_mut(host).dma_rx.take() { self.gpspi_dma_rx(host, &data); }
      }
  
@@ -369,7 +369,7 @@ index ed78a94..6846228 100644
      /// its trigger (SPI2 0, SPI3 1; soc/esp32s3 gdma_channel.h:11-12 in IDF v5.5.5, :19-20 in
      /// v4.4.8), ended with SUC_EOF: a master's inlink EOF is its transfer's end, whether
 diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
-index 4e454d0..b3ce201 100644
+index 29e45296..80be2d84 100644
 --- a/esp32s3/src/periph.rs
 +++ b/esp32s3/src/periph.rs
 @@ -520,6 +520,20 @@ impl Peripherals {
@@ -394,10 +394,10 @@ index 4e454d0..b3ce201 100644
          let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
          esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
 diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
-index d83823b..43a653e 100644
+index 21214e86..88abe013 100644
 --- a/esp32s3/src/soc.rs
 +++ b/esp32s3/src/soc.rs
-@@ -387,6 +387,16 @@ impl esp_soc::SocBus for SocBus {
+@@ -402,6 +402,16 @@ impl esp_soc::SocBus for SocBus {
      fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
          if port == 0 { self.periph.twai.bus_ack = ack; }
      }

@@ -1,0 +1,481 @@
+diff --git a/xtensa-lx7/src/jit/x64.rs b/xtensa-lx7/src/jit/x64.rs
+index 070feccb..3f8ffede 100644
+--- a/xtensa-lx7/src/jit/x64.rs
++++ b/xtensa-lx7/src/jit/x64.rs
+@@ -135,7 +135,9 @@ impl<'a> Gen<'a> {
+ // ------------------------------------------------------------------ Kiel delta helpers
+ /// The delta's emitter is the upstream encoder; its sequences are raw templates.
+ type E = Asm;
+-const CC_AE: Cond = Cond::Ae; const CC_E: Cond = Cond::E; const CC_NE: Cond = Cond::Ne; const CC_LE: Cond = Cond::Le;
++const CC_B: Cond = Cond::B; const CC_AE: Cond = Cond::Ae; const CC_E: Cond = Cond::E; const CC_NE: Cond = Cond::Ne;
++const CC_A: Cond = Cond::A; const CC_S: Cond = Cond::S; const CC_NS: Cond = Cond::Ns;
++const CC_LE: Cond = Cond::Le; const CC_BE: Cond = Cond::Be; const CC_P: Cond = Cond::P;
+ /// `Cpu` field offsets as u32, for the delta's raw disp32 templates.
+ const DOFF_PC: u32 = offset_of!(Cpu, pc) as u32;
+ const DOFF_AR: u32 = offset_of!(Cpu, ar) as u32;
+@@ -229,10 +231,63 @@ fn rsr_offset(n: u32) -> Option<u32> {
+     })
+ }
+ 
++
++const DOFF_FR: u32 = offset_of!(Cpu, fr) as u32;
++const DOFF_CPENABLE: u32 = offset_of!(Cpu, cpenable) as u32;
++
++/// movss xmm, [rbx+fr+4n] / movss [rbx+fr+4n], xmm
++fn ld_fr(e: &mut E, xmm: u8, n: u8) { e.xmm_rm(0xf3, 0x10, xmm, mem(RBX, DOFF_FR as i32 + 4 * n as i32)); }
++fn st_fr(e: &mut E, n: u8, xmm: u8) { e.xmm_mr(0xf3, 0x11, mem(RBX, DOFF_FR as i32 + 4 * n as i32), xmm); }
++fn movd_xmm_eax(e: &mut E, xmm: u8) { e.raw(&[0x66, 0x0f, 0x6e, 0xc0 | (xmm << 3)]); }
++fn const_xmm(e: &mut E, xmm: u8, bits: u32) { mov_eax(e, bits); movd_xmm_eax(e, xmm); }
++/// test cpenable bit; jump `slow` (the interpreter, which raises) when clear.
++fn cp_test(e: &mut E, bit: u8, slow: Label) {
++    e.raw(&[0xf6, 0x83]); e.raw_i32(DOFF_CPENABLE); e.raw(&[bit]);    // test byte [rbx+cpenable], bit
++    e.jcc(CC_E, slow);
++}
++/// eax (0/1) -> br bit r, other bits kept.
++fn br_set(e: &mut E, r: u8) {
++    e.raw(&[0xc1, 0xe0, r]);                                   // shl eax, r
++    e.raw(&[0xba]); e.raw_i32(!(1u32 << r));
++    e.raw(&[0x21, 0x93]); e.raw_i32(DOFF_BR);
++    e.raw(&[0x09, 0x83]); e.raw_i32(DOFF_BR);
++}
++fn tlb_probe(e: &mut E, size: u32, slow: Label) {
++    e.raw(&[0x89, 0xf0, 0xc1, 0xe8, TLB_INDEX_SHIFT as u8]);   // mov eax, esi; shr eax, 16
++    e.raw(&[0x89, 0xf1, 0xc1, 0xe9, TLB_XOR_SHIFT as u8]);     // mov ecx, esi; shr ecx, 24
++    e.raw(&[0x31, 0xc8, 0x25]); e.raw_i32((TLB_ENTRIES - 1) as u32); // xor eax, ecx; and eax, 511
++    e.raw(&[0xc1, 0xe0, 5]);                                   // shl eax, 5 (entry = 32 bytes)
++    e.raw(&[0x4d, 0x8d, 0x4c, 0x05, 0x00]);                    // lea r9, [r13+rax] (disp8: r13 base)
++    e.raw(&[0x41, 0x3b, 0x71, TLB_LO as u8]); e.jcc(CC_B, slow);   // cmp esi, [r9+lo]; jb slow
++    e.raw(&[0x41, 0x3b, 0x71, TLB_HI as u8]); e.jcc(CC_AE, slow);  // cmp esi, [r9+hi]; jae slow
++    e.raw(&[0x41, 0x8b, 0x41, TLB_HI as u8, 0x29, 0xf0]);      // mov eax, [r9+hi]; sub eax, esi
++    e.raw(&[0x83, 0xf8, size as u8]); e.jcc(CC_B, slow);       // cmp eax, size; jb slow
++    e.raw(&[0x89, 0xf2, 0x41, 0x2b, 0x51, TLB_LO as u8]);      // mov edx, esi; sub edx, [r9+lo]
++    e.raw(&[0x4d, 0x8b, 0x51, TLB_BASE as u8]);                // mov r10, [r9+base]
++}
++
++/// the block at `next` (the fallback itself leaves on trap/pc-move/bus-break).
++#[allow(clippy::too_many_arguments)]
++fn slow_stub(e: &mut E, stubs: &mut Vec<Stub<'_>>, insn: *const BlockInsn, pc: u32, next: u32, pie: bool,
++             exit_trap: Label, exit_left: Label, left_eax: Label) -> Label {
++    let slow = e.label();
++    stubs.push(Box::new(move |e: &mut E| {
++        e.bind(slow);
++        emit_fallback(e, insn, pc, next, pie, exit_trap, exit_left);
++        mov_eax(e, next); e.jmp(left_eax);
++    }));
++    slow
++}
++
++
+ /// Compile one block. Fills `insns[i].off` with each instruction's byte offset from the body
+ /// start (the entry-point argument of `run`) and returns the code's offset in the cache.
+ pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool) -> Option<u32> {
+     if cc.remaining() < MAX_BLOCK_CODE { return None; }
++    // `roundss` is SSE4.1, not in the x86-64 baseline: without it the float-to-int
++    // conversions take the interpreter helper instead of emitting an instruction
++    // that would SIGILL (as madd.s/maddn.s do without FMA, and PIE without SSSE3/SSE4.1).
++    let sse41 = std::is_x86_feature_detected!("sse4.1");
+     let mut a = Asm::new();
+     let (exit, exit_trap, exit_trap_pre, exit_left) = (a.label(), a.label(), a.label(), a.label());
+     let body = a.label();
+@@ -637,6 +692,221 @@ pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool
+                 }
+             }
+ 
++            AddS | SubS | MulS | MaddS | MsubS | MaddnS | DivnS
++            | RoundS | TruncS | FloorS | CeilS | FloatS | UfloatS | UtruncS
++            | MovS | AbsS | NegS | Rfr | Wfr
++            | Div0S | Nexp01S | ConstS | Recip0S | Rsqrt0S | Sqrt0S | MksadjS | MkdadjS | AddexpS | AddexpmS
++            | UnS | OeqS | UeqS | OltS | UltS | OleS | UleS
++            | MoveqzS | MovnezS | MovltzS | MovgezS | MovfS | MovtS
++            | Lsi | Ssi | Lsip | Ssip | Lsx | Ssx | Lsxp | Ssxp => {
++                let e = &mut g.a; let stubs = &mut g.stubs;
++                let slow = slow_stub(e, stubs, &raw const *block_insn, pc, next, false, exit_trap, exit_left, left_eax);
++                cp_test(e, 1, slow);
++                match i.op {
++                    AddS | SubS | MulS => {
++                        ld_fr(e, 0, s); ld_fr(e, 1, t);
++                        e.raw(&[0xf3, 0x0f, match i.op { AddS => 0x58, SubS => 0x5c, _ => 0x59 }, 0xc1]);
++                        st_fr(e, r, 0);
++                    }
++                    MaddS | MsubS | MaddnS => {   // MADDN.S computes since #532; it ends the reciprocal sequences
++                        if !std::is_x86_feature_detected!("fma") {
++                            e.jmp(slow);
++                        } else {
++                            ld_fr(e, 0, s); ld_fr(e, 1, t); ld_fr(e, 2, r);
++                            if i.op == MsubS {
++                                const_xmm(e, 3, 0x8000_0000);
++                                e.raw(&[0x0f, 0x57, 0xc3]);    // xorps xmm0, xmm3 (exact -s)
++                            }
++                            e.raw(&[0xc4, 0xe2, 0x71, 0xa8, 0xc2]); // vfmadd213ss xmm0, xmm1, xmm2
++                            st_fr(e, r, 0);
++                        }
++                    }
++                    DivnS | Div0S | Nexp01S | Sqrt0S | AddexpS => {}
++                    Recip0S | Rsqrt0S => {
++                        // #532 seed: fr[r] = fp_seed(fr[s]) — 1/x (or 1/sqrt(x)) with
++                        // eight fraction bits kept, NaN canonicalised to 0x7fc0_0000.
++                        ld_fr(e, 0, s);
++                        if i.op == Rsqrt0S { e.raw(&[0xf3, 0x0f, 0x51, 0xc0]); }   // sqrtss xmm0, xmm0
++                        const_xmm(e, 1, 0x3f80_0000);
++                        e.raw(&[0xf3, 0x0f, 0x5e, 0xc8]);                            // divss xmm1, xmm0
++                        e.raw(&[0x66, 0x0f, 0x7e, 0xc8]);                            // movd eax, xmm1
++                        let (mask, done) = (e.label(), e.label());
++                        e.raw(&[0x89, 0xc2, 0x81, 0xe2]); e.raw_i32(0x7f80_0000);    // edx = bits & exp
++                        e.raw(&[0x81, 0xfa]); e.raw_i32(0x7f80_0000);
++                        e.jcc(CC_NE, mask);
++                        e.raw(&[0xa9]); e.raw_i32(0x007f_ffff); e.jcc(CC_E, mask);   // infinity: mask is identity
++                        mov_eax(e, 0x7fc0_0000); e.jmp(done);                        // NaN
++                        e.bind(mask);
++                        e.raw(&[0x25]); e.raw_i32(0xffff_8000);
++                        e.bind(done);
++                        e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32);
++                    }
++                    MkdadjS => { ld_fr(e, 0, s); ld_fr(e, 1, r); e.raw(&[0xf3, 0x0f, 0x5e, 0xc1]); st_fr(e, r, 0); }
++                    MksadjS => { ld_fr(e, 0, s); e.raw(&[0xf3, 0x0f, 0x51, 0xc0]); st_fr(e, r, 0); }
++                    RoundS | TruncS | FloorS | CeilS | UtruncS => {
++                        if !sse41 {
++                            e.jmp(slow);
++                        } else {
++                            ld_fr(e, 0, s);
++                            const_xmm(e, 1, ((127 + imm) as u32) << 23);
++                            e.raw(&[0xf3, 0x0f, 0x59, 0xc1]);      // mulss xmm0, 2^imm
++                            let mode = match i.op { RoundS => 0, FloorS => 1, CeilS => 2, _ => 3 };
++                            e.raw(&[0x66, 0x0f, 0x3a, 0x0a, 0xc0, mode]); // roundss xmm0, xmm0, mode
++                            if i.op == UtruncS {
++                                let (max, zero, done) = (e.label(), e.label(), e.label());
++                                e.raw(&[0x0f, 0x2e, 0xc0]); e.jcc(CC_P, max); // ucomiss xmm0,xmm0; jp max (NaN)
++                                const_xmm(e, 1, 0x4f80_0000); // 2^32
++                                e.raw(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_AE, max);
++                                const_xmm(e, 1, 0);
++                                e.raw(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_BE, zero);
++                                e.raw(&[0xf3, 0x48, 0x0f, 0x2c, 0xc0]); // cvttss2si rax, xmm0
++                                e.jmp(done);
++                                e.bind(max); mov_eax(e, 0xffff_ffff); e.jmp(done);
++                                e.bind(zero); e.raw(&[0x31, 0xc0]);
++                                e.bind(done);
++                            } else {
++                                let (max, min, done) = (e.label(), e.label(), e.label());
++                                const_xmm(e, 1, 0x4f00_0000); // 2^31
++                                e.raw(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_AE, max);
++                                const_xmm(e, 1, 0xcf00_0000); // -2^31 (NaN lands here too: same result)
++                                e.raw(&[0x0f, 0x2f, 0xc1]); e.jcc(CC_BE, min);
++                                e.raw(&[0xf3, 0x0f, 0x2c, 0xc0]);  // cvttss2si eax, xmm0
++                                e.jmp(done);
++                                e.bind(max); mov_eax(e, 0x7fff_ffff); e.jmp(done);
++                                e.bind(min); mov_eax(e, 0x8000_0000);
++                                e.bind(done);
++                            }
++                            st_ar_e(e, r, 0);
++                        }
++                    }
++                    FloatS | UfloatS => {
++                        ld_ar_e(e, 0, s);
++                        if i.op == FloatS { e.raw(&[0xf3, 0x0f, 0x2a, 0xc0]); }
++                        else { e.raw(&[0x89, 0xc0, 0xf3, 0x48, 0x0f, 0x2a, 0xc0]); }
++                        const_xmm(e, 1, ((127 - imm) as u32) << 23);
++                        e.raw(&[0xf3, 0x0f, 0x59, 0xc1]);
++                        st_fr(e, r, 0);
++                    }
++                    MovS | AddexpmS => {
++                        e.raw(&[0x8b, 0x83]); e.raw_i32(DOFF_FR + 4 * s as u32);
++                        e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32);
++                    }
++                    AbsS | NegS => {
++                        e.raw(&[0x8b, 0x83]); e.raw_i32(DOFF_FR + 4 * s as u32);
++                        if i.op == AbsS { e.raw(&[0x25]); e.raw_i32(0x7fff_ffff); }
++                        else { e.raw(&[0x35]); e.raw_i32(0x8000_0000); }
++                        e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32);
++                    }
++                    Rfr => { e.raw(&[0x8b, 0x83]); e.raw_i32(DOFF_FR + 4 * s as u32); st_ar_e(e, r, 0); }
++                    Wfr => { ld_ar_e(e, 0, s); e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32); }
++                    ConstS => {
++                        mov_eax(e, match imm { 0 => 0, 1 => 0x3f80_0000, 2 => 0x4000_0000, 3 => 0x3f00_0000, _ => 0 });
++                        e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32);
++                    }
++                    UnS | OeqS | UeqS | OltS | UltS | OleS | UleS => {
++                        ld_fr(e, 0, s); ld_fr(e, 1, t);
++                        e.raw(&[0x0f, 0x2e, 0xc1]);      // ucomiss xmm0, xmm1
++                        let (tru, done) = (e.label(), e.label());
++                        match i.op {
++                            UnS => { e.jcc(CC_P, tru); }
++                            OeqS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_E, tru); e.bind(f); }
++                            UeqS => { e.jcc(CC_P, tru); e.jcc(CC_E, tru); }
++                            OltS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_B, tru); e.bind(f); }
++                            UltS => { e.jcc(CC_P, tru); e.jcc(CC_B, tru); }
++                            OleS => { let f = e.label(); e.jcc(CC_P, f); e.jcc(CC_BE, tru); e.bind(f); }
++                            _ => { e.jcc(CC_P, tru); e.jcc(CC_BE, tru); }
++                        }
++                        e.raw(&[0x31, 0xc0]); e.jmp(done);
++                        e.bind(tru); mov_eax(e, 1);
++                        e.bind(done);
++                        br_set(e, r);
++                    }
++                    MoveqzS | MovnezS | MovltzS | MovgezS | MovfS | MovtS => {
++                        let skip = e.label();
++                        if matches!(i.op, MovfS | MovtS) {
++                            ld_field(e, DOFF_BR);
++                            e.raw(&[0x0f, 0xba, 0xe0, t]);
++                            e.jcc(if i.op == MovfS { CC_B } else { CC_AE }, skip);
++                        } else {
++                            ld_ar_e(e, 2, t); e.raw(&[0x85, 0xd2]);
++                            e.jcc(match i.op { MoveqzS => CC_NE, MovnezS => CC_E, MovltzS => CC_NS, _ => CC_S }, skip);
++                        }
++                        e.raw(&[0x8b, 0x83]); e.raw_i32(DOFF_FR + 4 * s as u32);
++                        e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * r as u32);
++                        e.bind(skip);
++                    }
++                    Lsi | Lsip | Lsx | Lsxp => {
++                        // Post-increment forms (#532) access at AR[s] and only then
++                        // add imm / AR[t]; the increment is held in r8d across the
++                        // probe (which clobbers rax/rcx/rdx/r9/r10).
++                        match i.op {
++                            Lsi => { ld_ar_e(e, 0, s); e.raw(&[0x8d, 0xb0]); e.raw_i32(immu); }
++                            Lsip => { ld_ar_e(e, 0, s); e.raw(&[0x89, 0xc6]); }        // mov esi, eax
++                            Lsx => { ld_ar_e(e, 0, s); ld_ar_e(e, 2, t); e.raw(&[0x8d, 0x34, 0x10]); }
++                            _ => { ld_ar_e(e, 2, t); ld_ar_e(e, 0, s);
++                                   e.raw(&[0x89, 0xc6, 0x41, 0x89, 0xd0]); }           // mov esi,eax; mov r8d,edx
++                        }
++                        let done = e.label();
++                        if fast {
++                            tlb_probe(e, 4, slow);
++                            e.raw(&[0x42, 0x8b, 0x04, 0x12]);  // mov eax, [r10+rdx]
++                            let dst = if matches!(i.op, Lsi | Lsip) { t } else { r };
++                            e.raw(&[0x89, 0x83]); e.raw_i32(DOFF_FR + 4 * dst as u32);
++                            match i.op {
++                                Lsip => { e.raw(&[0x8d, 0x86]); e.raw_i32(immu); st_ar_e(e, s, 0); }
++                                Lsxp => { e.raw(&[0x89, 0xf0, 0x44, 0x01, 0xc0]); st_ar_e(e, s, 0); }
++                                _ => {}
++                            }
++                            e.raw(&[0x45, 0x31, 0xd2]);
++                        } else { e.jmp(slow); }
++                        e.bind(done);
++                        flag = true;
++                    }
++                    Ssi | Ssip | Ssx | Ssxp => {
++                        match i.op {
++                            Ssi => { ld_ar_e(e, 0, s); e.raw(&[0x8d, 0xb0]); e.raw_i32(immu); }
++                            Ssip => { ld_ar_e(e, 0, s); e.raw(&[0x89, 0xc6]); }
++                            Ssx => { ld_ar_e(e, 0, s); ld_ar_e(e, 2, t); e.raw(&[0x8d, 0x34, 0x10]); }
++                            // r8d holds the stored value below; the increment rides in r11d.
++                            _ => { ld_ar_e(e, 2, t); ld_ar_e(e, 0, s);
++                                   e.raw(&[0x89, 0xc6, 0x41, 0x89, 0xd3]); }           // mov esi,eax; mov r11d,edx
++                        }
++                        let src = if matches!(i.op, Ssi | Ssip) { t } else { r };
++                        e.raw(&[0x44, 0x8b, 0x83]); e.raw_i32(DOFF_FR + 4 * src as u32); // mov r8d, fr[src]
++                        let done = e.label();
++                        if fast {
++                            tlb_probe(e, 4, slow);
++                            e.raw(&[0x66, 0x41, 0x83, 0x79, TLB_WRITABLE as u8, 0]); e.jcc(CC_E, slow);
++                            e.raw(&[0x89, 0xd0, 0x25]); e.raw_i32((1 << VPAGE_SHIFT) - 1);
++                            e.raw(&[0x83, 0xe8, emu_core::bus::PREV_PAGE_BYTES as u8]);
++                            e.raw(&[0x3d]); e.raw_i32((1 << VPAGE_SHIFT) - emu_core::bus::PREV_PAGE_BYTES - 4);
++                            e.jcc(CC_A, slow);
++                            e.raw(&[0x45, 0x89, 0x04, 0x12]);  // mov [r10+rdx], r8d
++                            e.raw(&[0x41, 0x8b, 0x41, TLB_VBASE as u8]);
++                            e.raw(&[0x89, 0xd1, 0xc1, 0xe9, VPAGE_SHIFT as u8, 0x01, 0xc8]);
++                            e.raw(&[0x48, 0x8b, 0x4c, 0x24, 96]);
++                            e.raw(&[0xff, 0x04, 0x81]);
++                            match i.op {
++                                Ssip => { e.raw(&[0x8d, 0x86]); e.raw_i32(immu); st_ar_e(e, s, 0); }
++                                Ssxp => { e.raw(&[0x89, 0xf0, 0x44, 0x01, 0xd8]); st_ar_e(e, s, 0); }
++                                _ => {}
++                            }
++                            e.raw(&[0x45, 0x31, 0xd2]);
++                        } else { e.jmp(slow); }
++                        e.bind(done);
++                        flag = true;
++                    }
++                    _ => unreachable!(),
++                }
++            }
++            // ---- MAC16: non-memory forms (.aa/.ad/.da/.dd) plus the memory
++            // forms (LDINC/LDDEC and mula+load). Memory forms probe first:
++            // a TLB miss restarts in the interpreter, which commits the
++            // accumulator before the load faults; a hit cannot fault, so
++            // the native order (load value held in r8d, accumulate from the
++            // old MR/AR operands, then commit MR and the updated AR[s])
++            // leaves identical state either way.
++
+             // The hit path rotates the window but leaves WB4 stale (no reload_after_helper): only
+             // the fall-off tail may follow `done`, because RETW ends the decoded block
+             // (block::ends_block). tests/jit_retw.rs fails if it stops doing so.
+@@ -705,3 +975,22 @@ pub fn compile(cc: &mut CodeCache, insns: &mut [BlockInsn], pc0: u32, fast: bool
+     let code = g.a.finish();
+     cc.write(&code)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The feature gate: a `round.s` block emits `roundss` only when the host has
++    /// SSE4.1; without it the conversion takes the interpreter helper (no SIGILL).
++    #[test]
++    fn round_s_emits_roundss_only_with_sse41() {
++        let insn = crate::decode::Insn { op: Op::RoundS, r: 3, s: 4, t: 0, imm: 0, imm2: 0, len: 3, raw: 0 };
++        let mut cc = CodeCache::new(1 << 20).expect("anonymous mapping");
++        let mut block = [BlockInsn { insn, max_ar: 0, straddle: false, off: 0 }];
++        compile(&mut cc, &mut block, 0x4037_0000, false).expect("compiles");
++        // SAFETY: [entry, entry+used) is the live published mapping, readable.
++        let code = unsafe { std::slice::from_raw_parts(cc.entry_point(0), cc.used()) };
++        let has_roundss = code.windows(4).any(|w| w == [0x66, 0x0f, 0x3a, 0x0a]);
++        assert_eq!(has_roundss, std::is_x86_feature_detected!("sse4.1"));
++    }
++}
+diff --git a/xtensa-lx7/tests/jit_diff.rs b/xtensa-lx7/tests/jit_diff.rs
+index cd145f53..bdf0fdee 100644
+--- a/xtensa-lx7/tests/jit_diff.rs
++++ b/xtensa-lx7/tests/jit_diff.rs
+@@ -301,6 +301,152 @@ fn windowed_call_entry_loop_retw_match_the_interpreter() {
+     }
+ }
+ 
++fn full_state(cpu: &Cpu, ram: &FlatRam) -> String {
++    format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:x}|{:?}",
++        cpu.ar, cpu.fr, cpu.qr, cpu.accx, cpu.qacc_h, cpu.qacc_l, cpu.m, cpu.ua_state,
++        cpu.pc, cpu.br, cpu.sar, cpu.sar_byte, cpu.acclo, cpu.acchi,
++        cpu.exccause, cpu.excvaddr,
++        &ram.mem[0x8000..0x8100])
++}
++
++/// FlatRam with a fast-memory TLB over the whole 64 KiB, so compiled memory
++/// forms take the native TLB path (plain FlatRam has no fast_mem and every
++/// memory form would silently fall back to the interpreter helper).
++/// `helper_calls` counts bus reads/writes: a native memory form makes none,
++/// a TLB miss that restarts in the interpreter makes at least one.
++struct FastRam {
++    ram: FlatRam,
++    tlb: Box<[xtensa_lx7::bus::TlbEntry; xtensa_lx7::bus::TLB_ENTRIES]>,
++    versions: [u32; 256],
++    helper_calls: u32,
++}
++impl FastRam {
++    fn new(mut ram: FlatRam) -> FastRam {
++        let mut tlb = Box::new([xtensa_lx7::bus::TlbEntry::EMPTY; xtensa_lx7::bus::TLB_ENTRIES]);
++        tlb[xtensa_lx7::bus::tlb_index(BASE)] = xtensa_lx7::bus::TlbEntry {
++            lo: BASE, hi: BASE + 0x1_0000, base: ram.mem.as_mut_ptr(),
++            vbase: 0, writable: 1, off: 0, src: 0, code: 1,
++        }.with_span();
++        FastRam { ram, tlb, versions: [0; 256], helper_calls: 0 }
++    }
++}
++impl xtensa_lx7::Bus for FastRam {
++    fn note_code_page(&mut self, _vidx: u32) {}
++    fn read8(&mut self, a: u32) -> Result<u8, xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.read8(a) }
++    fn read16(&mut self, a: u32) -> Result<u16, xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.read16(a) }
++    fn read32(&mut self, a: u32) -> Result<u32, xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.read32(a) }
++    fn write8(&mut self, a: u32, v: u8) -> Result<(), xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.write8(a, v) }
++    fn write16(&mut self, a: u32, v: u16) -> Result<(), xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.write16(a, v) }
++    fn write32(&mut self, a: u32, v: u32) -> Result<(), xtensa_lx7::Fault> { self.helper_calls += 1; self.ram.write32(a, v) }
++    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], xtensa_lx7::Fault> { self.ram.fetch(pc) }
++    fn page_versions(&self) -> &[u32] { &self.versions }
++    fn read_bulk(&mut self, a: u32, out: &mut [u8]) -> bool { self.ram.read_bulk(a, out) }
++    fn fast_mem(&mut self) -> Option<xtensa_lx7::bus::FastMem> {
++        Some(xtensa_lx7::bus::FastMem { tlb: self.tlb.as_ptr(), page_ver: self.versions.as_mut_ptr() })
++    }
++}
++
++fn run_both(prog: &[u8], steps: u32, setup_fn: &dyn Fn(&mut Cpu, &mut FlatRam)) -> (String, Option<Trap>, String, Option<Trap>, u64, u32) {
++    let mk = || {
++        let (mut cpu, mut ram) = setup(99);
++        ram.mem[..prog.len()].copy_from_slice(prog);
++        cpu.lcount = 0;
++        setup_fn(&mut cpu, &mut ram);
++        (cpu, FastRam::new(ram))
++    };
++    let (mut a, mut ra) = mk();
++    let (mut b, mut rb) = mk();
++    b.blocks.jit_enabled = true;
++    b.blocks.set_jit_hot(0);
++    let mut ta = None;
++    for _ in 0..steps { if let Err(t) = step(&mut a, &mut ra) { ta = Some(t); break; } }
++    let mut tb = None;
++    let mut left = steps;
++    while left > 0 {
++        let (used, t) = run_block(&mut b, &mut rb, left);
++        if used == 0 && t.is_none() { break; }
++        left -= used.min(left);
++        if let Some(t) = t { tb = Some(t); break; }
++    }
++    (full_state(&a, &ra.ram), ta, full_state(&b, &rb.ram), tb, b.blocks.jit_instructions, rb.helper_calls)
++}
++
++#[test]
++fn fpu_edge_values_match_the_interpreter() {
++    // Every FPU op over edge operands: NaNs (quiet/signalling payloads), infinities,
++    // signed zeros, subnormals, saturation boundaries. FCR/FSR untouched by both.
++    let edges: [u32; 16] = [
++        0x0000_0000, 0x8000_0000, 0x3f80_0000, 0xbf80_0000, 0x7f80_0000, 0xff80_0000,
++        0x7fc0_0001, 0xffc0_0000, 0x7f80_0001, 0x0000_0001, 0x007f_ffff, 0x7f7f_ffff,
++        0x4f00_0000, 0xcf00_0000, 0x4f80_0000, 0x3dcc_cccd,
++    ];
++    let mut prog = Vec::new();
++    let qrst = |prog: &mut Vec<u8>, op1: u8, op2: u8, r: u8, s: u8, t: u8| {
++        prog.extend_from_slice(&[t << 4, (r << 4) | s, (op2 << 4) | op1]);
++    };
++    for round in 0..16u8 {
++        let (r, s, t) = (round, (round + 1) % 16, (round + 5) % 16);
++        for op2 in [0u8, 1, 2, 4, 5, 6, 7] { qrst(&mut prog, 10, op2, r, s, t); }
++        for op2 in [8u8, 9, 10, 11, 12, 13, 14] { qrst(&mut prog, 10, op2, r, s, round); }
++        for t2 in [0u8, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] { qrst(&mut prog, 10, 15, r, s, t2); }
++        for op2 in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] { qrst(&mut prog, 11, op2, r % 16, s, t); }
++        // lsi/ssi/lsip/ssip via a2, lsx/ssx/lsxp/ssxp via a2+a3 (a3 preset small)
++        prog.extend_from_slice(&[(r << 4) | 3, 2, 4]);              // lsi fr, [a2+16]
++        prog.extend_from_slice(&[(r << 4) | 3, (4 << 4) | 2, 8]);   // ssi fr, [a2+32]
++        qrst(&mut prog, 8, 0, r, 2, 3);                             // lsx
++        qrst(&mut prog, 8, 4, r, 2, 3);                             // ssx
++    }
++    prog.extend_from_slice(&[0x06, 0xff, 0xff]);
++    let n = (prog.len() / 3) as u32;
++    for cp in [1u32, 0] {
++        let (sa, ta, sb, tb, compiled, _) = run_both(&prog, n, &|cpu, _| {
++            cpu.fr = edges;
++            cpu.cpenable = cp;
++            cpu.set_ar(3, 16);
++            for i in 0..16 { cpu.set_ar(i, edges[i as usize]); }
++            cpu.set_ar(2, BASE + 0x8000);
++            cpu.set_ar(1, BASE + 0x8100);
++        });
++        assert_eq!(ta, tb, "cp {cp}: trap differs");
++        assert_eq!(sa, sb, "cp {cp}: state differs");
++        assert!(compiled > 0);
++    }
++}
++
++
++#[test]
++fn fpu_post_increment_forms_match_the_interpreter() {
++    // #532: LSIP/SSIP/LSXP/SSXP access at AR[s], then AR[s] += imm / AR[t].
++    // Includes s == t aliasing (increment is the old AR[s]) and a faulting
++    // address (no post-increment on fault), CP0 on and off.
++    let qrst = |prog: &mut Vec<u8>, op1: u8, op2: u8, r: u8, s: u8, t: u8| {
++        prog.extend_from_slice(&[t << 4, (r << 4) | s, (op2 << 4) | op1]);
++    };
++    let mut prog = Vec::new();
++    prog.extend_from_slice(&[(1 << 4) | 3, (8 << 4) | 2, 1]);    // lsip f1, [a2], +4
++    prog.extend_from_slice(&[(1 << 4) | 3, (12 << 4) | 2, 2]);   // ssip f1, [a2], +8
++    qrst(&mut prog, 8, 1, 2, 2, 3);                              // lsxp f2, [a2], a3
++    qrst(&mut prog, 8, 5, 2, 2, 3);                              // ssxp f2, [a2], a3
++    qrst(&mut prog, 8, 1, 3, 4, 4);                              // lsxp f3, [a4], a4 (s == t)
++    prog.extend_from_slice(&[0x06, 0xff, 0xff]);
++    let n = (prog.len() / 3) as u32;
++    for (cp, a2) in [(1u32, BASE + 0x8000), (0, BASE + 0x8000), (1, BASE + 0x1_0000)] {
++        let (sa, ta, sb, tb, compiled, helpers) = run_both(&prog, n, &|cpu, _| {
++            cpu.cpenable = cp;
++            cpu.fr[1] = 0x3f80_0000;
++            cpu.set_ar(2, a2);
++            cpu.set_ar(3, 16);
++            cpu.set_ar(4, BASE + 0x8040);
++        });
++        assert_eq!(ta, tb, "cp {cp} a2 {a2:#x}: trap differs");
++        assert_eq!(sa, sb, "cp {cp} a2 {a2:#x}: state differs");
++        assert!(compiled > 0);
++        if cp == 1 && a2 == BASE + 0x8000 {
++            assert_eq!(helpers, 0, "post-increment forms must run natively on the TLB path");
++        }
++    }
++}
++
+ #[test]
+ fn entry_and_rotw_at_lend_take_the_loop_back_edge() {
+     // The interpreter applies the zero-overhead loop back-edge after Entry and Rotw

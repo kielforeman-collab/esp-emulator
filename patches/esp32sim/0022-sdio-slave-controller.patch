@@ -1,5 +1,5 @@
 diff --git a/esp-periph/src/lib.rs b/esp-periph/src/lib.rs
-index 8a74ed4..8b5d24e 100644
+index 915e64a6..f8014433 100644
 --- a/esp-periph/src/lib.rs
 +++ b/esp-periph/src/lib.rs
 @@ -1,6 +1,6 @@
@@ -28,7 +28,7 @@ index 8a74ed4..8b5d24e 100644
  pub const APB_HZ: u64 = 80_000_000;
 diff --git a/esp-periph/src/sdio_slave.rs b/esp-periph/src/sdio_slave.rs
 new file mode 100644
-index 0000000..bffc270
+index 00000000..bffc2709
 --- /dev/null
 +++ b/esp-periph/src/sdio_slave.rs
 @@ -0,0 +1,716 @@
@@ -752,7 +752,7 @@ diff --git a/esp32c6/src/sdio/tests.rs b/esp-periph/src/sdio_slave/tests.rs
 similarity index 94%
 rename from esp32c6/src/sdio/tests.rs
 rename to esp-periph/src/sdio_slave/tests.rs
-index 75e0a52..c8662fe 100644
+index 75e0a529..c8662fe1 100644
 --- a/esp32c6/src/sdio/tests.rs
 +++ b/esp-periph/src/sdio_slave/tests.rs
 @@ -242,29 +242,6 @@ fn host_to_slave_fills_buffers_and_hands_them_back() {
@@ -786,20 +786,20 @@ index 75e0a52..c8662fe 100644
  /// register read (INT_RAW to PKT_LEN in one CMD53, esp_hosted sdio_drv.c `sdio_read_regs`) between
  /// the START and the length must not announce a packet whose length it cannot see yet.
 diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
-index 5404cc7..0d1504d 100644
+index c201efa8..6f7ce186 100644
 --- a/esp-soc/src/lib.rs
 +++ b/esp-soc/src/lib.rs
-@@ -38,4 +38,4 @@ pub use debug::DebugFlags;
+@@ -39,4 +39,4 @@ pub use debug::DebugFlags;
  pub use load::LoadKind;
  pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
  pub use observe::{Ctx, Observer, Wants};
--pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, SpiSlavePortState, Stop, TwaiPortState};
-+pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, SdioHostTransfer, SpiSlavePortState, Stop, TwaiPortState};
+-pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState, TwaiPortState, SpiSlavePortState};
++pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState, TwaiPortState, SpiSlavePortState, SdioHostTransfer};
 diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
-index 2a1298c..8a4c0ef 100644
+index 2bc3f885..f55a24bd 100644
 --- a/esp-soc/src/soc.rs
 +++ b/esp-soc/src/soc.rs
-@@ -163,6 +163,27 @@ pub struct SpiSlavePortState {
+@@ -210,6 +210,27 @@ pub struct SpiSlavePortState {
      pub cs_pin: Option<u8>,
  }
  
@@ -825,9 +825,9 @@ index 2a1298c..8a4c0ef 100644
 +}
 +
  pub trait SocBus: Bus {
-     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
-     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
-@@ -365,6 +386,23 @@ pub trait SocBus: Bus {
+     /// Install the virtual controller's hooks over `elf`'s symbols (`--ble`). Once the ELF is
+     /// accepted, a patch the previous hooks left in the flash is put back
+@@ -441,6 +462,23 @@ pub trait SocBus: Bus {
      /// Chip select rose and the wire time elapsed on `port`: land
      /// the received bytes and raise TRANS_DONE if armed.
      fn spi_slave_finish(&mut self, _port: usize) {}
@@ -852,7 +852,7 @@ index 2a1298c..8a4c0ef 100644
      /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
      fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
 diff --git a/esp32c6/src/sdio.rs b/esp32c6/src/sdio.rs
-index 86e3168..598c352 100644
+index 86e31683..598c352d 100644
 --- a/esp32c6/src/sdio.rs
 +++ b/esp32c6/src/sdio.rs
 @@ -1,688 +1,11 @@
@@ -1583,10 +1583,10 @@ index 86e3168..598c352 100644
 +
 +}
 diff --git a/esp32s3/src/bus.rs b/esp32s3/src/bus.rs
-index 30353ed..c792680 100644
+index 6f21760e..81b415eb 100644
 --- a/esp32s3/src/bus.rs
 +++ b/esp32s3/src/bus.rs
-@@ -153,6 +153,16 @@ impl esp_periph::sdmmc::SdmmcMemory for SramDma<'_> {
+@@ -158,6 +158,16 @@ impl esp_periph::sdmmc::SdmmcMemory for SramDma<'_> {
      }
  }
  
@@ -1603,7 +1603,7 @@ index 30353ed..c792680 100644
  /// Preserve the original cadence whenever an active device lacks a deadline.
  const MAX_TICK_DEFER: u32 = 256;
  /// EX134: only quiet devices may use this longer backstop. The default stays below
-@@ -590,6 +600,12 @@ impl SocBus {
+@@ -599,6 +609,12 @@ impl SocBus {
              self.spi3_pins = self.board.uses_spi_pins().then(|| self.periph.spi3_pins());
          }
          self.periph.write32(a, v);
@@ -1616,7 +1616,7 @@ index 30353ed..c792680 100644
          // Only an SDMMC register write starts a command, only a USB-OTG one can make the cable's work due.
          if matches!(a >> 12, 0x60028 | 0x60080) && (self.periph.sdmmc.pending() || self.periph.usb_otg.pending()) { self.run_dma_hosts(); }
          if matches!(a & !0xfff, 0x6000_4000 | 0x6000_9000) && self.board.uses_gpio_waveform() {
-@@ -1068,6 +1084,64 @@ impl SocBus {
+@@ -1092,6 +1108,64 @@ impl SocBus {
          self.irq_dirty = true;
      }
  
@@ -1682,7 +1682,7 @@ index 30353ed..c792680 100644
      pub(crate) fn expire_tick_budget(&mut self) { self.flush_ticks(); self.tick_budget = 1; }
      /// Every routed pin of a completed transmitter receives its frame (mirrored strips).
 diff --git a/esp32s3/src/bus/usb_sd_tests.rs b/esp32s3/src/bus/usb_sd_tests.rs
-index cdd4460..3270d7d 100644
+index cdd44603..3270d7d4 100644
 --- a/esp32s3/src/bus/usb_sd_tests.rs
 +++ b/esp32s3/src/bus/usb_sd_tests.rs
 @@ -164,3 +164,85 @@ fn the_dma_reaches_internal_sram_only() {
@@ -1772,7 +1772,7 @@ index cdd4460..3270d7d 100644
 +    assert_eq!(esp_soc::SocBus::sdio_slave_interrupt(&b), Some(false), "DAT1 released after INT_CLR");
 +}
 diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
-index b3ce201..eb7870a 100644
+index 80be2d84..f6e23990 100644
 --- a/esp32s3/src/periph.rs
 +++ b/esp32s3/src/periph.rs
 @@ -51,6 +51,9 @@ pub const SRC_USB_SERIAL_JTAG: usize = 96;
@@ -1821,10 +1821,10 @@ index b3ce201..eb7870a 100644
              clock: Self::new_clock(),
              spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
 diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
-index 43a653e..0e0ad21 100644
+index 88abe013..d34bf19c 100644
 --- a/esp32s3/src/soc.rs
 +++ b/esp32s3/src/soc.rs
-@@ -397,6 +397,11 @@ impl esp_soc::SocBus for SocBus {
+@@ -412,6 +412,11 @@ impl esp_soc::SocBus for SocBus {
      fn spi_slave_finish(&mut self, port: usize) {
          if matches!(port, 2 | 3) { self.spi_slave_finish_host(port as u8); }
      }

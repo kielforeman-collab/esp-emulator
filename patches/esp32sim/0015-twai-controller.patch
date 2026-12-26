@@ -1,14 +1,16 @@
+diff --git a/esp-periph/src/lib.rs b/esp-periph/src/lib.rs
+index 91c04dbb..915e64a6 100644
 --- a/esp-periph/src/lib.rs
 +++ b/esp-periph/src/lib.rs
-@@ -38,6 +38,7 @@
+@@ -38,6 +38,7 @@ pub mod intmtx;
  pub mod clic;
  pub mod sdmmc;
  pub mod usb_otg;
 +pub mod twai;
  
- pub use device::{Device, WriteEffect};
+ pub use device::{whole_chunks_before, Device, WriteEffect};
  pub use mmio::{DeviceSet, Dispatch, Misc, NO_SOURCE};
-@@ -63,6 +64,7 @@
+@@ -63,6 +64,7 @@ pub use i2s::I2s;
  pub use rmt::{Rmt, RmtTxCh, RMT_MEM_WORDS};
  pub use gpspi::{GpSpi, GpSpiTransfer};
  pub use rng::Rng;
@@ -16,339 +18,10 @@
  
  /// Clocks the shared IP is specified against; the CPU clock differs per chip and is a parameter.
  pub const APB_HZ: u64 = 80_000_000;
---- a/esp-soc/src/lib.rs
-+++ b/esp-soc/src/lib.rs
-@@ -38,4 +38,4 @@
- pub use load::LoadKind;
- pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
- pub use observe::{Ctx, Observer, Wants};
--pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop};
-+pub use soc::{CoreState, GpioState, I2sPortState, RunUntil, Soc, SocBus, Stop, TwaiPortState};
---- a/esp-soc/src/soc.rs
-+++ b/esp-soc/src/soc.rs
-@@ -136,6 +136,22 @@
-     pub din_pin: Option<u8>,
- }
- 
-+/// One TWAI controller as a board CAN device sees it (see
-+/// `SocBus::twai_ports`). Pads are decoded from the GPIO matrix at query
-+/// time: `tx_pins` every enabled pad the transmit signal is routed to,
-+/// `rx_pin` the pad the receive input is routed from. `online` is out of
-+/// reset mode and not bus-off; `bitrate` is what the timing registers
-+/// give at the chip's TWAI source clock.
-+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-+pub struct TwaiPortState {
-+    pub port: usize,
-+    pub online: bool,
-+    pub listen_only: bool,
-+    pub bitrate: u32,
-+    pub tx_pins: u64,
-+    pub rx_pin: Option<u8>,
-+}
-+
- pub trait SocBus: Bus {
-     fn enable_ble(&mut self, _elf: &crate::elf::Elf) -> Result<(), String> { Err("BLE is unsupported on this chip".into()) }
-     fn enable_ble_full(&mut self, _observe: bool) -> Result<(), String> { Err("full BLE requires C3".into()) }
-@@ -302,6 +318,25 @@
-     /// clocked), or None on a chip with no camera receiver model. A board sensor
-     /// is told this and supplies frames through `BoardModel::camera_frame`.
-     fn camera_capturing(&self) -> Option<bool> { None }
-+    /// Every modelled TWAI controller's state and pad routing, for a
-+    /// board that carries the rest of the CAN bus on those pads. Empty
-+    /// on a chip whose TWAI state is not exposed.
-+    fn twai_ports(&self) -> Vec<TwaiPortState> { Vec::new() }
-+    /// Completed TWAI transmissions of controller `port` since the last
-+    /// take: (frame, acknowledged). Acknowledged is false only for a
-+    /// self-test transmission with no acknowledging consumer.
-+    fn twai_tx_take(&mut self, _port: usize) -> Vec<(esp_periph::CanFrame, bool)> { Vec::new() }
-+    /// Inject a frame from the bus into controller `port`; true when it
-+    /// reached the RX FIFO (false: off the bus, filtered, or overrun).
-+    fn twai_receive(&mut self, _port: usize, _frame: &esp_periph::CanFrame) -> bool { false }
-+    /// Inject a destroyed frame: the controller sees a bus error in it
-+    /// and receives nothing.
-+    fn twai_receive_error(&mut self, _port: usize) {}
-+    /// Whether the board's bus acknowledges controller `port`'s frames
-+    /// (a consumer is attached and not silent). Without it a normal
-+    /// transmission ACK-errors and retries to bus-off, as on a board
-+    /// whose bus connector is open; self-test mode still completes.
-+    fn twai_set_bus_ack(&mut self, _port: usize, _ack: bool) {}
-     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
-     /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
-     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
---- a/esp32p4/src/periph.rs
-+++ b/esp32p4/src/periph.rs
-@@ -57,6 +57,8 @@
-     /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
-     /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
-     pub const ETH_MAC: usize = 92;
-+    /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
-+    pub const TWAI0: usize = 40;
-     pub const COUNT: usize = 128;
-     /// The name IDF gives a source, for diagnostics.
-     pub fn name(s: usize) -> &'static str {
-@@ -65,7 +67,7 @@
-             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
-             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
-             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
--            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
-+            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
-         }
-     }
- }
-@@ -595,6 +597,11 @@
-     /// hw_ver1 soc/mcpwm_reg.h have the S3's offsets), output signals PWM0_CH0_A_PAD_OUT_IDX 89 and
-     /// PWM1_CH0_A_PAD_OUT_IDX 95 (gpio_sig_map.h); their clock is PERI_CLK_CTRL20's (`mcpwm_clock`).
-     pub mcpwm: [esp_periph::Mcpwm; 2],
-+    /// TWAI0/1/2 (0x500D7000/8000/9000, DR_REG_TWAI0_BASE =
-+    /// HPPERIPH1 + 0x17000; IDF v5.5.5 register/hw_ver3/soc/reg_base.h):
-+    /// the shared classic-CAN model on the 40 MHz XTAL source
-+    /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
-+    pub twai: [esp_periph::Twai; 3],
-     pub assist_debug: AssistDebug,
-     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
-     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
-@@ -653,6 +660,9 @@
-     0x500c0 "MCPWM0" optional (mcpwm[0]) => [src::PWM0];
-     0x500c1 "MCPWM1" optional (mcpwm[1]) => [src::PWM0 + 1];
-     0x500d6 "INTMTX" (intmtx) => [];
-+    0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
-+    0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
-+    0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
-     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
-     0x500e1 "IO_MUX" (io_mux) => [];
-     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
-@@ -709,6 +719,7 @@
-             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
-             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
-             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
-+            twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
-             dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
-             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
-         }
-@@ -890,6 +901,21 @@
-         }
-     }
- 
-+    /// TWAI controller `port` as a board CAN device sees it. TX/RX share
-+    /// one matrix signal per controller (TWAI0 80, TWAI1 83, TWAI2 86;
-+    /// IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h).
-+    pub fn twai_state(&self, port: usize) -> esp_soc::TwaiPortState {
-+        let signal = [80u32, 83, 86][port];
-+        esp_soc::TwaiPortState {
-+            port,
-+            online: self.twai[port].online(),
-+            listen_only: self.twai[port].listen_only(),
-+            bitrate: self.twai[port].bitrate(),
-+            tx_pins: self.output_pads(signal),
-+            rx_pin: self.input_pad(signal as usize),
-+        }
-+    }
-+
-     /// Put a device on the SD bus at `pins`, in place of one already there.
-     pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
-         dev.set_log(self.sdmmc.logging());
-@@ -1291,6 +1317,39 @@
-         assert_eq!(p.read32(0x5000_0008), 1, "the PHY clock bit is not a reset");
-     }
- 
-+    /// TWAI0/1/2 mounted at 0x500D7000/8000/9000 (IDF v5.5.5
-+    /// twai_reg.h DR_REG_TWAI0/1/2_BASE, interrupts.h
-+    /// ETS_TWAI0/1/2 = 40/41/42): TWAI1 programmed at
-+    /// 500 kbit/s from XTAL 40 MHz (brp 4, tseg 15+4+1)
-+    /// transmits and receives; the other two stay in reset.
-+    #[test]
-+    fn twai1_transmits_and_receives_at_its_base() {
-+        let mut p = Peripherals::new([0; 6], (3, 1));
-+        let twai = 0x500d_8000;
-+        assert_eq!(p.read32(0x500d_7000), 1, "TWAI0 MOD reset mode");
-+        assert_eq!(p.read32(twai), 1, "TWAI1 MOD reset mode");
-+        assert_eq!(p.read32(0x500d_9000), 1, "TWAI2 MOD reset mode");
-+        p.write32(twai + 0x18, 1); // BTR0: brp field 1 -> brp 4
-+        p.write32(twai + 0x1c, 14 | (3 << 4)); // BTR1: tseg1 15, tseg2 4
-+        p.write32(twai + 0x10, 0xff); // IER
-+        p.write32(twai, 0); // MOD: leave reset mode
-+        assert_eq!(p.twai[1].bitrate(), 500_000);
-+        p.twai[1].bus_ack = true;
-+        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
-+            p.write32(twai + 0x40 + 4 * i as u32, *b);
-+        }
-+        p.write32(twai + 0x04, 1); // CMR.TR
-+        p.tick(200_000);
-+        let sent = p.twai[1].take_tx();
-+        assert_eq!(sent.len(), 1);
-+        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
-+        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
-+        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
-+        assert!(p.twai[1].receive(&answer));
-+        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
-+        assert!(!p.twai[0].online() && !p.twai[2].online(), "TWAI0/2 untouched");
-+    }
-+
-     #[test]
-     fn lp_reset_cause_and_software_reset() {
-         let mut p = Peripherals::new([0; 6], (1, 0));
---- a/esp32p4/src/soc.rs
-+++ b/esp32p4/src/soc.rs
-@@ -311,6 +311,24 @@
-     fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
-         if port == 1 { self.periph.i2s1.take_tx_bytes() } else { Vec::new() }
-     }
-+    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
-+    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
-+        self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
-+    }
-+    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
-+        self.flush_ticks();
-+        let got = self.periph.twai.get_mut(port).is_some_and(|t| t.receive(frame));
-+        if got { self.irq_dirty = true; }
-+        got
-+    }
-+    fn twai_receive_error(&mut self, port: usize) {
-+        self.flush_ticks();
-+        if let Some(t) = self.periph.twai.get_mut(port) { t.receive_error(); }
-+        self.irq_dirty = true;
-+    }
-+    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
-+        if let Some(t) = self.periph.twai.get_mut(port) { t.bus_ack = ack; }
-+    }
-     /// `line` is the CPU interrupt line, CLIC ID - 16.
-     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
-     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
---- a/esp32s3/src/periph.rs
-+++ b/esp32s3/src/periph.rs
-@@ -49,6 +49,8 @@
- pub const SRC_USB_SERIAL_JTAG: usize = 96;
- /// ETS_SDIO_HOST_INTR_SOURCE and ETS_USB_INTR_SOURCE, the USB-OTG core's (IDF v5.5.4
- /// components/soc/esp32s3/include/soc/interrupts.h:48, :54).
-+/// ETS_TWAI_INTR_SOURCE (IDF v5.5.5 soc/esp32s3/include/soc/interrupts.h:53)
-+pub const SRC_TWAI: usize = 37;
- pub const SRC_SDIO_HOST: usize = 30;
- pub const SRC_USB_OTG: usize = 38;
- pub const NUM_SOURCES: usize = 99;
-@@ -279,6 +281,11 @@
-     pub gdma: Gdma,
-     pub i2s0: I2s,
-     pub i2s1: I2s,
-+    /// TWAI (DR_REG_TWAI_BASE 0x6002B000, IDF v5.5.5
-+    /// components/soc/esp32s3/register/soc/reg_base.h:45): the shared
-+    /// classic-CAN model on the 80 MHz APB source
-+    /// (SOC_TWAI_CLK_SUPPORT_APB, soc_caps.h).
-+    pub twai: esp_periph::Twai,
-     pub rmt: Rmt,
-     pub io_mux: RegRam,
-     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
-@@ -359,6 +366,7 @@
-     0x06 "FE" (fe) @ 0x174..=0x177 => [];
-     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
-     0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
-+    0x2b "TWAI" (twai) => [SRC_TWAI];
- }
- 
- impl DeviceSet for Peripherals {
-@@ -407,7 +415,7 @@
-             timg: [TimerGroup::with_use_xtal(), TimerGroup::with_use_xtal()], intmatrix: IntMatrix::new(), gpio: Gpio::new().with_reset_pads(&IO_MUX_RESET), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
-             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
-             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
--            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
-+            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), twai: esp_periph::Twai::new(CPU_HZ, APB_HZ), rmt: Rmt::new(CPU_HZ),
-             io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
-             clock: Self::new_clock(),
-             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
-@@ -496,6 +504,22 @@
-             self.uart[port].baud(clock, 17_500_000))
-     }
- 
-+    /// The TWAI controller as a board CAN device sees it. TX/RX share
-+    /// matrix signal 116 (TWAI_TX_IDX/TWAI_RX_IDX, IDF v5.5.5
-+    /// soc/esp32s3/include/soc/gpio_sig_map.h:210-211); pads decode as
-+    /// the I2S ports' do, through the chip pin routes.
-+    pub fn twai_state(&self) -> esp_soc::TwaiPortState {
-+        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
-+        esp_soc::TwaiPortState {
-+            port: 0,
-+            online: self.twai.online(),
-+            listen_only: self.twai.listen_only(),
-+            bitrate: self.twai.bitrate(),
-+            tx_pins: routes.output_pins(116).fold(0, |m, pin| m | 1u64 << pin),
-+            rx_pin: routes.input_pin(116),
-+        }
-+    }
-+
-     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
-         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
-         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
-@@ -630,6 +654,43 @@
-     use super::*;
-     use esp_periph::ClockRatio;
- 
-+    /// TWAI mounted at 0x6002B000 (IDF v5.5.5 twai_reg.h
-+    /// DR_REG_TWAI_BASE, interrupts.h ETS_TWAI = 37): the IDF
-+    /// driver's register sequence at 500 kbit/s from APB 80 MHz
-+    /// (brp 10, tseg 12+3+1) transmits, raises TI, and an
-+    /// injected answer raises RI. S3 firmware proof is
-+    /// toolchain-gated on this VM (no Xtensa GCC); this is the
-+    /// bus-level proof beside the P4 firmware run.
-+    #[test]
-+    fn twai_transmits_and_receives_at_its_base() {
-+        use esp_periph::Device;
-+        let mut p = Peripherals::new([0; 6]);
-+        let twai = 0x6002_b000;
-+        assert_eq!(p.read32(twai), 1, "MOD reset mode at reset");
-+        p.write32(twai + 0x18, 4); // BTR0: brp field 4 -> brp 10
-+        p.write32(twai + 0x1c, 11 | (2 << 4)); // BTR1: tseg1 12, tseg2 3
-+        p.write32(twai + 0x10, 0xff); // IER
-+        p.write32(twai, 0); // MOD: leave reset mode
-+        assert_eq!(p.twai.bitrate(), 500_000);
-+        assert!(p.twai.online());
-+        p.twai.bus_ack = true;
-+        // TX buffer: dlc 8, id 0x7DF, PID 0x0C request.
-+        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
-+            p.write32(twai + 0x40 + 4 * i as u32, *b);
-+        }
-+        p.write32(twai + 0x04, 1); // CMR.TR
-+        p.tick(200_000);
-+        let sent = p.twai.take_tx();
-+        assert_eq!(sent.len(), 1);
-+        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
-+        assert_eq!(p.twai.irq_sources(), 1, "IRQ source 37's device line");
-+        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
-+        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
-+        assert!(p.twai.receive(&answer));
-+        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
-+        assert_eq!(p.read32(twai + 0x40 + 4), 0xfd, "RX id high byte");
-+    }
-+
-     /// esp-hal 1.2.3 sets TnCONFIG.USE_XTAL (bit 9) on T0 and T1 of both groups: each timer then counts XTAL_CLK.
-     #[test]
-     fn use_xtal_selects_each_timers_clock() {
---- a/esp32s3/src/soc.rs
-+++ b/esp32s3/src/soc.rs
-@@ -369,6 +369,24 @@
-         match port { 0 => self.periph.i2s0.take_tx_bytes(), 1 => self.periph.i2s1.take_tx_bytes(), _ => Vec::new() }
-     }
-     fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
-+    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { vec![self.periph.twai_state()] }
-+    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
-+        if port == 0 { self.periph.twai.take_tx() } else { Vec::new() }
-+    }
-+    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
-+        self.flush_ticks();
-+        let got = port == 0 && self.periph.twai.receive(frame);
-+        if got { self.irq_dirty = true; }
-+        got
-+    }
-+    fn twai_receive_error(&mut self, port: usize) {
-+        self.flush_ticks();
-+        if port == 0 { self.periph.twai.receive_error(); }
-+        self.irq_dirty = true;
-+    }
-+    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
-+        if port == 0 { self.periph.twai.bus_ack = ack; }
-+    }
-     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
-     /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
-     /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.
---- a/esp-periph/src/twai.rs
+diff --git a/esp-periph/src/twai.rs b/esp-periph/src/twai.rs
+new file mode 100644
+index 00000000..c7fc230a
+--- /dev/null
 +++ b/esp-periph/src/twai.rs
 @@ -0,0 +1,728 @@
 +//! TWAI (classic CAN) controller: the SJA1000-style PeliCAN block every ESP
@@ -1079,3 +752,347 @@
 +        assert!(t.receive(&frame), "but it still receives");
 +    }
 +}
+diff --git a/esp-soc/src/lib.rs b/esp-soc/src/lib.rs
+index b0765f5d..e7ca2e13 100644
+--- a/esp-soc/src/lib.rs
++++ b/esp-soc/src/lib.rs
+@@ -39,4 +39,4 @@ pub use debug::DebugFlags;
+ pub use load::LoadKind;
+ pub use machine::{Console, CONSOLE_ALL_MAX, Debug, HostEnd, HostIo, Machine, Realtime, Script, ScriptAction};
+ pub use observe::{Ctx, Observer, Wants};
+-pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState};
++pub use soc::{CoreState, GpioState, RunUntil, Soc, SocBus, Stop, StopRequest, I2sPortState, TwaiPortState};
+diff --git a/esp-soc/src/soc.rs b/esp-soc/src/soc.rs
+index f89e2786..88433103 100644
+--- a/esp-soc/src/soc.rs
++++ b/esp-soc/src/soc.rs
+@@ -183,6 +183,22 @@ pub struct I2sPortState {
+     pub din_pin: Option<u8>,
+ }
+ 
++/// One TWAI controller as a board CAN device sees it (see
++/// `SocBus::twai_ports`). Pads are decoded from the GPIO matrix at query
++/// time: `tx_pins` every enabled pad the transmit signal is routed to,
++/// `rx_pin` the pad the receive input is routed from. `online` is out of
++/// reset mode and not bus-off; `bitrate` is what the timing registers
++/// give at the chip's TWAI source clock.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct TwaiPortState {
++    pub port: usize,
++    pub online: bool,
++    pub listen_only: bool,
++    pub bitrate: u32,
++    pub tx_pins: u64,
++    pub rx_pin: Option<u8>,
++}
++
+ pub trait SocBus: Bus {
+     /// Install the virtual controller's hooks over `elf`'s symbols (`--ble`). Once the ELF is
+     /// accepted, a patch the previous hooks left in the flash is put back
+@@ -378,6 +394,25 @@ pub trait SocBus: Bus {
+     /// clocked), or None on a chip with no camera receiver model. A board sensor
+     /// is told this and supplies frames through `BoardModel::camera_frame`.
+     fn camera_capturing(&self) -> Option<bool> { None }
++    /// Every modelled TWAI controller's state and pad routing, for a
++    /// board that carries the rest of the CAN bus on those pads. Empty
++    /// on a chip whose TWAI state is not exposed.
++    fn twai_ports(&self) -> Vec<TwaiPortState> { Vec::new() }
++    /// Completed TWAI transmissions of controller `port` since the last
++    /// take: (frame, acknowledged). Acknowledged is false only for a
++    /// self-test transmission with no acknowledging consumer.
++    fn twai_tx_take(&mut self, _port: usize) -> Vec<(esp_periph::CanFrame, bool)> { Vec::new() }
++    /// Inject a frame from the bus into controller `port`; true when it
++    /// reached the RX FIFO (false: off the bus, filtered, or overrun).
++    fn twai_receive(&mut self, _port: usize, _frame: &esp_periph::CanFrame) -> bool { false }
++    /// Inject a destroyed frame: the controller sees a bus error in it
++    /// and receives nothing.
++    fn twai_receive_error(&mut self, _port: usize) {}
++    /// Whether the board's bus acknowledges controller `port`'s frames
++    /// (a consumer is attached and not silent). Without it a normal
++    /// transmission ACK-errors and retries to bus-off, as on a board
++    /// whose bus connector is open; self-test mode still completes.
++    fn twai_set_bus_ack(&mut self, _port: usize, _ack: bool) {}
+     /// The attached pin-routed PCM source bank, read-only, as of its last synchronization.
+     /// Never attaches, flushes ticks or advances source time; None until `attach_pcm_sources`.
+     fn pcm_sources(&self) -> Option<&esp_periph::i2s::PcmSources> { None }
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index 84687666..dc5ae33c 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -60,6 +60,8 @@ pub mod src {
+     /// ETS_ETH_MAC_INTR_SOURCE (IDF v5.5.5 soc/interrupts.h, after
+     /// GMII_PHY 89 / LPI 90 / PMT 91, before USB_OTG 93)
+     pub const ETH_MAC: usize = 92;
++    /// ETS_TWAI0/1/2_INTR_SOURCE (same header, after PWM1 39, before RMT 43)
++    pub const TWAI0: usize = 40;
+     pub const COUNT: usize = 128;
+     /// The name IDF gives a source, for diagnostics.
+     pub fn name(s: usize) -> &'static str {
+@@ -68,7 +70,7 @@ pub mod src {
+             I2S1 => "I2S1", 56..=58 => "AHB_PDMA_IN", 59..=61 => "AHB_PDMA_OUT", 62..=64 => "AXI_PDMA_IN", 65..=67 => "AXI_PDMA_OUT", UART0 => "UART0", UART1 => "UART1", UART2 => "UART2", UART3 => "UART3", UART4 => "UART4", TG0_T0 => "TG0_T0", TG0_T1 => "TG0_T1",
+             TG1_T0 => "TG1_T0", TG1_T1 => "TG1_T1", 53 => "SYSTIMER_TARGET0", 54 => "SYSTIMER_TARGET1", 55 => "SYSTIMER_TARGET2",
+             GPIO_INTR0 => "GPIO_INTR0", 79 => "FROM_CPU_INTR0", 80 => "FROM_CPU_INTR1", 81 => "FROM_CPU_INTR2", 82 => "FROM_CPU_INTR3",
+-            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", _ => "?",
++            USB_OTG => "USB_OTG", DW_GDMA => "DW_GDMA", DSI_BRIDGE => "DSI_BRIDGE", DSI_HOST => "DSI", ETH_MAC => "ETH_MAC", TWAI0 => "TWAI0", 41 => "TWAI1", 42 => "TWAI2", _ => "?",
+         }
+     }
+ }
+@@ -600,6 +602,11 @@ pub struct Peripherals {
+     /// hw_ver1 soc/mcpwm_reg.h have the S3's offsets), output signals PWM0_CH0_A_PAD_OUT_IDX 89 and
+     /// PWM1_CH0_A_PAD_OUT_IDX 95 (gpio_sig_map.h); their clock is PERI_CLK_CTRL20's (`mcpwm_clock`).
+     pub mcpwm: [esp_periph::Mcpwm; 2],
++    /// TWAI0/1/2 (0x500D7000/8000/9000, DR_REG_TWAI0_BASE =
++    /// HPPERIPH1 + 0x17000; IDF v5.5.5 register/hw_ver3/soc/reg_base.h):
++    /// the shared classic-CAN model on the 40 MHz XTAL source
++    /// (SOC_TWAI_CLK_SUPPORT_XTAL, soc_caps.h).
++    pub twai: [esp_periph::Twai; 3],
+     pub assist_debug: AssistDebug,
+     /// WDEV_RND_REG: LP_SYSTEM_REG_RNG_DATA (0x501101A4) on rev < 3, LP_TRNG's RNG_DATA
+     /// (0x50126004) on rev >= 3 (IDF v5.5.4 register/hw_ver1/soc/wdev_reg.h:16,
+@@ -658,6 +665,9 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Xtal, 9), (Cloc
+     0x500c0 "MCPWM0" optional (mcpwm[0]) => [src::PWM0];
+     0x500c1 "MCPWM1" optional (mcpwm[1]) => [src::PWM0 + 1];
+     0x500d6 "INTMTX" (intmtx) => [];
++    0x500d7 "TWAI0" (twai[0]) => [src::TWAI0];
++    0x500d8 "TWAI1" (twai[1]) => [src::TWAI0 + 1];
++    0x500d9 "TWAI2" (twai[2]) => [src::TWAI0 + 2];
+     0x500e0 "GPIO" (gpio) => [src::GPIO_INTR0];
+     0x500e1 "IO_MUX" (io_mux) => [];
+     0x500e2 "SYSTIMER" (systimer) => [src::SYSTIMER_TARGET0, src::SYSTIMER_TARGET0 + 1, src::SYSTIMER_TARGET0 + 2];
+@@ -714,6 +724,7 @@ impl Peripherals {
+             spi0: MspiCache(flash_controller(false)), psram0: MspiCache(RegRam::new()), spi1: flash_controller(true), psram1: psram_controller(),
+             sha: Sha::new(), intmtx: IntMatrix::new(), clic: Clic::default(), cache: Cache::new(), hp_sys: HpSys::default(), hp_clkrst: HpClkRst::new(),
+             lp: LpAon::new(), ana_mst: AnaMst::default(), assist_debug: AssistDebug::default(), rng: Rng::new(),
++            twai: [esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000), esp_periph::Twai::new(CPU_HZ, 40_000_000)],
+             dsi: crate::dsi::Dsi::new(), dw_gdma: crate::dsi::DwGdma::new(), emac: crate::emac::Emac::new(), spi2: GpSpi::new(), i2c1: esp_periph::i2c::I2c::new(), i2c0: esp_periph::i2c::I2c::new(), axi_dma: AxiDma::new(), ahb_dma: AhbDma::new(), i2s1: esp_periph::I2s::new_v2_p4(CPU_HZ), ledc: Ledc::new(LedcLayout::P4), pcnt: esp_periph::Pcnt::new(esp_periph::PcntLayout::P4), mcpwm: [Self::new_mcpwm(89), Self::new_mcpwm(95)],
+             misc: Misc::new(), spi_exec: false, psram_exec: false, clock: Self::new_clock(), cycle_base: 0, last_status: [0; 4],
+         }
+@@ -900,6 +911,21 @@ impl Peripherals {
+         }
+     }
+ 
++    /// TWAI controller `port` as a board CAN device sees it. TX/RX share
++    /// one matrix signal per controller (TWAI0 80, TWAI1 83, TWAI2 86;
++    /// IDF v5.5.5 soc/esp32p4/include/soc/gpio_sig_map.h).
++    pub fn twai_state(&self, port: usize) -> esp_soc::TwaiPortState {
++        let signal = [80u32, 83, 86][port];
++        esp_soc::TwaiPortState {
++            port,
++            online: self.twai[port].online(),
++            listen_only: self.twai[port].listen_only(),
++            bitrate: self.twai[port].bitrate(),
++            tx_pins: self.output_pads(signal),
++            rx_pin: self.input_pad(signal as usize),
++        }
++    }
++
+     /// Put a device on the SD bus at `pins`, in place of one already there.
+     pub fn attach_sd(&mut self, pins: SdPins, mut dev: Box<dyn esp_periph::sdmmc::SdDevice>) {
+         dev.set_log(self.sdmmc.logging());
+@@ -1301,6 +1327,39 @@ mod tests {
+         assert_eq!(p.read32(0x5000_0008), 1, "the PHY clock bit is not a reset");
+     }
+ 
++    /// TWAI0/1/2 mounted at 0x500D7000/8000/9000 (IDF v5.5.5
++    /// twai_reg.h DR_REG_TWAI0/1/2_BASE, interrupts.h
++    /// ETS_TWAI0/1/2 = 40/41/42): TWAI1 programmed at
++    /// 500 kbit/s from XTAL 40 MHz (brp 4, tseg 15+4+1)
++    /// transmits and receives; the other two stay in reset.
++    #[test]
++    fn twai1_transmits_and_receives_at_its_base() {
++        let mut p = Peripherals::new([0; 6], (3, 1));
++        let twai = 0x500d_8000;
++        assert_eq!(p.read32(0x500d_7000), 1, "TWAI0 MOD reset mode");
++        assert_eq!(p.read32(twai), 1, "TWAI1 MOD reset mode");
++        assert_eq!(p.read32(0x500d_9000), 1, "TWAI2 MOD reset mode");
++        p.write32(twai + 0x18, 1); // BTR0: brp field 1 -> brp 4
++        p.write32(twai + 0x1c, 14 | (3 << 4)); // BTR1: tseg1 15, tseg2 4
++        p.write32(twai + 0x10, 0xff); // IER
++        p.write32(twai, 0); // MOD: leave reset mode
++        assert_eq!(p.twai[1].bitrate(), 500_000);
++        p.twai[1].bus_ack = true;
++        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
++            p.write32(twai + 0x40 + 4 * i as u32, *b);
++        }
++        p.write32(twai + 0x04, 1); // CMR.TR
++        p.tick(200_000);
++        let sent = p.twai[1].take_tx();
++        assert_eq!(sent.len(), 1);
++        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
++        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
++        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
++        assert!(p.twai[1].receive(&answer));
++        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
++        assert!(!p.twai[0].online() && !p.twai[2].online(), "TWAI0/2 untouched");
++    }
++
+     #[test]
+     fn lp_reset_cause_and_software_reset() {
+         let mut p = Peripherals::new([0; 6], (1, 0));
+diff --git a/esp32p4/src/soc.rs b/esp32p4/src/soc.rs
+index 3f060ef4..51ffe379 100644
+--- a/esp32p4/src/soc.rs
++++ b/esp32p4/src/soc.rs
+@@ -311,6 +311,24 @@ impl esp_soc::SocBus for SocBus {
+     fn i2s_tx_take(&mut self, port: usize) -> Vec<u8> {
+         if port == 1 { self.periph.i2s1.take_tx_bytes() } else { Vec::new() }
+     }
++    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { (0..3).map(|p| self.periph.twai_state(p)).collect() }
++    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
++        self.periph.twai.get_mut(port).map_or(Vec::new(), |t| t.take_tx())
++    }
++    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
++        self.flush_ticks();
++        let got = self.periph.twai.get_mut(port).is_some_and(|t| t.receive(frame));
++        if got { self.irq_dirty = true; }
++        got
++    }
++    fn twai_receive_error(&mut self, port: usize) {
++        self.flush_ticks();
++        if let Some(t) = self.periph.twai.get_mut(port) { t.receive_error(); }
++        self.irq_dirty = true;
++    }
++    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
++        if let Some(t) = self.periph.twai.get_mut(port) { t.bus_ack = ack; }
++    }
+     /// `line` is the CPU interrupt line, CLIC ID - 16.
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { self.periph.sources_of(core, line + CLIC_EXT_OFFSET) }
+     /// The card goes in the reference board's socket, on slot 0's IO MUX pins; firmware reaches
+diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
+index e1e1ee6e..29e45296 100644
+--- a/esp32s3/src/periph.rs
++++ b/esp32s3/src/periph.rs
+@@ -49,6 +49,8 @@ pub const SRC_FROM_CPU0: usize = 79;
+ pub const SRC_USB_SERIAL_JTAG: usize = 96;
+ /// ETS_SDIO_HOST_INTR_SOURCE and ETS_USB_INTR_SOURCE, the USB-OTG core's (IDF v5.5.4
+ /// components/soc/esp32s3/include/soc/interrupts.h:48, :54).
++/// ETS_TWAI_INTR_SOURCE (IDF v5.5.5 soc/esp32s3/include/soc/interrupts.h:53)
++pub const SRC_TWAI: usize = 37;
+ pub const SRC_SDIO_HOST: usize = 30;
+ pub const SRC_USB_OTG: usize = 38;
+ pub const NUM_SOURCES: usize = 99;
+@@ -279,6 +281,11 @@ pub struct Peripherals {
+     pub gdma: Gdma,
+     pub i2s0: I2s,
+     pub i2s1: I2s,
++    /// TWAI (DR_REG_TWAI_BASE 0x6002B000, IDF v5.5.5
++    /// components/soc/esp32s3/register/soc/reg_base.h:45): the shared
++    /// classic-CAN model on the 80 MHz APB source
++    /// (SOC_TWAI_CLK_SUPPORT_APB, soc_caps.h).
++    pub twai: esp_periph::Twai,
+     pub rmt: Rmt,
+     pub io_mux: RegRam,
+     /// register RAM behind unmodelled blocks, first-touch logging, pc attribution
+@@ -359,6 +366,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::Systimer, 15),
+     0x06 "FE" (fe) @ 0x174..=0x177 => [];
+     0x80 "USB_OTG" optional (usb_otg) => [SRC_USB_OTG];
+     0x28 "SDMMC" optional (sdmmc) => [SRC_SDIO_HOST];
++    0x2b "TWAI" (twai) => [SRC_TWAI];
+ }
+ 
+ impl DeviceSet for Peripherals {
+@@ -407,7 +415,7 @@ impl Peripherals {
+             timg: [TimerGroup::with_use_xtal(), TimerGroup::with_use_xtal()], intmatrix: IntMatrix::new(), gpio: Gpio::new().with_reset_pads(&IO_MUX_RESET), ledc: Ledc::new(LedcLayout::S3), mcpwm: [Mcpwm::new(160, 9), Mcpwm::new(166, 9)], rtc: RtcCntl::new(),
+             efuse: Efuse::new(mac), system: SystemRegs::new(0x30), extmem: Extmem::new(), spi0: SpiMem::new(false), spi1: SpiMem::new(true),
+             i2c: [crate::i2c::I2c::new(), crate::i2c::I2c::new()], lcd_cam: LcdCam::new(), spi2: GpSpi::new().diverting_dma_rx(), spi3: GpSpi::with_host(3).diverting_dma_rx(), pcnt: Pcnt::new(PcntLayout::S3), wifi: WifiMac::new(CPU_HZ), fe: FeIq { word: 0 },
+-            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), rmt: Rmt::new(CPU_HZ),
++            aes: Aes::new(), rsa: Rsa::new(), sha: Sha::new(), wdev: Wdev::new(), i2c_mst: I2cMst::new(), gdma: Gdma::new(), i2s0: I2s::new(CPU_HZ), i2s1: I2s::new(CPU_HZ), twai: esp_periph::Twai::new(CPU_HZ, APB_HZ), rmt: Rmt::new(CPU_HZ),
+             io_mux: esp_periph::gpio::io_mux_at_reset(PIN_CTRL_RESET, &IO_MUX_RESET), misc: Misc::new(), fake_reads: std::env::var("ESP_EMU_FAKE_READ").ok().map(|v| v.split(',').filter_map(|e| { let mut p = e.split(':'); let a = u32::from_str_radix(p.next()?.trim_start_matches("0x"), 16).ok()?; let o = u32::from_str_radix(p.next().unwrap_or("0").trim_start_matches("0x"), 16).ok()?; let m = u32::from_str_radix(p.next().unwrap_or("ffffffff").trim_start_matches("0x"), 16).ok()?; Some((a, (o, m))) }).collect()).unwrap_or_default(),
+             clock: Self::new_clock(),
+             spi_exec: false, last_status: [0; 4], intmatrix_dirty: false,
+@@ -496,6 +504,22 @@ impl Peripherals {
+             self.uart[port].baud(clock, 17_500_000))
+     }
+ 
++    /// The TWAI controller as a board CAN device sees it. TX/RX share
++    /// matrix signal 116 (TWAI_TX_IDX/TWAI_RX_IDX, IDF v5.5.5
++    /// soc/esp32s3/include/soc/gpio_sig_map.h:210-211); pads decode as
++    /// the I2S ports' do, through the chip pin routes.
++    pub fn twai_state(&self) -> esp_soc::TwaiPortState {
++        let routes = esp_soc::pins::ChipPins::S3.routes(&self.gpio, &self.io_mux);
++        esp_soc::TwaiPortState {
++            port: 0,
++            online: self.twai.online(),
++            listen_only: self.twai.listen_only(),
++            bitrate: self.twai.bitrate(),
++            tx_pins: routes.output_pins(116).fold(0, |m, pin| m | 1u64 << pin),
++            rx_pin: routes.input_pin(116),
++        }
++    }
++
+     pub fn uart_pin_input(&mut self, input: &esp_soc::uart::UartInput) {
+         let routes: [_; 3] = std::array::from_fn(|port| self.uart_route(port));
+         esp_soc::uart::uart_pin_input(&mut self.uart, input, &routes);
+@@ -632,6 +656,43 @@ mod tests {
+     use super::*;
+     use esp_periph::ClockRatio;
+ 
++    /// TWAI mounted at 0x6002B000 (IDF v5.5.5 twai_reg.h
++    /// DR_REG_TWAI_BASE, interrupts.h ETS_TWAI = 37): the IDF
++    /// driver's register sequence at 500 kbit/s from APB 80 MHz
++    /// (brp 10, tseg 12+3+1) transmits, raises TI, and an
++    /// injected answer raises RI. S3 firmware proof is
++    /// toolchain-gated on this VM (no Xtensa GCC); this is the
++    /// bus-level proof beside the P4 firmware run.
++    #[test]
++    fn twai_transmits_and_receives_at_its_base() {
++        use esp_periph::Device;
++        let mut p = Peripherals::new([0; 6]);
++        let twai = 0x6002_b000;
++        assert_eq!(p.read32(twai), 1, "MOD reset mode at reset");
++        p.write32(twai + 0x18, 4); // BTR0: brp field 4 -> brp 10
++        p.write32(twai + 0x1c, 11 | (2 << 4)); // BTR1: tseg1 12, tseg2 3
++        p.write32(twai + 0x10, 0xff); // IER
++        p.write32(twai, 0); // MOD: leave reset mode
++        assert_eq!(p.twai.bitrate(), 500_000);
++        assert!(p.twai.online());
++        p.twai.bus_ack = true;
++        // TX buffer: dlc 8, id 0x7DF, PID 0x0C request.
++        for (i, b) in [8u32, 0xfb, 0xe0, 2, 1, 0x0c, 0, 0, 0, 0, 0].iter().enumerate() {
++            p.write32(twai + 0x40 + 4 * i as u32, *b);
++        }
++        p.write32(twai + 0x04, 1); // CMR.TR
++        p.tick(200_000);
++        let sent = p.twai.take_tx();
++        assert_eq!(sent.len(), 1);
++        assert_eq!((sent[0].0.id, sent[0].1), (0x7df, true));
++        assert_eq!(p.twai.irq_sources(), 1, "IRQ source 37's device line");
++        assert!(p.read32(twai + 0x0c) & 2 != 0, "IR.TI");
++        let answer = esp_periph::CanFrame { id: 0x7e8, extended: false, remote: false, dlc: 8, data: vec![4, 0x41, 0x0c, 0x2e, 0xe0, 0, 0, 0] };
++        assert!(p.twai.receive(&answer));
++        assert_eq!(p.read32(twai + 0x74), 1, "RMC");
++        assert_eq!(p.read32(twai + 0x40 + 4), 0xfd, "RX id high byte");
++    }
++
+     /// esp-hal 1.2.3 sets TnCONFIG.USE_XTAL (bit 9) on T0 and T1 of both groups: each timer then counts XTAL_CLK.
+     #[test]
+     fn use_xtal_selects_each_timers_clock() {
+diff --git a/esp32s3/src/soc.rs b/esp32s3/src/soc.rs
+index 19ba92c0..21214e86 100644
+--- a/esp32s3/src/soc.rs
++++ b/esp32s3/src/soc.rs
+@@ -384,6 +384,24 @@ impl esp_soc::SocBus for SocBus {
+         match port { 0 => self.periph.i2s0.take_tx_bytes(), 1 => self.periph.i2s1.take_tx_bytes(), _ => Vec::new() }
+     }
+     fn camera_capturing(&self) -> Option<bool> { Some(self.periph.lcd_cam.cam_active()) }
++    fn twai_ports(&self) -> Vec<esp_soc::TwaiPortState> { vec![self.periph.twai_state()] }
++    fn twai_tx_take(&mut self, port: usize) -> Vec<(esp_periph::CanFrame, bool)> {
++        if port == 0 { self.periph.twai.take_tx() } else { Vec::new() }
++    }
++    fn twai_receive(&mut self, port: usize, frame: &esp_periph::CanFrame) -> bool {
++        self.flush_ticks();
++        let got = port == 0 && self.periph.twai.receive(frame);
++        if got { self.irq_dirty = true; }
++        got
++    }
++    fn twai_receive_error(&mut self, port: usize) {
++        self.flush_ticks();
++        if port == 0 { self.periph.twai.receive_error(); }
++        self.irq_dirty = true;
++    }
++    fn twai_set_bus_ack(&mut self, port: usize, ack: bool) {
++        if port == 0 { self.periph.twai.bus_ack = ack; }
++    }
+     fn irq_sources_of(&self, core: usize, line: u32) -> Vec<usize> { (0..NUM_SOURCES).filter(|&s| self.periph.intmatrix.map[core][s] == line).collect() }
+     /// The card answers on the slot whose clock the firmware routes to a pad (`Peripherals::sd_routes`).
+     /// The SD bus takes no time: the S3's SDMMC clock tree is not decoded, so `--sd-timing` is refused.

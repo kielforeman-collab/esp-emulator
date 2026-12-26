@@ -1,8 +1,8 @@
 diff --git a/esp-soc/src/board.rs b/esp-soc/src/board.rs
-index 6b17c45..a4e16e4 100644
+index 4b842b50..2f609f4b 100644
 --- a/esp-soc/src/board.rs
 +++ b/esp-soc/src/board.rs
-@@ -100,6 +100,13 @@ pub trait BoardModel {
+@@ -141,6 +141,13 @@ pub trait BoardModel {
              _ => {}
          }
      }
@@ -17,10 +17,10 @@ index 6b17c45..a4e16e4 100644
      fn display(&self) -> Option<(u32, u32, Vec<u16>, u64)> { None }
      /// Panels besides `display()`: a bare board can carry several at once and the page lays them
 diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
-index d15433f..fcd7022 100644
+index 040140b1..eb599efe 100644
 --- a/esp32p4/src/bus.rs
 +++ b/esp32p4/src/bus.rs
-@@ -681,7 +681,7 @@ impl SocBus {
+@@ -683,7 +683,7 @@ impl SocBus {
                      if self.periph.dw_gdma.log {
                          eprintln!("[dwgdma] ch{ch} {bytes} bytes {sar:#010x} -> bridge");
                      }
@@ -29,7 +29,7 @@ index d15433f..fcd7022 100644
                      self.periph.dw_gdma.ch[ch].int_raw |= (1 << 0) | (1 << 1);
                  }
                  Err(_) => { self.periph.dw_gdma.ch[ch].int_raw |= 1 << 5; } // SRC_DEC_ERR
-@@ -690,7 +690,7 @@ impl SocBus {
+@@ -692,7 +692,7 @@ impl SocBus {
          }
          let frames = std::mem::take(&mut self.periph.dsi.frames);
          for f in frames {
@@ -39,10 +39,10 @@ index d15433f..fcd7022 100644
      }
  
 diff --git a/esp32p4/src/dsi.rs b/esp32p4/src/dsi.rs
-index 43e8159..fd0e38d 100644
+index 7c55a22a..cd10b1e2 100644
 --- a/esp32p4/src/dsi.rs
 +++ b/esp32p4/src/dsi.rs
-@@ -119,26 +119,62 @@ impl Dsi {
+@@ -122,26 +122,62 @@ impl Dsi {
      /// DW-GDMA delivered `bytes` into the bridge window: accumulate toward a frame.
      /// A frame completes at width*height*bpp; surplus starts the next frame.
      pub fn scanout(&mut self, bytes: &[u8]) {
@@ -118,7 +118,7 @@ index 43e8159..fd0e38d 100644
      }
  
      fn phy_status(&self) -> u32 {
-@@ -401,6 +437,22 @@ mod tests {
+@@ -404,6 +440,22 @@ mod tests {
          assert_eq!(d.read(0x854) & 2, 0, "vsync cleared");
      }
  

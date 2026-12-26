@@ -55,7 +55,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emu-core"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "equivalent"
@@ -98,14 +98,14 @@ dependencies = [
 
 [[package]]
 name = "esp-periph"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
 ]
 
 [[package]]
 name = "esp-soc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
  "esp-periph",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "esp32c6"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
  "esp-periph",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "esp32p4"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
  "esp-periph",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "esp32s3"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
  "esp-periph",
@@ -514,7 +514,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "riscv-rv32"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
 ]
@@ -788,7 +788,7 @@ dependencies = [
 
 [[package]]
 name = "xtensa-lx7"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "emu-core",
 ]

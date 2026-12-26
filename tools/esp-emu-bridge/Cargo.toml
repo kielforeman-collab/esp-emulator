@@ -11,7 +11,7 @@ description = "Phase 1a bridge: esp32sim core behind the esp-emu cosim/control c
 # upstream vs carry — undecided; nothing goes upstream without a
 # separate explicit decision):
 #   git clone https://github.com/mikroverk/esp32sim ../esp32sim
-#   git -C ../esp32sim checkout 09d6678441d15be65fe33c1a1f292c8996dc0d6a
+#   git -C ../esp32sim checkout 60e94fc398c7
 # Path dependencies (not a git dependency) so the bridge builds
 # against exactly that checkout and any future esp32sim patches stay
 # visible as a diff in that tree, never silently fetched. Bump the
