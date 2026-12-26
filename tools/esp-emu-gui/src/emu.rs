@@ -219,6 +219,34 @@ pub(crate) fn spawn_emu(
             cmd.arg("--speed-limit").arg(format!("{}", cfg.speed_limit));
         }
     }
+    // Linux: tie the child's lifetime to the GUI's. A GUI crash
+    // (e.g. the lavapipe --secs exit segfault) otherwise orphans
+    // the bridge, which keeps holding the cosim/control ports
+    // and blocks the next session's bind. PR_SET_PDEATHSIG
+    // delivers SIGTERM when the parent thread that spawned it
+    // dies; the getppid re-check closes the race where the
+    // parent already died before prctl ran. spawn_emu is only
+    // called from the main/event thread, which lives as long
+    // as the GUI.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: pre_exec runs in the forked child before exec;
+        // prctl/getppid/_exit are async-signal-safe and no
+        // allocation or locking happens here.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    libc::_exit(127);
+                }
+                Ok(())
+            });
+        }
+    }
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let Some(out) = child.stdout.take() {
         spawn_tee_reader(out, console.clone(), log_sink.clone());
