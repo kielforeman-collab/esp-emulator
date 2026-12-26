@@ -370,7 +370,7 @@ pub(crate) struct App {
     /// ever saw it.
     pub(crate) pending_press: Option<PendingPress>,
     pub(crate) pending_release: bool,
-    /// Last chrome (egui) pass time, for the ~60/s chrome-only
+    /// Last chrome (egui) pass time, for the chrome-only
     /// pass throttle (spin fix, see `on_redraw`).
     pub(crate) last_chrome_pass: Instant,
     // --- B v2 slice 2 ---
@@ -386,6 +386,32 @@ pub(crate) struct App {
     pub(crate) active_touches: std::collections::HashMap<u64, (u16, u16)>,
     /// Last tap flash (pos, when) for touch visualization.
     pub(crate) recent_tap: Option<(u16, u16, Instant)>,
+}
+
+
+/// Minimum interval between chrome-only (no new guest frame,
+/// no unevaluated input) egui passes. Each such pass re-uploads
+/// the whole guest texture (`pixels` `write_texture`, 4 MiB at
+/// 1280x800) and re-renders/presents the full surface, so at
+/// the old 16 ms cap a static guest still cost ~59 full
+/// uploads/s plus an egui pass each (HP muse profile
+/// 2026-12-25: 59.2 chrome passes/s, GUI 10.6-14.2% of a core,
+/// guest frames received 3 in 35 s). 50 ms keeps HUD/sparkline
+/// and cursor-blink updates at 20/s; guest-frame passes and
+/// input passes are exempt, so touch/hover latency is unchanged.
+pub(crate) const CHROME_ONLY_PASS_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Periodic chrome refresh even with no guest frame, console
+/// line or egui repaint request: HUD core-speed/fps and the
+/// 4/s sparkline sampling (chrome.rs) must stay live on a
+/// static guest screen. Without this the spin fix above left
+/// the HUD frozen until input arrived (14 chrome passes in a
+/// 35 s muse run). 4 passes/s is ~1/15 the old upload rate.
+pub(crate) const CHROME_PERIODIC_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether a chrome-only pass may run now.
+pub(crate) fn chrome_only_pass_due(since_last: Duration) -> bool {
+    since_last >= CHROME_ONLY_PASS_INTERVAL
 }
 
 impl App {
@@ -1033,7 +1059,15 @@ impl App {
         // itself consumes the flag when it refreshes its
         // cached console lines (see chrome.rs).
         let chrome_dirty = self.chrome.visible
-            && (self.console.dirty() || self.chrome.needs_repaint() || self.input_dirty);
+            && (self.console.dirty()
+                || self.chrome.needs_repaint()
+                || self.input_dirty
+                // Periodic HUD refresh (see
+                // CHROME_PERIODIC_INTERVAL): AboutToWait wakes
+                // for it, so on_redraw must treat it as dirty
+                // or the wake/redraw cycle spins with no pass
+                // ever running to reset the timer.
+                || self.last_chrome_pass.elapsed() >= CHROME_PERIODIC_INTERVAL);
         // A deferred press must resolve even when nothing
         // else is dirty (chrome hidden + unknown cursor
         // position, audit M12).
@@ -1045,14 +1079,15 @@ impl App {
         // (console, hover, blink). egui can ask for a
         // repaint every pass, so an unthrottled loop here
         // spins at 10k+/s burning a core — the Phase 4
-        // runs showed 11.7k–116k redraws/s. Cap chrome-only
-        // passes at ~60/s; guest-frame passes and passes
-        // with unevaluated input are exempt (input latency
-        // matters more than the throttle).
+        // runs showed 11.7k-116k redraws/s. Cap chrome-only
+        // passes (see CHROME_ONLY_PASS_INTERVAL: each one
+        // re-uploads the guest texture whole); guest-frame
+        // passes and passes with unevaluated input are exempt
+        // (input latency matters more than the throttle).
         if self.chrome.visible
             && !guest_dirty
             && !self.input_dirty
-            && self.last_chrome_pass.elapsed() < Duration::from_millis(16)
+            && !chrome_only_pass_due(self.last_chrome_pass.elapsed())
         {
             return;
         }
@@ -1602,20 +1637,27 @@ impl App {
         if repaint_due {
             self.repaint_deadline = None;
         }
+        // Chrome-only wakeups (console lines, egui repaint
+        // deadline) must respect the same throttle on_redraw
+        // enforces: requesting a redraw that on_redraw then
+        // drops as throttled re-enters AboutToWait at once and
+        // spins (HP muse 2026-12-25: 45k-239k redraws per
+        // 35 s run for ~2.1k actual chrome passes). The
+        // WaitUntil below wakes at throttle expiry instead.
+        // Guest frames, deferred presses and unevaluated
+        // input are exempt and wake immediately.
+        let chrome_only_due = self.chrome.visible
+            && chrome_only_pass_due(self.last_chrome_pass.elapsed())
+            && (self.console.dirty()
+                || repaint_due
+                || self.last_chrome_pass.elapsed() >= CHROME_PERIODIC_INTERVAL);
         if self.shared.generation() != self.last_presented_gen
             // A deferred press (incl. chrome-hidden with an
             // unknown cursor position, audit M12) needs a
             // pass to resolve even with no new frame.
             || self.pending_press.is_some()
-            || (self.chrome.visible && self.console.dirty())
-            || (self.chrome.visible && repaint_due)
-            // Pending input must wake a pass (a click while
-            // paused, with no guest frame to drive one) —
-            // but not faster than the 16 ms chrome-only
-            // throttle, or the wake/redraw cycle spins.
-            || (self.chrome.visible
-                && self.input_dirty
-                && self.last_chrome_pass.elapsed() >= Duration::from_millis(16))
+            || chrome_only_due
+            || (self.chrome.visible && self.input_dirty)
         {
             self.window.request_redraw();
         }
@@ -1687,13 +1729,16 @@ impl App {
             Some(d) => d.min(Instant::now() + Duration::from_millis(250)),
             None => Instant::now() + Duration::from_millis(250),
         };
-        // A pending input pass throttled by the 16 ms
-        // chrome-only cap must wake promptly when the cap
-        // expires, not at the 250 ms cadence — otherwise a
-        // click right after a chrome pass waits up to
-        // 250 ms to be evaluated.
-        if self.chrome.visible && self.input_dirty {
-            wait_until = wait_until.min(self.last_chrome_pass + Duration::from_millis(16));
+        // A pending chrome-only pass held by the throttle
+        // must wake when the throttle expires, not at the
+        // 250 ms cadence — otherwise console/repaint updates
+        // lag up to 250 ms. (Input passes are exempt from
+        // the throttle and already requested a redraw above.)
+        if self.chrome.visible && (self.console.dirty() || repaint_due) {
+            wait_until = wait_until.min(self.last_chrome_pass + CHROME_ONLY_PASS_INTERVAL);
+        }
+        if self.chrome.visible {
+            wait_until = wait_until.min(self.last_chrome_pass + CHROME_PERIODIC_INTERVAL);
         }
         elwt.set_control_flow(ControlFlow::WaitUntil(wait_until));
     }
@@ -1702,6 +1747,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_only_pass_throttle_interval() {
+        assert!(!chrome_only_pass_due(Duration::from_millis(0)));
+        assert!(!chrome_only_pass_due(Duration::from_millis(49)));
+        assert!(chrome_only_pass_due(Duration::from_millis(50)));
+        assert!(chrome_only_pass_due(Duration::from_secs(1)));
+    }
 
     #[test]
     fn coalesced_delta_counts_only_content_gens() {
