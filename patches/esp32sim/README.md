@@ -1,4 +1,4 @@
-# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave, SDIO function attach, SDIO slave controller
+# esp32sim patches — Phase 1a DSI + GT911, Phase 2 tick deferral, Phase 3 scanout, Phase 4 JIT, Phase 5 SMP stats, S3 Xtensa JIT, Phase 1b board channels, Phase 1c EMAC, systimer tick delivery, UART2-4, TWAI controller, MIPI CSI host, USB host async queue, P4 LCD_CAM DVP receiver, GP-SPI slave, SDIO function attach, SDIO slave controller, RV32 JIT inline fast memory
 
 Local patch set against [esp32sim](https://github.com/mikroverk/esp32sim)
 (MIT), carried here because decision D5 in `docs/core-speed-plan.md`
@@ -23,7 +23,8 @@ they are our delta (calls/loops/misc, FPU, PIE/MAC16, W^X,
 null-TLB, panic guard) reworked onto upstream's merged backend
 (`host.rs` + `emu-core` encoder, HOT=32 retained). See
 `docs/upstream-rebase-20261225.md`. Pristine `60e94fc` + patches
-0001–0024 applies clean and is byte-identical to the tested tree.
+0001–0025 applies clean and is byte-identical to the tested tree
+(0025 added 2026-12-25, see its bullet).
 
 The bridge (`tools/esp-emu-bridge`) builds against that checkout via
 path dependencies, so the patch state is always visible as a diff in
@@ -506,6 +507,27 @@ other than the bridge window (destination decode error event).
   `dsi_frame_default_refuses_implausible_geometry`; verified
   applying byte-for-byte onto the 0001–0023 stack tree.
 
+- `0025-rv32-jit-inline-fast-mem.patch` (5 files, +461/−16):
+  RV32 JIT inline TLB-probe loads/stores
+  (`docs/core-speed-jit-fastmem-report.md`). Profiling muse on the HP
+  (eu-stack sampling + exact helper counters) put loads/stores at
+  386M of 408M JIT helper calls, 377M of them plain L2MEM/PSRAM.
+  The x86-64 backend now probes the bus fast-memory TLB inline
+  (the Xtensa `TlbEntry` contract): a hit is the plain access itself
+  with version bump and other-hart reservation break
+  (`Bus::fast_store_watch`); a miss takes the existing helper, which
+  traps exactly and publishes the mapping (`Bus::note_plain_access`).
+  The P4 bus publishes fixed regions whole, one 64 KiB PSRAM/flash
+  MMU page clipped to backing, and the uncached alias; MMU writes,
+  resize and `invalidate_code` clear the table; SMP-stats mode and
+  buses without fast memory probe an all-empty table and keep the
+  helper path. HP bridge headless: muse unpaced 1.431× → 1.566×
+  cumulative 30 s (steady 1.486× → 1.634×), paced holds 1.000×,
+  AGC unpaced 12.886× → 16.911× at 20 s. New differential
+  `riscv-rv32/tests/jit_fast_mem.rs`; esp32p4 74/74, riscv-rv32 all,
+  bridge 59/3 ignored. Clippy and AArch64/wasm not verified (HP
+  toolchain / unchanged helper path).
+
 ## Verification (2026-12-15, audit mediums 12/13/14/16/17/19)
 
 - Fresh clone of pristine `09d6678` + amended 0001–0024 applies
@@ -542,3 +564,14 @@ other than the bridge window (destination decode error event).
 - Residuals: macOS x86-64 W^X compile-only, not runtime-verified;
   feature-absent (SSSE3/SSE4.1/FMA) paths gated, not run on such
   hardware; AArch64/macOS targets not compiled here.
+
+## Verification (2026-12-25, RV32 JIT inline fast memory)
+
+- Pristine `60e94fc` + 0001–0025 applies clean on the HP; the five
+  files 0025 touches are byte-identical to the tested tree.
+- Tests: riscv-rv32 all suites (incl. blocks_differential and the new
+  jit_fast_mem differential), esp32p4 lib 74/74, emu-core 4/4,
+  esp32c6 lib 74/74, bridge 59 passed/3 ignored.
+- Residuals: clippy not installed on the HP toolchain; AArch64/wasm
+  RV32 backends keep the helper path and were not compiled here;
+  GUI-mode ratio is display-pipeline-bound (see the report).
