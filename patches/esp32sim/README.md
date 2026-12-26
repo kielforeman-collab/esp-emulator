@@ -599,3 +599,18 @@ other than the bridge window (destination decode error event).
   1.679/1.700 s. New jit_csr_fpu differential (21x21 edge matrix,
   whole-block runs) exact vs interpreter. See
   `docs/core-speed-csr-fpu-report.md`.
+- `0028-rv32-jit-atomics.patch` (7 files, +438/-16): RV32 x86-64 JIT
+  native lr.w/sc.w and all nine amo*.w with exact reservation
+  semantics (bus word consumed either way, failing sc stores nothing
+  and does not trap, amo breaks the other hart's watch and leaves own
+  reservations alone; unaligned/ROM/version-edge take h_exec).
+  Bus::fast_reservation publishes the P4 own-hart slot (null elsewhere,
+  helper path kept); Cpu::reservation becomes an encoded u64;
+  interpreter atomic success notes plain access so atomic-only pages
+  publish TLB mappings. New jit_atomics differential 5/5 exact vs
+  interpreter; riscv-rv32 all suites, esp32p4 74/74, emu-core 6/1.
+  HP alternating A/B headless board-none: muse guest@30wall old
+  46.678/45.600 s, new 46.244/45.656 s; AGC guest@10wall old
+  101.006/99.117 s, new 98.789/101.033 s — flat within noise after
+  0027; next lever is tick/after_round. See
+  `docs/core-speed-atomics-report.md`.
