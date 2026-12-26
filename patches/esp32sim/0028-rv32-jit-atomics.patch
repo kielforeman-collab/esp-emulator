@@ -1,0 +1,596 @@
+diff --git a/emu-core/src/bus.rs b/emu-core/src/bus.rs
+index 6f592289..c5be6fc1 100644
+--- a/emu-core/src/bus.rs
++++ b/emu-core/src/bus.rs
+@@ -308,6 +308,15 @@ pub trait Bus {
+     /// the accessor path breaks the reservation. Only meaningful alongside a `Some`
+     /// `fast_mem`; the pointer follows its validity window.
+     fn fast_store_watch(&mut self) -> *mut u32 { std::ptr::null_mut() }
++    /// The running hart's own reservation word, in the same encoding as
++    /// `fast_store_watch` (`(addr & !3) | 2` held, `1` none), or null when generated
++    /// code must not do `lr.w`/`sc.w` itself: a generated `lr.w` stores the encoding
++    /// here exactly as `reserve` would, and a generated `sc.w` reads it and stores
++    /// `1` exactly as `reservation_held` would. Only meaningful alongside a `Some`
++    /// `fast_mem`; the pointer follows its validity window. A bus whose reservation
++    /// state is anything else (a larger set, an exact address) returns null and
++    /// atomics take the helper.
++    fn fast_reservation(&mut self) -> *mut u32 { std::ptr::null_mut() }
+     /// Copy guest memory at `addr` into `out` in one piece when the whole range is plain
+     /// memory with no device behind it. `false` changes nothing and means the caller must use
+     /// the per-access reads, which also report where a fault is. A fast path for vector loads.
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index b4f79582..22afa9fb 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -1368,6 +1368,7 @@ impl Bus for SocBus {
+     }
+     fn note_plain_access(&mut self, addr: u32) { self.fill_tlb(addr); }
+     fn fast_store_watch(&mut self) -> *mut u32 { &mut self.reservation[(self.cur_core & 1) ^ 1] }
++    fn fast_reservation(&mut self) -> *mut u32 { &mut self.reservation[self.cur_core & 1] }
+     fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+         if self.smp_stats { self.smp_access[self.cur_core & 1][if Self::is_periph(addr) { 2 } else { 0 }] += 1; }
+         if Self::is_periph(addr) { return Ok(self.periph_read(addr, 1) as u8); }
+diff --git a/riscv-rv32/src/exec.rs b/riscv-rv32/src/exec.rs
+index 810b472d..3ead9dc6 100644
+--- a/riscv-rv32/src/exec.rs
++++ b/riscv-rv32/src/exec.rs
+@@ -62,7 +62,7 @@ fn clic_take<B: Bus>(cpu: &mut Cpu, bus: &mut B, irq: u32, pc: u32) -> StepOutco
+     cpu.insn_count += 1; cpu.cycle_count += 1;
+     cpu.mepc = pc;
+     cpu.mtval = 0;
+-    cpu.reservation = None;
++    cpu.reservation = 0;
+     let mpie = if cpu.mstatus & mstatus::MIE != 0 { mstatus::MPIE } else { 0 };
+     cpu.mstatus = (cpu.mstatus & !(mstatus::MIE | mstatus::MPIE)) | mpie | mstatus::MPP;
+     cpu.mcause = mcause::INTERRUPT | cpu.mil << mcause::MPIL_SHIFT | id;
+@@ -227,12 +227,14 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
+         Fence | FenceI => {}
+ 
+         // RV32A. The core keeps its own reservation; the bus says whether another hart's store
+-        // has broken it (one hart: never).
+-        LrW => { let v = ld!(cpu, bus, read32, a, pc); cpu.reservation = Some(a); bus.reserve(a); cpu.set(i.rd, v); }
++        // has broken it (one hart: never). A successful access publishes its plain mapping
++        // (`note_plain_access`), so a following atomic can take the JIT's inline probe instead
++        // of this path forever on a page only atomics touch.
++        LrW => { let v = ld!(cpu, bus, read32, a, pc); bus.note_plain_access(a); cpu.reservation = (1u64 << 32) | a as u64; bus.reserve(a); cpu.set(i.rd, v); }
+         ScW => {
+             let held = bus.reservation_held(a);
+-            if cpu.reservation == Some(a) && held { st!(cpu, bus, write32, a, b, pc); cpu.set(i.rd, 0); } else { cpu.set(i.rd, 1); }
+-            cpu.reservation = None;
++            if cpu.reservation == (1u64 << 32) | a as u64 && held { st!(cpu, bus, write32, a, b, pc); bus.note_plain_access(a); cpu.set(i.rd, 0); } else { cpu.set(i.rd, 1); }
++            cpu.reservation = 0;
+         }
+         AmoSwapW | AmoAddW | AmoXorW | AmoAndW | AmoOrW | AmoMinW | AmoMaxW | AmoMinuW | AmoMaxuW => {
+             let old = ld!(cpu, bus, read32, a, pc);
+@@ -243,6 +245,7 @@ pub(crate) fn exec_insn_inline<B: Bus>(cpu: &mut Cpu, bus: &mut B, i: &Insn, pc:
+                 AmoMinuW => old.min(b), _ => old.max(b),
+             };
+             st!(cpu, bus, write32, a, new, pc);
++            bus.note_plain_access(a);
+             cpu.set(i.rd, old);
+         }
+ 
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 7b78c4ff..44a5466e 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -21,7 +21,9 @@
+ //!   interpreter's bus access, trap exactly, and let the bus publish the mapping
+ //!   (`Bus::note_plain_access`) for the next probe. On x86-64, simple CSR writes
+ //!   (the `mintthresh` lock/unlock pair dominates muse) and the common F instructions
+-//!   are host code too, each guarding the exact cases it cannot reproduce (FS = Off,
++//!   are host code too, as are the word atomics (`lr.w`/`sc.w`/`amo*.w` on a
++//!   TLB hit, the bus's reservation word included), each guarding the exact cases
++//!   it cannot reproduce (FS = Off,
+ //!   NaN/inf/subnormal operands, a non-RNE rounding mode, a special result) into
+ //!   `h_exec` before committing any state, so the helper re-executes those exactly.
+ //!   Everything else calls `h_exec`
+@@ -96,6 +98,8 @@ pub struct Ctx {
+     pub tlb: *const TlbEntry,
+     /// the reservation word a generated store must clear (`Bus::fast_store_watch`)
+     pub watch: *mut u32,
++    /// the running hart's own reservation word (`Bus::fast_reservation`), or null
++    pub resv: *mut u32,
+     pub trap: Option<Trap>,
+ }
+ 
+@@ -105,7 +109,7 @@ static EMPTY_TLB: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
+ impl Ctx {
+     pub fn new<B: Bus>(bus: &mut B) -> Ctx {
+         let tlb = bus.fast_mem().map_or(EMPTY_TLB.as_ptr(), |f| f.tlb);
+-        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), trap: None }
++        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), resv: bus.fast_reservation(), trap: None }
+     }
+ }
+ 
+@@ -560,7 +564,7 @@ mod x64 {
+             let more = k + 1 < n;
+             if matches!(i.op, Op::Mulhsu | Op::OrcB) || (i.op == Op::Cpop && popcnt) {
+                 p.insns += 1; p.retired += 1; native(e, i, pc, next);
+-            } else if csr_write_candidate(i) || fpu_candidate(i, sse41) {
++            } else if csr_write_candidate(i) || fpu_candidate(i, sse41) || atomic_candidate(i) {
+                 // Host code with an exactness guard: a guard failure jumps to `slow`
+                 // before any guest state is committed, and `h_exec` re-executes the
+                 // instruction. Counters follow the load/store pattern: this
+@@ -568,14 +572,14 @@ mod x64 {
+                 // on the native path and by the helper on the slow path.
+                 p.insns += 1;
+                 let slow = e.label(); let done = e.label(); let after = e.label();
+-                if csr_write_candidate(i) { csr_write_native(e, i, next, slow); } else { fpu_native(e, i, slow); }
++                if csr_write_candidate(i) { csr_write_native(e, i, next, slow); } else if atomic_candidate(i) { atomic_native(e, i, slow); } else { fpu_native(e, i, slow); }
+                 add_counter(e, offset_of!(Cpu, retired_count), 1);
+                 e.jmp(done);
+                 e.bind(slow);
+-                exec_fallback(e, table, k, pc, &p, exits, (more && i.op == Op::Fsw).then_some(b));
++                exec_fallback(e, table, k, pc, &p, exits, (more && may_write(i.op)).then_some(b));
+                 e.jmp(after);
+                 e.bind(done);
+-                if more && i.op == Op::Fsw {
++                if more && may_write(i.op) {
+                     let stale = e.label();
+                     check_versions(e, b, stale);
+                     exits.push(Exit { at: stale, k: k32, pc, pend: p, set_pc: Some(next), status: Some(LEAVE) });
+@@ -757,6 +761,138 @@ mod x64 {
+         }
+     }
+ 
++    /// The word atomics, compiled natively on x86-64 on a TLB hit. Guards (all
++    /// before any state is committed, else `h_exec` re-executes exactly): the
++    /// address is word-aligned (the interpreter's accessors accept unaligned
++    /// atomics on plain memory, with the unaligned address as the reservation),
++    /// `lr.w`/`sc.w` have the bus's own reservation word published, and a store
++    /// (`sc.w` succeeding, `amo*.w`) is writable and clear of the version-page
++    /// edges, as a plain store. Reservation semantics mirror `exec` exactly:
++    /// `lr.w` sets the core reservation (encoded in `Cpu::reservation`) and the
++    /// bus word; `sc.w` consumes the bus word either way, succeeds only when
++    /// both reservations name this address, and clears the core reservation
++    /// either way (a failing `sc.w` stores nothing: no version bump, no break
++    /// of the other hart's reservation); `amo*.w` breaks the other hart's
++    /// reservation and bumps the version, and leaves both of this hart's
++    /// reservations alone. Single dispatch, so the read-modify-write needs no
++    /// host atomic: no other hart runs inside it.
++    fn atomic_candidate(i: &Insn) -> bool {
++        use Op::*;
++        matches!(i.op, LrW | ScW | AmoSwapW | AmoAddW | AmoXorW | AmoAndW | AmoOrW
++            | AmoMinW | AmoMaxW | AmoMinuW | AmoMaxuW)
++    }
++    /// Break the other hart's reservation of the word at ecx, as a plain store.
++    fn break_watch(e: &mut E) {
++        e.b(&[0x48, 0x8b, 0x54, 0x24, WATCH]);              // mov rdx, [rsp+WATCH]
++        e.b(&[0x48, 0x85, 0xd2]);                           // test rdx, rdx
++        let watched = e.label(); e.jcc(CC_NE, watched);
++        let done = e.label(); e.jmp(done);
++        e.bind(watched);
++        e.b(&[0x89, 0xc8, 0x83, 0xe0, 0xfc, 0x83, 0xc8, 2]); // eax = (va & !3) | 2
++        e.b(&[0x39, 0x02]);                                 // cmp [rdx], eax
++        e.jcc(CC_NE, done);
++        e.b(&[0xc7, 0x02]); e.i32(1);                       // mov dword [rdx], 1
++        e.bind(done);
++    }
++    /// Store edx at the probed word (ecx = va, r10/r11 from `probe`) and bump
++    /// its code version, as a plain store.
++    fn store_word_edx(e: &mut E) {
++        e.b(&[0x89, 0xc8]); e.b(&[0x41, 0x2b, 0x02]);       // mov eax, ecx; sub eax, [r10]
++        e.b(&[0x41, 0x89, 0x14, 0x03]);                     // mov [r11+rax], edx
++        e.b(&[0xc1, 0xe8, 8]);                              // shr eax, 8
++        e.b(&[0x41, 0x03, 0x42, offset_of!(TlbEntry, vbase) as u8]); // add eax, [r10+vbase]
++        e.b(&[0x48, 0x8b, 0x54, 0x24, PV]);                 // mov rdx, [rsp+PV]
++        e.b(&[0xff, 0x04, 0x82]);                           // inc dword [rdx+rax*4]
++    }
++    fn atomic_native(e: &mut E, i: &Insn, slow: Label) {
++        use Op::*;
++        ld_ecx(e, i.rs1);                                   // ecx = va
++        if i.op != LrW {
++            if i.rs2 == 0 { e.b(&[0x45, 0x31, 0xc0]); } else { e.b(&[0x44, 0x8b, 0x83]); e.i32(xo(i.rs2)); } // r8d = value
++        }
++        e.b(&[0xf6, 0xc1, 3]);                              // test cl, 3
++        e.jcc(CC_NE, slow);
++        if matches!(i.op, LrW | ScW) {
++            e.b(&[0x49, 0x8b, 0x56, offset_of!(Ctx, resv) as u8]); // mov rdx, [r14+resv]
++            e.b(&[0x48, 0x85, 0xd2]);                       // test rdx, rdx
++            e.jcc(CC_E, slow);
++        }
++        if i.op != LrW {
++            // version-page edge first: it clobbers eax, probe's offset
++            e.b(&[0x89, 0xc8, 0x25]); e.i32(0xff);
++            e.b(&[0x83, 0xe8, 3]);
++            e.b(&[0x3d]); e.i32(256 - 3 - 4);
++            e.jcc(0x7, slow);                               // ja: version-page edge
++        }
++        probe(e, 4, slow);
++        if i.op != LrW {
++            e.b(&[0x66, 0x41, 0x83, 0x7a, offset_of!(TlbEntry, writable) as u8, 0]);
++            e.jcc(CC_E, slow);
++        }
++        let resv = offset_of!(Cpu, reservation) as u32;
++        match i.op {
++            LrW => {
++                e.b(&[0x41, 0x8b, 0x04, 0x03]);             // mov eax, [r11+rax]
++                st_eax(e, i.rd);
++                e.b(&[0x89, 0x8b]); e.i32(resv);            // mov [rbx+reservation], ecx
++                e.b(&[0xc7, 0x83]); e.i32(resv + 4); e.i32(1); // high word: held
++                e.b(&[0x49, 0x8b, 0x56, offset_of!(Ctx, resv) as u8]);
++                e.b(&[0x89, 0xc8, 0x83, 0xc8, 2]);         // eax = va | 2 (aligned)
++                e.b(&[0x89, 0x02]);                         // mov [rdx], eax
++            }
++            ScW => {
++                // consume the bus word: r9d = it named this address
++                e.b(&[0x45, 0x31, 0xc9]);                   // xor r9d, r9d
++                e.b(&[0x49, 0x8b, 0x56, offset_of!(Ctx, resv) as u8]);
++                e.b(&[0x8b, 0x02]);                         // mov eax, [rdx]
++                e.b(&[0xc7, 0x02]); e.i32(1);               // mov dword [rdx], 1
++                e.b(&[0x89, 0xca, 0x83, 0xca, 2]);         // edx = va | 2
++                e.b(&[0x39, 0xd0]);                         // cmp eax, edx
++                e.b(&[0x41, 0x0f, 0x94, 0xc1]);             // sete r9b
++                // and the core reservation must name it too
++                e.b(&[0x39, 0x8b]); e.i32(resv);            // cmp [rbx+reservation], ecx
++                let fail = e.label(); e.jcc(CC_NE, fail);
++                e.b(&[0x83, 0xbb]); e.i32(resv + 4); e.b(&[1]); // cmp dword [rbx+reservation+4], 1
++                e.jcc(CC_NE, fail);
++                e.b(&[0x45, 0x85, 0xc9]);                   // test r9d, r9d
++                e.jcc(CC_E, fail);
++                e.b(&[0x48, 0xc7, 0x83]); e.i32(resv); e.i32(0); // clear core reservation
++                break_watch(e);
++                e.b(&[0x44, 0x89, 0xc2]);                   // mov edx, r8d
++                store_word_edx(e);
++                e.b(&[0x31, 0xc0]);                         // xor eax, eax (success)
++                st_eax(e, i.rd);
++                let done = e.label(); e.jmp(done);
++                e.bind(fail);
++                e.b(&[0x48, 0xc7, 0x83]); e.i32(resv); e.i32(0); // clear either way
++                e.b(&[0xb8]); e.i32(1);                     // mov eax, 1 (failure)
++                st_eax(e, i.rd);
++                e.bind(done);
++            }
++            _ => {
++                e.b(&[0x41, 0x8b, 0x04, 0x03]);             // mov eax, [r11+rax] (old)
++                e.b(&[0x41, 0x89, 0xc1]);                   // mov r9d, eax
++                break_watch(e);                             // clobbers eax/rdx
++                e.b(&[0x44, 0x89, 0xc8]);                   // mov eax, r9d
++                e.b(&[0x89, 0xc2]);                         // mov edx, eax
++                match i.op {
++                    AmoSwapW => { e.b(&[0x44, 0x89, 0xc2]); }          // mov edx, r8d
++                    AmoAddW => { e.b(&[0x44, 0x01, 0xc2]); }           // add edx, r8d
++                    AmoXorW => { e.b(&[0x44, 0x31, 0xc2]); }
++                    AmoAndW => { e.b(&[0x44, 0x21, 0xc2]); }
++                    AmoOrW => { e.b(&[0x44, 0x09, 0xc2]); }
++                    AmoMinW => { e.b(&[0x44, 0x39, 0xc0, 0x41, 0x0f, 0x4f, 0xd0]); } // cmp eax, r8d; cmovg edx, r8d
++                    AmoMaxW => { e.b(&[0x44, 0x39, 0xc0, 0x41, 0x0f, 0x4c, 0xd0]); } // cmovl
++                    AmoMinuW => { e.b(&[0x44, 0x39, 0xc0, 0x41, 0x0f, 0x47, 0xd0]); } // cmova
++                    _ => { e.b(&[0x44, 0x39, 0xc0, 0x41, 0x0f, 0x42, 0xd0]); }        // AmoMaxuW cmovb
++                }
++                store_word_edx(e);
++                e.b(&[0x44, 0x89, 0xc8]);                   // mov eax, r9d (old)
++                st_eax(e, i.rd);
++            }
++        }
++    }
++
+     /// A CSR write this backend answers from `Cpu` fields alone, mirroring
+     /// `Cpu::read_csr`/`write_csr` for exactly these numbers: plain fields
+     /// (mie/mtvec/mscratch/mtval, mepc masked), `mintthresh` (the CLIC lock
+diff --git a/riscv-rv32/src/state.rs b/riscv-rv32/src/state.rs
+index 2f7d7d58..cae6d67f 100644
+--- a/riscv-rv32/src/state.rs
++++ b/riscv-rv32/src/state.rs
+@@ -166,8 +166,10 @@ pub struct Cpu {
+     /// CLINT mode (mtvec mode 0/1) on a CLIC core: the level each open trap interrupted, restored by its `mret`. Hidden
+     /// state, because mcause there reads as written and has no MPIL field software would preserve.
+     pub clint_levels: Vec<u32>,
+-    /// the address an `lr.w` reserved, until the next `sc.w`
+-    pub reservation: Option<u32>,
++    /// the address an `lr.w` reserved, until the next `sc.w`, encoded for generated
++    /// code: 0 for none, `(1 << 32) | addr` for a reservation (the address itself,
++    /// unaligned included, as the interpreter keeps it)
++    pub reservation: u64,
+     /// pcs the machine intercepts (stubs, probes), as a bloom over `emu_core::pc_bit`: `run` stops there
+     pub boundary_bloom: u64,
+     /// CSRs we do not model: read back what was written, like the SoC's unknown registers
+@@ -201,7 +203,7 @@ impl Cpu {
+             mstatus: 0x1800,          // MPP = machine
+             mtvec: 0, mepc: 0, mcause: 0, mtval: 0, mie: 0, mscratch: 0,
+             insn_count: 0, retired_count: 0, cycle_count: 0, cycle_base: 0, instret_base: 0, waiting: false, irq: None, misa: MISA_RV32IMC, isa_ext: 0,
+-            has_ext_ill: false, f: [0; 32], fcsr: 0, ext_ill: 0, ext_ill_all_fp: false, user_counters: false, clic: false, clic_std: false, mintthresh: 0, mtvt: 0, hartid: 0, mil: 0, clint_levels: Vec::new(), reservation: None, boundary_bloom: 0, csr_other: HashMap::new(),
++            has_ext_ill: false, f: [0; 32], fcsr: 0, ext_ill: 0, ext_ill_all_fp: false, user_counters: false, clic: false, clic_std: false, mintthresh: 0, mtvt: 0, hartid: 0, mil: 0, clint_levels: Vec::new(), reservation: 0, boundary_bloom: 0, csr_other: HashMap::new(),
+             q: [0; 8], pie_sar: 0, pie_sar_byte: 0, pie_cfg: 0, pie_state: 0,
+             hwlp_start: [0; 2], hwlp_end: [0; 2], hwlp_count: [0; 2], hwlp_state: 0, blocks: crate::block::Blocks::default(),
+         }
+@@ -397,7 +399,7 @@ impl Cpu {
+     pub fn trap(&mut self, cause: u32, tval: u32, epc: u32) {
+         // An SC after the handler returns must not succeed over the handler's own stores; the
+         // P4's IDF vectors issue no SC to break the reservation, so the trap does.
+-        if self.clic { self.reservation = None; }
++        if self.clic { self.reservation = 0; }
+         self.mepc = epc;
+         // Every trap pushes, so each `mret` (exception or interrupt) pops its own. Capped: a handler that never returns
+         // must not grow it without bound.
+diff --git a/riscv-rv32/tests/jit_atomics.rs b/riscv-rv32/tests/jit_atomics.rs
+new file mode 100644
+index 00000000..b6ae4f83
+--- /dev/null
++++ b/riscv-rv32/tests/jit_atomics.rs
+@@ -0,0 +1,271 @@
++//! RV32 JIT native word atomics against the interpreter: lr.w/sc.w reservation
++//! semantics (core + bus words, consumed either way, failing sc.w stores
++//! nothing), every amo*.w, aliasing rd/rs1/rs2, unaligned and ROM/device
++//! addresses taking the helper, and the other hart's watch word. Every case
++//! must leave bit-identical state to stepping.
++use emu_core::bus::{tlb_index, FastMem, TlbEntry, TLB_ENTRIES};
++use emu_core::{Bus, Core, Fault};
++use riscv_rv32::Cpu;
++
++const RAM: u32 = 0x4038_0000;
++const RAM_SIZE: usize = 0x1_0000;
++const ROM: u32 = 0x4000_0000;
++const CODE: u32 = RAM + 0x1000;
++const DATA: u32 = RAM + 0x8000;
++
++#[derive(Clone)]
++struct FastBus {
++    ram: Vec<u8>, rom: Vec<u8>, ver: Vec<u32>, tlb: Vec<TlbEntry>, watch: u32, reservation: u32,
++}
++impl FastBus {
++    fn new() -> Self {
++        FastBus { ram: vec![0; RAM_SIZE], rom: vec![0x5a; 0x1000], ver: vec![0; RAM_SIZE >> 8],
++                  tlb: vec![TlbEntry::EMPTY; TLB_ENTRIES], watch: 1, reservation: 1 }
++    }
++    fn off(a: u32, n: usize) -> Option<usize> {
++        let o = a.wrapping_sub(RAM) as usize;
++        (o.checked_add(n)? <= RAM_SIZE).then_some(o)
++    }
++    fn bump(&mut self, o: usize, n: usize) {
++        let first = o.saturating_sub(3) >> 8;
++        for v in &mut self.ver[first..=((o + n - 1) >> 8)] { *v = v.wrapping_add(1); }
++    }
++}
++impl Bus for FastBus {
++    fn note_code_page(&mut self, _vidx: u32) {}
++    fn read8(&mut self, a: u32) -> Result<u8, Fault> { self.read32(a).map(|v| v as u8) }
++    fn read16(&mut self, a: u32) -> Result<u16, Fault> { self.read32(a).map(|v| v as u16) }
++    fn read32(&mut self, a: u32) -> Result<u32, Fault> {
++        if let Some(o) = Self::off(a, 4) { return Ok(u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap())); }
++        if (ROM..ROM + 0xffc).contains(&a) { let o = (a - ROM) as usize; return Ok(u32::from_le_bytes(self.rom[o..o + 4].try_into().unwrap())); }
++        Err(Fault::Unmapped)
++    }
++    fn write8(&mut self, a: u32, v: u8) -> Result<(), Fault> { self.write32(a, v as u32) }
++    fn write16(&mut self, a: u32, v: u16) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 2).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 2].copy_from_slice(&v.to_le_bytes()); self.bump(o, 2); Ok(())
++    }
++    fn write32(&mut self, a: u32, v: u32) -> Result<(), Fault> {
++        if self.watch == (a & !3) | 2 { self.watch = 1; }
++        let o = Self::off(a, 4).ok_or(Fault::Prohibited)?;
++        self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes()); self.bump(o, 4); Ok(())
++    }
++    fn fetch(&mut self, pc: u32) -> Result<[u8; 4], Fault> {
++        let o = Self::off(pc, 2).ok_or(Fault::Unmapped)?;
++        let mut b = [0; 4];
++        for (i, x) in b.iter_mut().enumerate() { if o + i < RAM_SIZE { *x = self.ram[o + i]; } }
++        Ok(b)
++    }
++    fn fetch_ahead(&mut self, pc: u32) -> Option<[u8; 4]> { self.fetch(pc).ok() }
++    fn page_versions(&self) -> &[u32] { &self.ver }
++    fn code_page(&mut self, pc: u32) -> u32 { match Self::off(pc, 1) { Some(o) => (o >> 8) as u32, None => u32::MAX } }
++    fn reserve(&mut self, addr: u32) { self.reservation = (addr & !3) | 2; }
++    fn reservation_held(&mut self, addr: u32) -> bool {
++        std::mem::replace(&mut self.reservation, 1) == (addr & !3) | 2
++    }
++    fn fast_mem(&mut self) -> Option<FastMem> { Some(FastMem { tlb: self.tlb.as_ptr(), page_ver: self.ver.as_mut_ptr() }) }
++    fn note_plain_access(&mut self, addr: u32) {
++        let e = if Self::off(addr, 1).is_some() {
++            TlbEntry { lo: RAM, hi: RAM + RAM_SIZE as u32, base: self.ram.as_mut_ptr(),
++                       vbase: 0, writable: 1, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else if (ROM..ROM + 0x1000).contains(&addr) {
++            TlbEntry { lo: ROM, hi: ROM + 0x1000, base: self.rom.as_mut_ptr(),
++                       vbase: 0, writable: 0, code: 1, off: 0, src: 0,
++                       #[cfg(target_arch = "wasm32")] span: 0 }
++        } else { return };
++        self.tlb[tlb_index(addr)] = e.with_span();
++    }
++    fn fast_store_watch(&mut self) -> *mut u32 { &mut self.watch }
++    fn fast_reservation(&mut self) -> *mut u32 { &mut self.reservation }
++}
++
++fn lui(rd: u32, imm20: u32) -> u32 { (imm20 << 12) | (rd << 7) | 0x37 }
++fn addi(rd: u32, rs1: u32, imm: i32) -> u32 { ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (rd << 7) | 0x13 }
++fn lw(rd: u32, rs1: u32, imm: i32) -> u32 { ((imm as u32 & 0xfff) << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x03 }
++fn sw(rs2: u32, rs1: u32, imm: i32) -> u32 {
++    let i = imm as u32 & 0xfff;
++    ((i >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | ((i & 0x1f) << 7) | 0x23
++}
++/// funct5: 2 lr, 3 sc, 1 swap, 0 add, 4 xor, 12 and, 8 or, 16 min, 20 max, 24 minu, 28 maxu
++fn atomic(f5: u32, rd: u32, rs1: u32, rs2: u32) -> u32 {
++    (f5 << 27) | (rs2 << 20) | (rs1 << 15) | (2 << 12) | (rd << 7) | 0x2f
++}
++const EBREAK: u32 = 0x0010_0073;
++
++fn check(name: &str, prog: &[u32], setup: impl Fn(&mut Cpu, &mut FastBus)) {
++    let run = |jit: bool| {
++        let mut bus = FastBus::new();
++        for (k, w) in prog.iter().enumerate() { bus.write32(CODE + 4 * k as u32, *w).unwrap(); }
++        let mut cpu = Cpu::new_esp32p4();
++        cpu.pc = CODE;
++        cpu.mtvec = CODE + 0x800;
++        cpu.x[11] = DATA; // a1
++        setup(&mut cpu, &mut bus);
++        cpu.blocks.set_jit_hot(0);
++        if !jit { cpu.set_jit(false); }
++        let mut trap = None;
++        for _ in 0..2000 {
++            let (_, t) = cpu.run(&mut bus, 1000);
++            if t.is_some() { trap = t; break; }
++        }
++        (cpu, bus, trap)
++    };
++    let (a, ba, ta) = run(true);
++    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
++    assert!(a.blocks.compiled() > 0, "{name}: no block compiled, native path unproven");
++    let (b, bb, tb) = run(false);
++    assert_eq!(ta, tb, "{name}: trap");
++    assert_eq!((a.pc, a.x, a.reservation, a.insn_count, a.retired_count, a.mcause, a.mtval, a.mepc),
++               (b.pc, b.x, b.reservation, b.insn_count, b.retired_count, b.mcause, b.mtval, b.mepc), "{name}");
++    assert_eq!(ba.ram, bb.ram, "{name}: ram");
++    assert_eq!(ba.ver, bb.ver, "{name}: versions");
++    assert_eq!((ba.watch, ba.reservation), (bb.watch, bb.reservation), "{name}: watch/reservation");
++}
++
++#[test]
++fn lr_sc_match_interpreter() {
++    // prime the TLB with a plain load, then lr/sc success, sc without lr,
++    // lr then sc to a different word, double sc, rd/rs1/rs2 aliasing
++    let prog = [
++        lw(5, 11, 0),                       // lw t0, 0(a1) (publishes TLB)
++        atomic(2, 6, 11, 0),                // lr.w t1, (a1)
++        addi(7, 0, 0x55),                   // t2 = 0x55
++        atomic(3, 8, 11, 7),                // sc.w t3, t2, (a1) -> 0
++        atomic(3, 9, 11, 7),                // sc.w t4, t2, (a1) -> 1 (consumed)
++        atomic(2, 6, 11, 0),                // lr.w t1, (a1)
++        addi(12, 11, 4),                    // a2 = DATA+4
++        atomic(3, 10, 12, 7),               // sc.w a0, t2, (a2) -> 1 (wrong word)
++        atomic(2, 11, 11, 0),               // lr.w a1, (a1) rd == rs1
++        lui(11, DATA >> 12),                // a1 = DATA again
++        atomic(3, 7, 11, 7),                // sc.w t2, t2, (a1) rd == rs2 -> 0, t2 = 0
++        atomic(2, 0, 11, 0),                // lr.w x0, (a1)
++        addi(7, 0, 0x66),
++        atomic(3, 0, 11, 7),                // sc.w x0, t2, (a1)
++        EBREAK,
++    ];
++    check("lr/sc", &prog, |_, bus| { bus.write32(DATA, 0x1111_2222).unwrap(); bus.write32(DATA + 4, 0x3333_4444).unwrap(); });
++}
++
++#[test]
++fn sc_broken_reservation_matches_interpreter() {
++    // bus word cleared (other hart stored), core word stale, and vice versa
++    let prog = [
++        lw(5, 11, 0),
++        atomic(2, 6, 11, 0),                // lr.w t1, (a1)
++        sw(0, 11, 0x40),                    // plain store elsewhere
++        addi(7, 0, 0x77),
++        atomic(3, 8, 11, 7),                // sc.w t3, t2, (a1)
++        EBREAK,
++    ];
++    check("sc held", &prog, |_, bus| { bus.write32(DATA, 9).unwrap(); });
++    // reservation pre-broken in setup is overwritten by lr; instead preset a
++    // watch on DATA (other hart) and check sc/amo break it, failing sc does not
++    let prog2 = [
++        lw(5, 11, 0),
++        addi(7, 0, 0x77),
++        atomic(3, 8, 11, 7),                // sc.w without lr -> 1, watch kept
++        atomic(0, 9, 11, 7),                // amoadd.w t4, t2, (a1) breaks watch
++        EBREAK,
++    ];
++    check("watch", &prog2, |_, bus| { bus.write32(DATA, 9).unwrap(); bus.watch = DATA | 2; });
++}
++
++#[test]
++fn amo_all_match_interpreter() {
++    // every amo over edge pairs; a1 walks DATA, DATA+4, ... via addi
++    let mut prog = vec![lw(5, 11, 0)];
++    for f5 in [1u32, 0, 4, 12, 8, 16, 20, 24, 28] {
++        prog.push(atomic(f5, 6, 11, 7));    // amo t1, t2, (a1)
++        prog.push(addi(11, 11, 4));
++    }
++    prog.push(EBREAK);
++    for (old, val) in [(0i32, 0i32), (5, 3), (-5, 3), (5, -3), (-5, -3), (i32::MAX, 1), (i32::MIN, -1), (-1, 1)] {
++        check(&format!("amo {old} {val}"), &prog, |cpu, bus| {
++            cpu.x[7] = val as u32;
++            for k in 0..9 { bus.write32(DATA + 4 * k, old as u32).unwrap(); }
++        });
++    }
++    // rd == rs1 and rd == rs2 aliasing
++    let prog = [
++        lw(5, 11, 0), addi(7, 0, 10),
++        atomic(0, 11, 11, 7),               // amoadd.w a1, t2, (a1)
++        lui(11, DATA >> 12),
++        atomic(0, 7, 11, 7),                // amoadd.w t2, t2, (a1)
++        atomic(1, 0, 11, 7),                // amoswap.w x0, t2, (a1)
++        EBREAK,
++    ];
++    check("amo alias", &prog, |_, bus| { bus.write32(DATA, 100).unwrap(); });
++}
++
++#[test]
++fn atomic_slow_paths_match_interpreter() {
++    // unaligned (helper; interpreter accepts on plain memory), ROM lr/sc/amo
++    // (sc fails without trapping when no reservation; amo traps on write),
++    // unmapped lr (trap, reservation kept), version-page-edge amo (helper)
++    let prog = [
++        lw(5, 11, 0),
++        addi(12, 11, 2),                    // a2 = DATA+2 unaligned
++        atomic(2, 6, 12, 0),                // lr.w t1, (a2)
++        addi(7, 0, 0x42),
++        atomic(3, 8, 12, 7),                // sc.w t3, t2, (a2)
++        atomic(0, 9, 12, 7),                // amoadd.w t4, t2, (a2)
++        lui(13, ROM >> 12),                 // a3 = ROM
++        lw(5, 13, 0),                       // publish ROM entry
++        atomic(2, 6, 13, 0),                // lr.w t1, (a3) ROM
++        atomic(3, 8, 13, 7),                // sc.w t3, t2, (a3): held, write traps
++        EBREAK,
++    ];
++    check("unaligned+rom sc trap", &prog, |_, bus| { bus.write32(DATA, 0x0102_0304).unwrap(); });
++
++    let prog = [
++        lui(13, ROM >> 12), lw(5, 13, 0),
++        addi(7, 0, 1),
++        atomic(3, 8, 13, 7),                // sc.w no reservation -> 1, no trap
++        atomic(0, 9, 13, 7),                // amoadd.w ROM -> store trap
++        EBREAK,
++    ];
++    check("rom sc fail + amo trap", &prog, |_, _| {});
++
++    let prog = [
++        lw(5, 11, 0),
++        atomic(2, 6, 11, 0),                // lr.w t1, (a1)
++        lui(13, 0x50000),                   // a3 = unmapped
++        atomic(2, 6, 13, 0),                // lr.w t1, (a3) traps, reservation kept
++        EBREAK,
++    ];
++    check("unmapped lr trap", &prog, |_, bus| { bus.write32(DATA, 7).unwrap(); });
++
++    let prog = [
++        lw(5, 11, 0),
++        addi(12, 11, 0xfc),                 // a2 = DATA+252 (version edge)
++        addi(7, 0, 3),
++        atomic(0, 6, 12, 7),                // amoadd.w t1, t2, (a2)
++        atomic(2, 6, 12, 0),                // lr.w t1, (a2)
++        atomic(3, 8, 12, 7),                // sc.w t3, t2, (a2)
++        EBREAK,
++    ];
++    check("version edge", &prog, |_, bus| { bus.write32(DATA + 0xfc, 40).unwrap(); });
++}
++
++#[test]
++fn atomic_loop_compiles_and_matches() {
++    // lock acquire/release loop shape, many iterations: native path exercised
++    let prog = [
++        lui(11, DATA >> 12),                // a1 = DATA
++        addi(5, 0, 200),                    // t0 = 200
++        // loop:
++        atomic(2, 6, 11, 0),                // lr.w t1, (a1)
++        addi(6, 6, 1),                      // t1 += 1
++        atomic(3, 7, 11, 6),                // sc.w t2, t1, (a1)
++        atomic(0, 8, 11, 0),                // amoadd.w t3, x0, (a1)
++        addi(5, 5, -1),
++        // bne t0, x0, loop (-20)
++        ((-20i32 as u32 & 0x1000) << 19) | (((-20i32 as u32 >> 5) & 0x3f) << 25)
++            | (5 << 15) | (1 << 12) | (((-20i32 as u32 >> 1) & 0xf) << 8)
++            | (((-20i32 as u32 >> 11) & 1) << 7) | 0x63,
++        EBREAK,
++    ];
++    check("atomic loop", &prog, |_, bus| { bus.write32(DATA, 0).unwrap(); });
++}
+diff --git a/riscv-rv32/tests/result_only.rs b/riscv-rv32/tests/result_only.rs
+index 93957fa1..c7fc49f7 100644
+--- a/riscv-rv32/tests/result_only.rs
++++ b/riscv-rv32/tests/result_only.rs
+@@ -16,7 +16,7 @@ fn setup(word: u32, mode: u32) -> (Cpu, FlatRam) {
+     cpu.mstatus = if mode & 1 != 0 || mode >= 7 { 0x1808 } else { 0x1800 };
+     cpu.waiting = mode == 2 || mode == 3;
+     cpu.irq = if mode >= 7 { Some((5 << 8) | 3) } else { (mode == 3 || mode == 4 || mode == 5).then_some(3) };
+-    cpu.reservation = Some(BASE + 32);
++    cpu.reservation = (1u64 << 32) | (BASE + 32) as u64;
+     cpu.insn_count = 100;
+     cpu.retired_count = 80;
+     cpu.cycle_count = 120;
