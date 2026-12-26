@@ -80,6 +80,7 @@ mod input;
 mod library;
 mod rgb;
 mod settings;
+mod surface;
 
 use crate::app::{clk_tck, proc_cpu_ticks, screenshot, send_query, App};
 use crate::chrome::{discover_boards, discover_firmware, Chrome, ConsoleLog};
@@ -90,13 +91,13 @@ use crate::emu::{spawn_emu, EmuConfig, EmuProc};
 use crate::frame::SharedFrame;
 use crate::rgb::{chip_for_board, parse_board, BoardDisplay, DisplayKind, RgbPoller};
 use crate::settings::BindingAction;
-use pixels::{Pixels, SurfaceTexture};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use surface::{Pixels, SurfaceTexture};
 use winit::dpi::LogicalSize;
 use winit::event_loop::EventLoop;
 use winit::window::Window;
@@ -478,7 +479,7 @@ fn main() {
     ) {
         Ok(p) => p,
         Err(e) => {
-            log_error!("gui: pixels surface: {e}");
+            log_error!("gui: guest surface: {e}");
             stop.store(true, Ordering::SeqCst);
             let _ = emu.lock().map(|mut p| {
                 if let Some(c) = p.child.as_mut() {
@@ -553,6 +554,8 @@ fn main() {
     let user_events = Arc::new(AtomicU64::new(0));
     let redraws = Arc::new(AtomicU64::new(0));
     let chrome_passes = Arc::new(AtomicU64::new(0));
+    let upload_bytes = Arc::new(AtomicU64::new(0));
+    let upload_bands = Arc::new(AtomicU64::new(0));
     let start_cpu_ticks = proc_cpu_ticks();
     let rgb_part = board_display.part_name.clone();
 
@@ -609,6 +612,8 @@ fn main() {
         user_events: user_events.clone(),
         redraws: redraws.clone(),
         chrome_passes: chrome_passes.clone(),
+        upload_bytes: upload_bytes.clone(),
+        upload_bands: upload_bands.clone(),
         last_presented_gen: u64::MAX,
         last_title_update: Instant::now(),
         // Poll at once on the first AboutToWait.
@@ -721,6 +726,14 @@ fn main() {
         "gui:   rows_events: {rows} format_events: {} command_events: {} dsi payload bytes: {bytes}",
         stats.format_events.load(Ordering::Relaxed),
         stats.command_events.load(Ordering::Relaxed)
+    );
+    log_info!(
+        "gui:   guest texture upload: {} bytes in {} bands ({:.1} KiB/present avg over {} presents)",
+        upload_bytes.load(Ordering::Relaxed),
+        upload_bands.load(Ordering::Relaxed),
+        upload_bytes.load(Ordering::Relaxed) as f64 / 1024.0
+            / presents.max(1) as f64,
+        presents
     );
     log_info!(
         "gui:   user_events: {} redraws_requested: {}",
