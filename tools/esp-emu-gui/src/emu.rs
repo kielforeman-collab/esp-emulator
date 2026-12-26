@@ -215,7 +215,9 @@ pub(crate) fn spawn_emu(
     if is_bridge {
         if !cfg.pacing {
             cmd.arg("--unpaced");
-        } else if (cfg.speed_limit - 1.0).abs() > f32::EPSILON {
+        } else {
+            // Always explicit: pacing-on at 1.0 used to pass no
+            // flag and fall into the bridge rt slow path.
             cmd.arg("--speed-limit").arg(format!("{}", cfg.speed_limit));
         }
     }

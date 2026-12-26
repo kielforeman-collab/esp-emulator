@@ -766,8 +766,8 @@ fn prepare<S: esp_soc::Soc>(
 }
 
 /// The run loop: chunked execution so control-tcp touch/reset and
-/// the part clock stay live between chunks. Real-time pacing is
-/// esp32sim's own (`rt.enabled`) unless `--unpaced`.
+/// the part clock stay live between chunks. Real-time pacing is the bridge
+/// speed limit in run_machine, not esp32sim rt pacing: rt mode
 /// Slice 2 part runtime state for the run loop: scheduled
 /// GPIO/analog/EN drives in part time (guest ns since the last
 /// chip reset, plus wall time while EN holds the guest — the
@@ -2289,7 +2289,9 @@ fn run_machine<S: esp_soc::Soc>(
     state: Arc<BridgeState>,
 ) -> Result<(), String> {
     use esp_soc::SocBus;
-    m.rt.enabled = !cfg.unpaced;
+    // Never rt pacing (see above): it turns off the fast paths.
+    m.rt.enabled = false;
+    let speed_limit = if cfg.unpaced { None } else { Some(cfg.speed_limit.unwrap_or(1.0)) };
     let t0 = Instant::now();
     // Speed limit (GUI B v2): guest seconds may not run more
     // than `limit`x wall seconds. Checked after each chunk;
@@ -2449,7 +2451,7 @@ fn run_machine<S: esp_soc::Soc>(
                 }
             }
         };
-        if let Some(limit) = cfg.speed_limit {
+        if let Some(limit) = speed_limit {
             let guest_elapsed = m.seconds() - guest_t0;
             let target_wall = guest_elapsed / limit;
             let wall = t0.elapsed().as_secs_f64();
