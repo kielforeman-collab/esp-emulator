@@ -1,0 +1,56 @@
+diff --git a/esp-soc/src/machine.rs b/esp-soc/src/machine.rs
+index 2f3c36a3..b70744e3 100644
+--- a/esp-soc/src/machine.rs
++++ b/esp-soc/src/machine.rs
+@@ -836,9 +836,7 @@ impl<S: Soc> Machine<S> {
+                     // consumes its last slot. Preserve the ordinary path's pre-tick return.
+                     let completed = if stop.is_some() { pos.saturating_sub(1) / self.quantum } else { pos / self.quantum };
+                     if busy == 0 { self.run_steps += pos - completed * self.quantum; }
+-                    for _ in 0..completed {
+-                        if let Some(s) = self.vq_close_round(&on, &mut n, busy) { return s; }
+-                    }
++                    if let Some(s) = self.vq_close_rounds(&on, &mut n, busy, completed) { return s; }
+                     if let Some(s) = stop {
+                         for (core, &enabled) in self.cores.iter_mut().zip(&on).take(busy) {
+                             if enabled { core.idle_advance(self.quantum as u32); }
+@@ -977,15 +975,33 @@ impl<S: Soc> Machine<S> {
+         k.max(1)
+     }
+ 
+-    /// EX133/EX144: close one quantum that the busy core ran alone, as the scheduling loop does.
+-    fn vq_close_round(&mut self, on: &[bool], n: &mut u64, busy: usize) -> Option<Stop> {
+-        for (i, (core, &enabled)) in self.cores.iter_mut().zip(on).enumerate() { if enabled && i != busy { core.idle_advance(self.quantum as u32); } }
+-        *n += self.quantum;
+-        self.run_steps += self.quantum;
+-        self.after_round(self.quantum);
++    /// EX133/EX144: close the quanta the busy core ran alone, in one fold as
++    /// EX177 closes a round batch. `vq_quanta` bounded the run so no device
++    /// flush, script event, page push or limit falls due inside it, and
++    /// virtual quanta run without observers or real-time pacing, so the
++    /// intermediate round boundaries had no work: `bus.tick` only
++    /// accumulates until its deadline, and the folded call flushes the same
++    /// cycles at the same boundary. Closing them one at a time paid the
++    /// full after-round path (tick, script/web/rt checks) per 64 cycles.
++    fn vq_close_rounds(&mut self, on: &[bool], n: &mut u64, busy: usize, completed: u64) -> Option<Stop> {
++        if completed == 0 { return None; }
++        let cycles = completed * self.quantum;
++        for (i, (core, &enabled)) in self.cores.iter_mut().zip(on).enumerate() {
++            if enabled && i != busy {
++                let mut left = cycles;
++                while left > 0 { let chunk = left.min(u32::MAX as u64); core.idle_advance(chunk as u32); left -= chunk; }
++            }
++        }
++        let crossed = (*n & 0xffff) + cycles >= 0x1_0000;
++        *n += cycles;
++        self.run_steps += cycles;
++        // `bus.tick` takes u32 cycles; an env-raised `vq_max` could fold past
++        // that, so close in bounded chunks (still one fold at any real cap).
++        let mut left = cycles;
++        while left > 0 { let chunk = left.min(1 << 20); self.after_round(chunk); left -= chunk; }
+         if self.bus.sw_reset() { self.drain_console(); return Some(Stop::SwReset); }
+         if self.bus.cycles() >= self.max_cycles { self.drain_console(); return Some(Stop::Halted); }
+-        if *n & 0xffff < self.quantum { self.drain_console(); }
++        if crossed || *n & 0xffff < self.quantum { self.drain_console(); }
+         None
+     }
+ 

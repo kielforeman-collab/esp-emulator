@@ -658,3 +658,20 @@ other than the bridge window (destination decode error event).
   (3.34x -> 3.60-3.63x). Board mode AGC unpaced 9.21x -> 12.29x;
   muse paced 1.000x both, identical frames/insns. See
   `docs/core-speed-dsi-scanout-report.md`.
+- `0031-vq-close-fold.patch` (1 file, +26/-10): scheduling-loop fold.
+  Post-0030 profile (HP, board mode unpaced, eu-stack): muse JIT leaf
+  63%, `Cpu::run` 25%, scheduling leaf ~3% — but the virtual-quanta
+  path closed every completed quantum individually, paying the full
+  after-round path (bus tick, script/web/rt checks) per 64 cycles,
+  while the EX177 round batch already folds its rounds into one
+  `after_round`. `vq_quanta` bounds a virtual run so no device flush,
+  script event, page push or limit falls due inside it, and virtual
+  quanta run without observers or real-time pacing, so the
+  intermediate boundaries had no work; completed quanta now close in
+  one fold (peer idle-advance, counters and console-drain cadence
+  preserved, chunked at 1M cycles for an env-raised `vq_max`).
+  esp-soc 708 pass / 7 NAT UDP environmental. HP alternating A/B
+  board mode unpaced: muse guest@20wall old 71.867/71.889 s, new
+  76.694/76.667 s (3.593x -> 3.833x, +6.7%); AGC flat within noise
+  (both cores busy there, so it takes the already-folded batch path).
+  See `docs/core-speed-scheduling-report.md`.
