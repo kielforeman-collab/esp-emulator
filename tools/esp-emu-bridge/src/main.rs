@@ -256,21 +256,16 @@ impl esp_soc::BoardModel for DsiPanelBoard {
         false
     }
     fn dsi_frame(&mut self, w: u32, h: u32, raw_type: u32, pixels: &[u8]) {
-        let _ = self.dsi_frame_owned(w, h, raw_type, pixels.to_vec());
+        self.dsi_frame_shared(w, h, raw_type, Arc::from(pixels));
     }
-    fn dsi_frame_owned(
-        &mut self,
-        w: u32,
-        h: u32,
-        raw_type: u32,
-        pixels: Vec<u8>,
-    ) -> Option<Vec<u8>> {
+    fn dsi_frame_shared(&mut self, w: u32, h: u32, raw_type: u32, pixels: Arc<[u8]>) {
         if !valid_display_frame(w, h, raw_type, pixels.len()) {
-            return Some(pixels);
+            return;
         }
-        // One allocation, shared between cosim queue and the
-        // control-tcp render tap; conversion is lazy (frame.rs).
-        let pixels: Arc<[u8]> = Arc::from(pixels);
+        // The scanout cache's own allocation, shared between cosim
+        // queue and the control-tcp render tap with no copy;
+        // conversion is lazy (frame.rs). Dropping it promptly
+        // matters: while held, the bus clones on the next change.
         if raw_type == 2 {
             self.state.tap.push_rgb565_shared(w, h, pixels.clone());
         }
@@ -292,9 +287,6 @@ impl esp_soc::BoardModel for DsiPanelBoard {
             raw_type,
             pixels,
         });
-        // Pixels live on in the Arc queue/tap; no buffer to recycle
-        // into the DMA pool (audit M2).
-        None
     }
     fn uses_spi_pins(&self) -> bool {
         self.channels.as_ref().is_some_and(|c| c.uses_spi_pins())

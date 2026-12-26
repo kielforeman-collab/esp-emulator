@@ -636,3 +636,25 @@ other than the bridge window (destination decode error event).
   115.217/117.822 s, new 152.533/151.511 s (11.6x -> 15.2x). Frames and
   insns per guest second unchanged. See
   `docs/core-speed-tick-batching-report.md`.
+- `0030-p4-dsi-dirty-scanout.patch` (3 files, +248/-40): dirty-page
+  DSI scanout. Post-0029 profile: memcpy leaf 42% of emulator-thread
+  samples on AGC, 22% on muse — the whole ~2 MiB frame copied out of
+  guest PSRAM every vsync, then copied again by the bridge
+  (`Arc::from(Vec)`). The bus now caches the last two whole frames
+  with their source spans and 256-byte page-version snapshots
+  (`code_ver`, bumped by every guest/DMA/JIT-inline store); a repeat
+  scanout copies only pages whose version moved, coalesced into runs,
+  and an unchanged frame is delivered as the same shared allocation.
+  A remap changes a span and forces a full copy. Frames are
+  `Arc<[u8]>` end to end via a new appended
+  `BoardModel::dsi_frame_shared` hook (copy-on-write in the bus, so a
+  held frame is never mutated); the bridge queues the allocation
+  directly. Partial/multi-block frames keep the assembling path.
+  New dirty-page scanout test (identical allocation when unchanged,
+  exact dirty page, held frame immutable); esp32p4 75/75. HP
+  alternating A/B headless board-none unpaced: AGC guest@10wall old
+  151.394/153.878 s, new 160.772/170.300 s (15.1-15.4x -> 16.1-17.0x);
+  muse guest@20wall old 66.917/66.900 s, new 72.628/72.078 s
+  (3.34x -> 3.60-3.63x). Board mode AGC unpaced 9.21x -> 12.29x;
+  muse paced 1.000x both, identical frames/insns. See
+  `docs/core-speed-dsi-scanout-report.md`.
