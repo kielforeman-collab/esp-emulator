@@ -399,6 +399,27 @@ impl Chrome {
         }
     }
 
+    /// Refresh the cached console lines if new ones arrived.
+    /// Called on every chrome pass, console drawer open or
+    /// not: the dirty flag is also the event loop's wakeup
+    /// signal (app.rs AboutToWait/on_redraw), and when this
+    /// only ran inside `console_ui` a closed drawer left the
+    /// flag set forever after the first line — AboutToWait
+    /// requested a redraw every loop iteration, on_redraw
+    /// dropped it as throttled, and the loop spun at
+    /// thousands of redraws/s for ~59 actual passes/s
+    /// (HP muse profile 2026-12-25).
+    fn refresh_console_cache(&mut self, console: &ConsoleLog) {
+        if console.take_dirty() || self.console_cache.is_empty() {
+            self.console_cache = console.snapshot();
+            self.console_cache_lower = self
+                .console_cache
+                .iter()
+                .map(|l| l.to_lowercase())
+                .collect();
+        }
+    }
+
     pub fn frame(
         &mut self,
         window: &winit::window::Window,
@@ -410,6 +431,7 @@ impl Chrome {
             return None;
         }
         self.apply_theme();
+        self.refresh_console_cache(console);
         // Stats sampling ~4/s for sparklines.
         if self.last_sample.elapsed() >= std::time::Duration::from_millis(250) {
             self.last_sample = Instant::now();
@@ -1586,14 +1608,7 @@ impl Chrome {
             }
         });
         let filter = self.filter.to_lowercase();
-        if console.take_dirty() || self.console_cache.is_empty() {
-            self.console_cache = console.snapshot();
-            self.console_cache_lower = self
-                .console_cache
-                .iter()
-                .map(|l| l.to_lowercase())
-                .collect();
-        }
+        self.refresh_console_cache(console);
         let mut shown = 0usize;
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
