@@ -828,3 +828,22 @@ other than the bridge window (destination decode error event).
   43.678/43.106 s, new 44.789/44.817 s (4.34x -> 4.48x, ~+3.3%);
   AGC old 308.067/310.128 s, new 309.183/310.433 s (flat). See
   `docs/core-speed-edx-report.md`.
+- `0039-device-tick-single-pass.patch` (2 files, +40/-10): the
+  flush `devices()` walk. `Dispatch::tick` (the `device_set!`
+  macro) walked the whole device table once per clock domain that
+  gained ticks, asking every device for its clock each time: on
+  the P4, 115 clock checks per flush (AGC counters) of which ~6
+  devices were clocked. It now makes one pass over the table,
+  each device ticking with exactly the ticks its domain gained
+  (table order instead of domain order; no device's tick reads
+  another's state, so delivered time and the interrupt-change
+  report are unchanged). The P4 bus also caches
+  `board.uses_gpio_edges()` at `attach_board_devices` (as the S3
+  bus and `uart_pins` already did) instead of a virtual call on
+  every flush and cadence check. esp32p4 lib 76/76, esp-periph
+  lib 208/208, esp32s3 lib 198/198, esp-soc 708 pass / 7 NAT
+  environmental, clippy only the pre-existing esp32p4 warning.
+  HP alternating A/B board mode unpaced, guest@10wall: AGC old
+  280.250/292.617 s, new 293.161/297.128 s (~+3.0% on means);
+  muse flat within load noise (four pairs, means 41.94 -> 41.81
+  guest s). See `docs/core-speed-flush-report.md`.

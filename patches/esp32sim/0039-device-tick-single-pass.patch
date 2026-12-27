@@ -1,0 +1,102 @@
+diff --git a/esp-periph/src/mmio.rs b/esp-periph/src/mmio.rs
+index 8da3b639..88840aa1 100644
+--- a/esp-periph/src/mmio.rs
++++ b/esp-periph/src/mmio.rs
+@@ -225,15 +225,39 @@ macro_rules! device_set {
+                 let mut deltas = [($crate::__ClockDomain::Cpu, 0u64); Self::CLOCKS.len()]; let mut n = 0usize;
+                 self.$clk.advance(&Self::CLOCKS, cycles, |d, t| { deltas[n] = (d, t); n += 1; });
+                 if !$crate::DeviceSet::misc(self).active_optional.is_empty() { irq_changed |= self.tick_optional(&deltas[..n]); }
++                // One pass over the table, not one per clock domain: a flush
++                // typically gains ticks in two or three domains, so the
++                // domain-major walk asked every device for its clock two or
++                // three times (115 checks a flush on the P4, of which ~6
++                // devices were clocked). Devices tick in table order now
++                // rather than domain order; each receives exactly the ticks
++                // its domain gained, and no device's tick reads another
++                // device's state, so the delivered time and the interrupt
++                // change report are the same.
++                let mut by_domain = [0u64; 5];
+                 for &(d, t) in &deltas[..n] {
+-                    $( if !(false $(|| matches!(stringify!($alias), "alias" | "optional"))?) && $crate::Device::clock(&self.$($f)+) == Some(d) {
+-                        // Only clocked devices can change here. Do not scan unclocked
+-                        // GPIO/GDMA sources on every short MMIO-driven time flush.
+-                        let before = $crate::Device::irq_sources(&self.$($f)+);
+-                        $crate::Device::tick(&mut self.$($f)+, t);
+-                        irq_changed |= before != $crate::Device::irq_sources(&self.$($f)+);
+-                    } )*
++                    by_domain[match d {
++                        $crate::__ClockDomain::Cpu => 0, $crate::__ClockDomain::Apb => 1,
++                        $crate::__ClockDomain::Systimer => 2, $crate::__ClockDomain::RtcSlow => 3,
++                        $crate::__ClockDomain::Xtal => 4,
++                    }] = t;
+                 }
++                $( if !(false $(|| matches!(stringify!($alias), "alias" | "optional"))?) {
++                    if let Some(d) = $crate::Device::clock(&self.$($f)+) {
++                        let t = by_domain[match d {
++                            $crate::__ClockDomain::Cpu => 0, $crate::__ClockDomain::Apb => 1,
++                            $crate::__ClockDomain::Systimer => 2, $crate::__ClockDomain::RtcSlow => 3,
++                            $crate::__ClockDomain::Xtal => 4,
++                        }];
++                        if t != 0 {
++                            // Only clocked devices can change here. Do not scan unclocked
++                            // GPIO/GDMA sources on every short MMIO-driven time flush.
++                            let before = $crate::Device::irq_sources(&self.$($f)+);
++                            $crate::Device::tick(&mut self.$($f)+, t);
++                            irq_changed |= before != $crate::Device::irq_sources(&self.$($f)+);
++                        }
++                    }
++                } )*
+                 irq_changed
+             }
+             #[inline(never)]
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 0354a2b8..6f74ec68 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -238,6 +238,11 @@ pub struct SocBus {
+     /// The board carries UART devices on the pads (`BoardModel::uses_uart_pins`),
+     /// cached by `attach_board_devices`; off, no route is decoded per FIFO write.
+     uart_pins: bool,
++    /// The board consumes GPIO edges (`BoardModel::uses_gpio_edges`), cached
++    /// by `attach_board_devices` as the S3 bus caches it: `devices` and the
++    /// cadence check run on every time flush, and the query is a virtual
++    /// call (a spec scan on a configurable board).
++    board_edges: bool,
+     /// Device time owed to the models: `tick` batches it (as the S3 bus does) and
+     /// `flush_ticks` delivers it at the deadline, or before a register access, so
+     /// registers always show exact time and interrupts land at their deadline.
+@@ -293,7 +298,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, budget_until: 0, defer_mmio: false, mmio_deferred: false, scanout_cache: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [1; 2], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, board_edges: false, tick_pending: 0, tick_budget: 1, budget_until: 0, defer_mmio: false, mmio_deferred: false, scanout_cache: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [1; 2], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -551,6 +556,7 @@ impl SocBus {
+ 
+     pub fn attach_board_devices(&mut self) {
+         self.uart_pins = self.board.uses_uart_pins();
++        self.board_edges = self.board.uses_gpio_edges();
+         for (bus, address, device) in self.board.i2c_devices() {
+             match bus {
+                 0 => self.periph.i2c1.attach(address, device),
+@@ -1364,7 +1370,7 @@ impl SocBus {
+             || p.dw_gdma.ch.iter().any(|c| c.enabled && c.started && c.due == 0)
+             || p.emac.net.is_some() || p.emac.tx_wake || p.emac.rx_wake
+             || p.lcd_cam.cam_clock_active()
+-            || self.board.uses_gpio_edges()
++            || self.board_edges
+     }
+ 
+     /// Re-derive how much device time may be deferred: the earliest device
+@@ -1459,7 +1465,7 @@ impl SocBus {
+     fn devices(&mut self, cycles: u32) {
+         if self.periph.spi_exec { self.run_spi(); }
+         // board time first, its input edges after the peripherals (as the S3 bus does)
+-        let edges = self.board.uses_gpio_edges();
++        let edges = self.board_edges;
+         if edges { self.board.advance_to(self.cycles); }
+         self.irq_dirty |= self.periph.tick(cycles as u64);
+         // A board SDIO function asserts DAT1 between commands (its own
