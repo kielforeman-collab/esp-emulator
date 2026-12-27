@@ -1,0 +1,71 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 46e59f2..50c2cde 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -915,10 +915,30 @@ impl SocBus {
+                 Err(_) => return false,
+             }
+         }
+-        let hit = cache.iter().position(|c| {
++        // Host ping-pong: a single guest framebuffer scanned out
++        // repeatedly has one matching entry, and the board/bridge
++        // still holds its previous delivery, so updating it in
++        // place would clone the whole frame (`Arc::make_mut`)
++        // before copying the few dirty pages — that clone was the
++        // top memcpy leaf on AGC. Keep up to four host buffers for
++        // the same source and update one nobody holds; holders
++        // drop the previous frame as the next arrives, so two
++        // buffers alternate and no clone happens. An unchanged
++        // frame reuses its allocation even while held (zero copy).
++        let matches = |c: &ScanoutCache| {
+             c.sar == sar && c.w == w && c.h == h && c.raw_type == raw_type
+                 && c.dpi_type == dpi_type && c.spans == spans && c.frame.len() == bytes
+-        });
++        };
++        let unchanged = |c: &ScanoutCache| {
++            c.vers.iter().zip(&c.ver_idx).all(|(&v, &i)| {
++                mem.ver.get(i as usize).copied().unwrap_or(u32::MAX) == v
++            })
++        };
++        let hit = cache.iter().rposition(|c| matches(c) && unchanged(c))
++            .or_else(|| cache.iter().rposition(|c| {
++                matches(c) && std::sync::Arc::strong_count(&c.frame) == 1
++                    && std::sync::Arc::weak_count(&c.frame) == 0
++            }));
+         let idx = match hit { None => {
+             let mut data = Vec::new();
+             if mem.append(sar, bytes, &mut data).is_err() { return false; }
+@@ -929,7 +949,7 @@ impl SocBus {
+                 .collect();
+             entry.vers = entry.ver_idx.iter()
+                 .map(|&i| mem.ver.get(i as usize).copied().unwrap_or(u32::MAX)).collect();
+-            if cache.len() >= 2 { cache.remove(0); }
++            if cache.len() >= 4 { cache.remove(0); }
+             cache.push(entry);
+             cache.len() - 1
+         } Some(idx) => {
+@@ -2279,7 +2299,23 @@ mod tests {
+         assert_eq!(frames[2][700], 2, "clean page intact");
+         assert_eq!(frames[1][300], 1, "held frame not mutated (copy-on-write)");
+         assert!(!Arc::ptr_eq(&frames[1], &frames[2]));
+-        assert_eq!(b.periph.dsi.frames_total, 3);
++        let first_alloc = Arc::as_ptr(&frames[0]) as *const u8 as usize;
++        drop(frames);
++        // Ping-pong: once the board drops older deliveries, a dirty
++        // rescan updates the unheld host buffer instead of cloning
++        // the held one whole. Keep only the latest, dirty page 1
++        // again, and the first allocation comes back, exact.
++        cap.0.lock().unwrap().drain(..2);
++        b.store(L2MEM_LOW + 0x1000 + 300, [0xdd]).unwrap();
++        run(&mut b);
++        let frames = cap.0.lock().unwrap();
++        assert_eq!(frames.len(), 2);
++        assert_eq!(frames[0][300], 0xee, "previous delivery not mutated");
++        assert_eq!(frames[1][300], 0xdd, "dirty page copied into ping-pong buffer");
++        assert_eq!(frames[1][700], 2, "clean page intact");
++        assert_eq!(Arc::as_ptr(&frames[1]) as *const u8 as usize, first_alloc,
++                   "unheld host buffer reused, no whole-frame clone");
++        assert_eq!(b.periph.dsi.frames_total, 4);
+     }
+ 
+     /// CSI: a shadow-register DW-GDMA transfer out of the bridge window

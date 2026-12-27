@@ -697,3 +697,23 @@ other than the bridge window (destination decode error event).
   ~+45%); muse guest@20wall flat (3.80/3.86x old, 3.85/3.85x new).
   Frames per guest second unchanged (~59.9). See
   `docs/core-speed-waiting-report.md`.
+- `0033-p4-scanout-ping-pong.patch` (1 file, +38/-3): host ping-pong
+  scanout buffers. Post-0032 profile (HP, AGC board mode unpaced,
+  eu-stack): `__memcpy_avx_unaligned_erms` 14 of 41 busy main-thread
+  samples, every one under `Arc::make_mut` (`clone_from_ref`) in
+  `scanout_whole` — AGC scans out a single guest framebuffer, the
+  bridge still holds the previous delivery (frame tap + encoder
+  diff), so updating the one cached host buffer cloned the whole
+  ~2 MiB frame before copying the few dirty pages. The cache now
+  keeps up to four host buffers per source and updates one nobody
+  holds (holders drop the previous frame as the next arrives, so
+  two alternate); an unchanged frame still reuses its allocation
+  even while held, and a held frame is never mutated. Dirty-page
+  test extended: ping-pong allocation reuse asserted by address,
+  previous delivery exact. esp32p4 75/75; esp-soc 708 pass / 7 NAT
+  UDP environmental; clippy esp32p4 only a pre-existing warning.
+  HP alternating A/B board mode unpaced: AGC guest@10wall old
+  173.349/158.929 s, new 240.299/244.419 s (~16.6x -> ~24.2x,
+  ~+46%); muse flat within load noise (~3.2x both, static screen,
+  no dirty clone to remove); memcpy leaf 14/41 busy samples -> 0.
+  See `docs/core-speed-memcpy-report.md`.
