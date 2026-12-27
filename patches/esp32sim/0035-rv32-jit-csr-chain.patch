@@ -1,0 +1,313 @@
+diff --git a/riscv-rv32/src/block.rs b/riscv-rv32/src/block.rs
+index 42660645..4b20e282 100644
+--- a/riscv-rv32/src/block.rs
++++ b/riscv-rv32/src/block.rs
+@@ -436,7 +436,7 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+                     (if j.chain.is_empty() { std::ptr::null() } else { j.chain.as_ptr() },
+                      j.code.as_ref().map_or(std::ptr::null(), |c| c.base()))
+                 });
+-                let mut ctx = Ctx::new(bus, chain, jit_base);
++                let mut ctx = Ctx::new(bus, chain, jit_base, cpu.irq);
+                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and
+                 // the entry block's versions were just checked by `lookup`; `jit_code` checked
+                 // that every version index the region reads exists on this bus (a freshly
+@@ -711,6 +711,131 @@ mod bus_switch_tests {
+         }
+     }
+ 
++    /// A CSR write chains to the next block only while the interrupt test
++    /// still does not act (x86-64): the `mintthresh` lock loop runs compiled
++    /// with a presented line held off by the threshold, and lowering the
++    /// threshold under that line returns to dispatch and takes the
++    /// interrupt before the next instruction, bit-identical to the
++    /// interpreter at every phase.
++    #[test]
++    fn csr_write_chains_until_interrupt_acts() {
++        // BASE: csrw mintthresh, x6; BASE+4: addi x5, x5, 1; BASE+8: jal x0, BASE
++        let prog = [0x3473_1073, 0x0012_8293, 0xff9f_f06f];
++        let handler = BASE + 0x800;
++        let setup = |hot: u16| {
++            let mut cpu = Cpu::new_esp32p4_rev3();
++            cpu.blocks.set_jit_hot(hot);
++            cpu.pc = BASE;
++            cpu.mtvec = handler | 3;                    // CLIC mode
++            cpu.mstatus |= crate::state::mstatus::MIE;
++            cpu.irq = Some(7 | 5 << crate::exec::CLIC_IRQ_LEVEL_SHIFT);
++            cpu.mintthresh = 255;                       // presented level 5 held off
++            cpu.x[6] = 255;
++            cpu
++        };
++        let state = |c: &Cpu| (c.x, c.pc, c.insn_count, c.retired_count, c.cycle_count,
++                               c.mintthresh, c.mil, c.mepc, c.mcause, c.mstatus);
++        for budget in [1u32, 2, 3, 4, 7, 64, 1000] {
++            let mut compiled = setup(1);
++            let mut ram = Ram::new(&prog, 1, false);
++            let ra = run(&mut compiled, &mut ram, budget);
++            let mut interpreted = setup(u16::MAX);
++            let mut ram = Ram::new(&prog, 1, false);
++            let rb = run(&mut interpreted, &mut ram, budget);
++            assert_eq!(ra, rb, "held-off budget {budget}");
++            assert_eq!(state(&compiled), state(&interpreted), "held-off budget {budget}");
++            assert_eq!(compiled.mil, 0, "held-off budget {budget}: no interrupt taken");
++        }
++        // Warm both, then lower the threshold under the presented line: the
++        // csrw runs, the addi must not, the interrupt is taken at BASE+4.
++        let mut compiled = setup(1);
++        let mut ram = Ram::new(&prog, 1, false);
++        assert_eq!(run(&mut compiled, &mut ram, 3000), (3000, None));
++        let mut interpreted = setup(u16::MAX);
++        let mut ram = Ram::new(&prog, 1, false);
++        assert_eq!(run(&mut interpreted, &mut ram, 3000), (3000, None));
++        assert_eq!(state(&compiled), state(&interpreted));
++        if crate::jit::CHAIN {
++            assert!(compiled.blocks.compiled() > 0, "must exercise compiled CSR writes");
++            let j = compiled.blocks.jit.as_deref().expect("jit state");
++            assert_eq!(j.chain[chain_index(BASE + 4)].pc, BASE + 4, "fall-through offered to chain probes");
++        }
++        for cpu in [&mut compiled, &mut interpreted] {
++            cpu.pc = BASE;
++            cpu.x[6] = 0;                               // unlock: level 5 now acts
++        }
++        let before = compiled.x[5];
++        let mut ram = Ram::new(&prog, 1, false);
++        let ra = run(&mut compiled, &mut ram, 100);
++        let mut ram = Ram::new(&prog, 1, false);
++        let rb = run(&mut interpreted, &mut ram, 100);
++        assert_eq!(ra, rb, "unlock run");
++        assert_eq!(state(&compiled), state(&interpreted), "unlock state");
++        assert_eq!(compiled.x[5], before, "addi after the unlocking csrw must not run");
++        assert_eq!(compiled.pc, handler, "interrupt taken before BASE+4");
++        assert_eq!(compiled.mepc, BASE + 4);
++        assert_eq!(compiled.mil, 5);
++        assert_eq!(compiled.mintthresh, 0);
++        // Inside the handler (mil = 5) the same presented level no longer
++        // acts even with the threshold at 0: re-enabling MIE and re-running
++        // the unlock loop chains again instead of re-taking the interrupt.
++        for cpu in [&mut compiled, &mut interpreted] {
++            cpu.pc = BASE;
++            cpu.mstatus |= crate::state::mstatus::MIE;
++        }
++        let mut ram = Ram::new(&prog, 1, false);
++        let ra = run(&mut compiled, &mut ram, 999);
++        let mut ram = Ram::new(&prog, 1, false);
++        let rb = run(&mut interpreted, &mut ram, 999);
++        assert_eq!(ra, rb, "in-handler run");
++        assert_eq!(state(&compiled), state(&interpreted), "in-handler state");
++        assert_eq!(compiled.mil, 5);
++        assert!(compiled.x[5] > before, "loop ran inside the handler");
++    }
++
++    /// The non-CLIC branch of the same probe: a helper-path CSR write
++    /// (`mstatus`, not a native candidate) that sets MIE under a presented
++    /// line returns to dispatch and takes the interrupt before the next
++    /// instruction; with MIE clear the loop chains compiled.
++    #[test]
++    fn csr_write_enabling_mie_takes_interrupt() {
++        // BASE: csrw mstatus, x6; BASE+4: addi x5, x5, 1; BASE+8: jal x0, BASE
++        let prog = [0x3003_1073, 0x0012_8293, 0xff9f_f06f];
++        let setup = |hot: u16| {
++            let mut cpu = Cpu::new();
++            cpu.blocks.set_jit_hot(hot);
++            cpu.pc = BASE;
++            cpu.mtvec = BASE + 0x800;
++            cpu.irq = Some(3);
++            cpu.x[6] = 0x1800;                          // MPP, MIE clear
++            cpu
++        };
++        let mut compiled = setup(1);
++        let mut ram = Ram::new(&prog, 1, false);
++        assert_eq!(run(&mut compiled, &mut ram, 3000), (3000, None));
++        let mut interpreted = setup(u16::MAX);
++        let mut ram = Ram::new(&prog, 1, false);
++        assert_eq!(run(&mut interpreted, &mut ram, 3000), (3000, None));
++        assert_eq!((compiled.x, compiled.pc, compiled.insn_count),
++                   (interpreted.x, interpreted.pc, interpreted.insn_count));
++        if crate::jit::CHAIN { assert!(compiled.blocks.compiled() > 0); }
++        for cpu in [&mut compiled, &mut interpreted] {
++            cpu.pc = BASE;
++            cpu.x[6] = 0x1808;                          // MPP | MIE
++        }
++        let before = compiled.x[5];
++        let mut ram = Ram::new(&prog, 1, false);
++        let ra = run(&mut compiled, &mut ram, 100);
++        let mut ram = Ram::new(&prog, 1, false);
++        let rb = run(&mut interpreted, &mut ram, 100);
++        assert_eq!(ra, rb);
++        assert_eq!((compiled.x, compiled.pc, compiled.mepc, compiled.mcause, compiled.insn_count, compiled.retired_count),
++                   (interpreted.x, interpreted.pc, interpreted.mepc, interpreted.mcause, interpreted.insn_count, interpreted.retired_count));
++        assert_eq!(compiled.x[5], before, "addi after the MIE-setting csrw must not run");
++        assert_eq!(compiled.pc, BASE + 0x800);
++        assert_eq!(compiled.mepc, BASE + 4);
++    }
++
+     /// Two pcs in the same set (the old direct map aliased every 128 KiB) both stay
+     /// cached: alternating lookups build each once, not on every switch.
+     #[test]
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 409b987d..b58c397e 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -36,9 +36,15 @@
+ //!   block fits the budget whole, whose code versions still match and whose version indices
+ //!   this bus publishes jumps straight to that block's compiled code inside the same call,
+ //!   with the same frame, counters and budget accounting, instead of returning to the
+-//!   dispatch loop to look the same block up again. Only exits that cannot have changed the
+-//!   interrupt test chain (`jalr`, `jal`, branches, fall-through): a CSR write, `mret`, `wfi`
+-//!   or trap still returns, as do `STOP`/`TRAP`/`DEFER`/`LEAVE`. A boundary pc is never
++//!   dispatch loop to look the same block up again. Exits that cannot have changed the
++//!   interrupt test chain directly (`jalr`, `jal`, branches, fall-through); a CSR write
++//!   chains only after the probe re-runs that test in generated code (`block::irq_acts`
++//!   exactly: a presented line, `mstatus.MIE`, and on a CLIC core its level strictly
++//!   above `max(mil, mintthresh)` — the presented line itself is snapshotted in `Ctx`,
++//!   as the SoC moves `irq` only between runs), so lowering `mintthresh` under a
++//!   presented line still returns to dispatch and takes the interrupt before the next
++//!   instruction. `mret`, `wfi` or a trap still returns, as do
++//!   `STOP`/`TRAP`/`DEFER`/`LEAVE`. A boundary pc is never
+ //!   inserted, and the table is cleared whenever the compiled code is forgotten, so a hit is
+ //!   exactly the block the dispatch loop would have entered.
+ //! - Counters (`insn_count`, `cycle_count`, `retired_count`) are added per block, before
+@@ -150,16 +156,23 @@ pub struct Ctx {
+     pub jit_base: *const u8,
+     /// `Bus::page_versions` length on this bus (a chain hit's `max_vidx` must be below it)
+     pub pv_len: u32,
++    /// the interrupt line the SoC presents (`Cpu::irq`), snapshotted for the call:
++    /// it only moves between runs, so a CSR-write chain probe tests this value
++    /// against the `mstatus.MIE` / CLIC level state the write just left
++    pub irq: u32,
++    /// whether `irq` is presented at all (`Cpu::irq.is_some()`)
++    pub irq_present: u32,
+ }
+ 
+ /// The probe table for a bus with no fast memory: every entry empty, every probe a miss.
+ static EMPTY_TLB: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
+ 
+ impl Ctx {
+-    pub fn new<B: Bus>(bus: &mut B, chain: *const ChainEntry, jit_base: *const u8) -> Ctx {
++    pub fn new<B: Bus>(bus: &mut B, chain: *const ChainEntry, jit_base: *const u8, irq: Option<u32>) -> Ctx {
+         let tlb = bus.fast_mem().map_or(EMPTY_TLB.as_ptr(), |f| f.tlb);
+         Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), resv: bus.fast_reservation(), trap: None,
+-              chain, jit_base, pv_len: bus.page_versions().len() as u32 }
++              chain, jit_base, pv_len: bus.page_versions().len() as u32,
++              irq: irq.unwrap_or(0), irq_present: u32::from(irq.is_some()) }
+     }
+ }
+ 
+@@ -292,6 +305,10 @@ enum Succ {
+     Gone,
+     /// `jalr` set the pc: leave, or chain to the target's compiled block (x86-64)
+     Jalr,
++    /// a CSR write falls through to `pc`, but may have changed the interrupt
++    /// test: chain only if the probe re-runs it and it still does not act
++    /// (x86-64; the other backends leave as `Gone` does)
++    Csr(u32),
+     /// on to `pc` (a block cut short, or `jal`)
+     To(u32),
+     /// a conditional branch on (rs1, rs2)
+@@ -309,13 +326,15 @@ impl RBlock {
+             Op::Jal => Succ::To(last.imm as u32),
+             Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => Succ::Branch { op: last.op, rs1: last.rs1, rs2: last.rs2, taken: last.imm as u32, not: next },
+             Op::Jalr => Succ::Jalr,
++            Op::Csrrw | Op::Csrrwi => Succ::Csr(next),
++            Op::Csrrs | Op::Csrrc | Op::Csrrsi | Op::Csrrci if last.rs1 != 0 => Succ::Csr(next),
+             _ if ends_block(&last) => Succ::Gone,
+             _ => Succ::To(next),
+         };
+         RBlock { pc, insns: insns.to_vec(), vidx, ver, succ }
+     }
+     fn targets(&self) -> Vec<u32> {
+-        match self.succ { Succ::Gone | Succ::Jalr => vec![], Succ::To(t) => vec![t], Succ::Branch { taken, not, .. } => vec![not, taken] }
++        match self.succ { Succ::Gone | Succ::Jalr | Succ::Csr(_) => vec![], Succ::To(t) => vec![t], Succ::Branch { taken, not, .. } => vec![not, taken] }
+     }
+     fn last_pc(&self) -> u32 { self.insns[..self.insns.len() - 1].iter().fold(self.pc, |p, i| p.wrapping_add(i.len as u32)) }
+ }
+@@ -775,7 +794,8 @@ mod x64 {
+         let last = b.last_pc();
+         match b.succ {
+             Succ::Gone => { set_last(e, last); e.b(&[0x44, 0x89, 0xf8]); e.jmp(epilogue); }
+-            Succ::Jalr => chain(e, None, last, epilogue),
++            Succ::Jalr => chain(e, None, last, epilogue, false),
++            Succ::Csr(t) => chain(e, Some(t), last, epilogue, true),
+             Succ::To(t) => transition(e, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 ld_eax(e, rs1); ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); // cmp eax, ecx
+@@ -800,7 +820,7 @@ mod x64 {
+             e.bind(out);
+             leave(e, t, last, epilogue);
+         } else {
+-            chain(e, Some(t), last, epilogue);
++            chain(e, Some(t), last, epilogue, false);
+         }
+     }
+ 
+@@ -812,11 +832,39 @@ mod x64 {
+     /// checks are the dispatch loop's own for entering that block: whole-block
+     /// budget, entry versions, and every version index the target region reads
+     /// published by this bus (`max_vidx < pv_len`). Boundary pcs are never
+-    /// inserted, and this exit cannot have changed the interrupt test, so no
+-    /// further test is owed. Clobbers rax/rcx/rdx/r10 only.
+-    fn chain(e: &mut E, pc: Option<u32>, last: u32, epilogue: Label) {
++    /// inserted. With `irq_test` (a CSR-write exit) the probe first re-runs
++    /// the dispatch loop's interrupt test (`block::irq_acts`) on the state
++    /// the write left: no presented line, or `mstatus.MIE` clear, passes; a
++    /// presented line with MIE set on a non-CLIC core acts; on a CLIC core
++    /// it acts only with its level strictly above `max(mil, mintthresh)`.
++    /// The line is the `Ctx` snapshot (the SoC moves `irq` only between
++    /// runs) and `waiting` cannot have been set inside the call (dispatch
++    /// enters compiled code only awake, and no CSR write sleeps), so this
++    /// is the whole test. An acting interrupt fails the probe and returns
++    /// to dispatch, which takes it before the next instruction exactly as
++    /// the interpreter does. Clobbers rax/rcx/rdx/r10 only.
++    fn chain(e: &mut E, pc: Option<u32>, last: u32, epilogue: Label, irq_test: bool) {
+         set_last(e, last);
+         let fail = e.label();
++        if irq_test {
++            let pass = e.label();
++            e.b(&[0x41, 0x83, 0xbe]); e.i32(offset_of!(Ctx, irq_present) as u32); e.b(&[0x00]); // cmp dword [r14+irq_present], 0
++            e.jcc(CC_E, pass);
++            e.b(&[0xf7, 0x83]); e.i32(offset_of!(Cpu, mstatus) as u32); e.i32(crate::state::mstatus::MIE); // test [rbx+mstatus], MIE
++            e.jcc(CC_E, pass);
++            e.b(&[0x80, 0xbb]); e.i32(offset_of!(Cpu, clic) as u32); e.b(&[0x00]); // cmp byte [rbx+clic], 0
++            e.jcc(CC_E, fail);
++            e.b(&[0x41, 0x8b, 0x86]); e.i32(offset_of!(Ctx, irq) as u32); // mov eax, [r14+irq]
++            e.b(&[0xc1, 0xe8, 8, 0x25]); e.i32(0xff);                     // shr eax, 8; and eax, 0xff (level)
++            e.b(&[0x8b, 0x8b]); e.i32(offset_of!(Cpu, mil) as u32);       // mov ecx, [rbx+mil]
++            e.b(&[0x3b, 0x8b]); e.i32(offset_of!(Cpu, mintthresh) as u32); // cmp ecx, [rbx+mintthresh]
++            let have_max = e.label();
++            e.jcc(CC_AE, have_max);
++            e.b(&[0x8b, 0x8b]); e.i32(offset_of!(Cpu, mintthresh) as u32); // mov ecx, [rbx+mintthresh]
++            e.bind(have_max);
++            e.b(&[0x39, 0xc8]); e.jcc(0x7, fail);                         // cmp eax, ecx; ja fail (level above)
++            e.bind(pass);
++        }
+         match pc {
+             Some(t) => { e.b(&[0xb9]); e.i32(t); }                    // mov ecx, t
+             None => { e.b(&[0x8b, 0x8b]); e.i32(offset_of!(Cpu, pc) as u32); } // mov ecx, [rbx+pc]
+@@ -1010,8 +1058,8 @@ mod x64 {
+     /// (mie/mtvec/mscratch/mtval, mepc masked), `mintthresh` (the CLIC lock
+     /// pair muse hammers; guarded on `clic_std`, else it is an unmodelled CSR),
+     /// and the FP CSRs (guarded on F present and FS not Off, else `h_exec`
+-    /// carries the trap / unmodelled-CSR rules). CSR writes end the block, so
+-    /// the interrupt test is re-run before the next instruction either way.
++    /// carries the trap / unmodelled-CSR rules). CSR writes end the block;
++    /// the chain probe after one re-runs the interrupt test before chaining.
+     fn csr_write_candidate(i: &Insn) -> bool {
+         matches!(i.op, Op::Csrrw | Op::Csrrs | Op::Csrrc | Op::Csrrwi | Op::Csrrsi | Op::Csrrci)
+             && matches!(i.imm as u32, 0x001 | 0x002 | 0x003 | 0x304 | 0x305 | 0x340 | 0x341 | 0x343 | 0x347)
+@@ -1909,7 +1957,7 @@ mod a64 {
+         a.sub_imm(REM, REM, n as u32);
+         let last = b.last_pc();
+         match b.succ {
+-            Succ::Gone | Succ::Jalr => { set_last(a, last); a.mov(0, DONE); a.b(epilogue); }
++            Succ::Gone | Succ::Jalr | Succ::Csr(_) => { set_last(a, last); a.mov(0, DONE); a.b(epilogue); }
+             Succ::To(t) => transition(a, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 ld(a, 0, rs1); ld(a, 1, rs2); a.cmp(0, 1);
+@@ -2310,7 +2358,7 @@ mod wasm {
+         w.lget(REM); w.i32c(n as u32); w.op(0x6b); w.lset(REM);
+         let last = b.last_pc();
+         match b.succ {
+-            Succ::Gone | Succ::Jalr => { w.last_pc(last); w.lget(DONE); w.op(0xad); w.op(0x0f); }
++            Succ::Gone | Succ::Jalr | Succ::Csr(_) => { w.last_pc(last); w.lget(DONE); w.op(0xad); w.op(0x0f); }
+             Succ::To(t) => transition(w, r, t, last, depth),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 let cmp = match op { Op::Beq => 0x46, Op::Bne => 0x47, Op::Blt => 0x48, Op::Bge => 0x4e, Op::Bltu => 0x49, _ => 0x4f };
