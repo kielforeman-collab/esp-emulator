@@ -740,3 +740,24 @@ other than the bridge window (destination decode error event).
   (26.81x -> ~29.1x, ~+8.7%); muse guest@20wall old 76.061/77.067 s, new
   84.400/84.489 s (3.80-3.85x -> 4.22x, ~+10.3%). See
   `docs/core-speed-chain-report.md`.
+- `0035-rv32-jit-csr-chain.patch` (2 files, +189/-16): CSR-write
+  chaining. Patch 0034 left CSR writes returning to dispatch (~6M
+  `END` exits per 10 wall seconds on both firmwares, the
+  `mintthresh` lock/unlock pair) because a write can change the
+  interrupt test. A block ending in a CSR write now probes the chain
+  table for its fall-through block after re-running that test in
+  generated code (`block::irq_acts` exactly: presented line,
+  `mstatus.MIE`, CLIC level strictly above `max(mil, mintthresh)`;
+  the presented line is snapshotted in `Ctx`, as the SoC moves `irq`
+  only between runs). Lowering `mintthresh` under a presented line,
+  or setting MIE on a non-CLIC core, still returns to dispatch and
+  takes the interrupt before the next instruction. `mret`/`wfi`/
+  traps and helper STOP/TRAP/DEFER/LEAVE still return; AArch64/wasm
+  unchanged. Two new differential tests (CLIC threshold lock/unlock
+  incl. in-handler re-chain, non-CLIC MIE enable through a
+  helper-path write) bit-identical to the interpreter; a flipped
+  probe comparison fails them. HP alternating A/B board mode
+  unpaced: AGC guest@10wall old 266.049/272.229 s, new
+  278.409/278.409 s (~+3.4%); muse guest@20wall old 78.189/77.133 s,
+  new 80.661/79.006 s (~+2.8%). See
+  `docs/core-speed-csr-chain-report.md`.
