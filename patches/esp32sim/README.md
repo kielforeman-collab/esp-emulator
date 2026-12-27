@@ -761,3 +761,23 @@ other than the bridge window (destination decode error event).
   278.409/278.409 s (~+3.4%); muse guest@20wall old 78.189/77.133 s,
   new 80.661/79.006 s (~+2.8%). See
   `docs/core-speed-csr-chain-report.md`.
+- `0036-rv32-jit-reg-cache.patch` (1 file, +95/-54): eax/ecx register
+  cache in the x86-64 RV32 JIT. Profile post-0035 (HP, board mode
+  unpaced): main thread ~53/60 eu-stack samples in generated code,
+  `h_exec` helpers small (AGC ~2M calls/10 wall s, mostly CSR/Mret/Wfi);
+  every native instruction reloaded its operands from `Cpu::x` through
+  eax/ecx and stored its result back, even when the previous
+  instruction had just produced that register. Emission now tracks
+  which guest register eax/ecx hold within a block and skips the load
+  (or emits a register move): native operands, load/store base, store
+  value, branch compare, and a load's result feeding the next
+  instruction. Guest registers still live in `Cpu::x` — every write
+  stores through, so helpers, exits and transitions see exact state;
+  the cache is emission-local and cleared wherever generated code or
+  a helper clobbers eax/ecx (Andn/Orn/OrcB's ecx, CSR/FPU/atomic,
+  exec, stores). AArch64/wasm unchanged. riscv-rv32 all suites pass
+  (blocks_differential 8/8 vs the interpreter oracle), esp32p4 lib
+  75/75. HP alternating A/B board mode unpaced: muse guest@20wall
+  old 78.222/78.172 s, new 82.050/83.144 s (3.91x -> 4.13x, ~+5.6%);
+  AGC guest@10wall old 274.289/273.259 s, new 274.289/272.229 s
+  (flat). See `docs/core-speed-reg-cache-report.md`.
