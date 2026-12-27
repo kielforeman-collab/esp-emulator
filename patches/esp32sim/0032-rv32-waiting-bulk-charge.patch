@@ -1,0 +1,107 @@
+diff --git a/riscv-rv32/src/block.rs b/riscv-rv32/src/block.rs
+index b8743f9..0078134 100644
+--- a/riscv-rv32/src/block.rs
++++ b/riscv-rv32/src/block.rs
+@@ -367,6 +367,30 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+     // and the interrupt test still passes: nothing in it could change either.
+     let mut again: Option<(Entry, usize)> = None;
+     while used < budget {
++        // A waiting core with no interrupt presented only counts: `step_outcome`
++        // charges one cycle and stays asleep, pc unmoved, and nothing inside a
++        // run can present an interrupt (the SoC sets `irq` between runs), move
++        // `block_break` or change the boundary bloom. Charge the rest of the
++        // budget at once instead of fetch/decode/defer-checking the sleeping
++        // pc per cycle — a core that sleeps early in a batched round otherwise
++        // single-steps the whole remainder (AGC: ~9.4M such steps per 200k
++        // dispatches, decode/defer/step the top leaves). The one defer check
++        // and the break/boundary guards keep the dispatch's stops exact: an
++        // armed batch still stops uncounted in front of a device access, and
++        // a pending break or boundary pc still takes the single step below.
++        if cpu.waiting && cpu.irq.is_none() && !bus.block_break()
++            && !(cpu.boundary_bloom != 0 && cpu.boundary_bloom & pc_bit(cpu.pc) != 0) {
++            if bus.defer_armed() {
++                if let Some(bytes) = bus.fetch_ahead(cpu.pc) {
++                    let i = decode_for(cpu.isa(), cpu.pc, bytes);
++                    if defer_instruction(cpu, bus, &i) { return (used, None); }
++                }
++            }
++            let left = budget - used;
++            cpu.insn_count += u64::from(left);
++            cpu.cycle_count += u64::from(left);
++            return (budget, None);
++        }
+         let e = if again.is_some() { again.take() } else if cpu.waiting || cpu.irq_acts() { None } else { let pc = cpu.pc; lookup(cpu, bus, pc) };
+         let Some((e, ei)) = e else {
+             // A deferred device access stops the dispatch in front of its
+diff --git a/riscv-rv32/src/core.rs b/riscv-rv32/src/core.rs
+index 9dccb86..ce6a18c 100644
+--- a/riscv-rv32/src/core.rs
++++ b/riscv-rv32/src/core.rs
+@@ -37,6 +37,22 @@ impl emu_core::Core for Cpu {
+     fn run<B: Bus>(&mut self, bus: &mut B, budget: u32) -> (u32, Option<Trap>) {
+         if self.blocks.on && !bus.page_versions().is_empty() { return crate::block::run(self, bus, budget); }
+         for i in 0..budget {
++            // A waiting core with no interrupt presented only counts (see
++            // `block::run`): charge the rest of the budget at once, keeping
++            // the one defer check and the break/boundary single-step stops.
++            if self.waiting && self.irq.is_none() && !bus.block_break()
++                && !(self.boundary_bloom != 0 && self.boundary_bloom & emu_core::core::pc_bit(self.pc) != 0) {
++                if bus.defer_armed() {
++                    if let Some(bytes) = bus.fetch_ahead(self.pc) {
++                        let insn = crate::decode::decode_for(self.isa(), self.pc, bytes);
++                        if crate::exec::defer_instruction(self, bus, &insn) { return (i, None); }
++                    }
++                }
++                let left = budget - i;
++                self.insn_count += u64::from(left);
++                self.cycle_count += u64::from(left);
++                return (budget, None);
++            }
+             // Deferred device access (EX133/EX177): stop in front of it, uncounted.
+             if bus.defer_armed() {
+                 if let Some(bytes) = bus.fetch_ahead(self.pc) {
+diff --git a/riscv-rv32/tests/jit_defer.rs b/riscv-rv32/tests/jit_defer.rs
+index 09d877b..d20e505 100644
+--- a/riscv-rv32/tests/jit_defer.rs
++++ b/riscv-rv32/tests/jit_defer.rs
+@@ -221,3 +221,40 @@ fn refused_first_instruction_uses_zero() {
+         assert!(bus.deferred, "jit={jit}");
+     }
+ }
++
++/// A waiting core with no interrupt presented charges the whole budget at
++/// once, bit-identical to stepping it: pc, registers, retired count and the
++/// device window unmoved, insn/cycle counts advanced by the budget. An armed
++/// batch still stops uncounted in front of the sleeping pc's device access,
++/// and a boundary pc still takes exactly one step.
++#[test]
++fn waiting_core_charges_budget_at_once() {
++    for jit in [true, false] {
++        // Disarmed, sleeping in front of the MMIO load: bulk == step oracle.
++        let (mut cpu, mut bus) = setup(jit);
++        cpu.pc = CODE + 12; // the MMIO lw
++        cpu.waiting = true;
++        let (mut oracle, mut obus) = setup(jit);
++        oracle.pc = CODE + 12;
++        oracle.waiting = true;
++        for _ in 0..1000 { oracle.step(&mut obus); }
++        assert_eq!(cpu.run(&mut bus, 1000), (1000, None), "jit={jit}");
++        assert_eq!(state(&cpu, &bus), state(&oracle, &obus), "jit={jit}");
++        assert!(cpu.waiting && bus.mmio_accesses == 0, "jit={jit}");
++        // Armed: the defer stop still fires, uncounted.
++        let (mut cpu, mut bus) = setup(jit);
++        cpu.pc = CODE + 12;
++        cpu.waiting = true;
++        bus.armed = true;
++        assert_eq!(cpu.run(&mut bus, 1000), (0, None), "jit={jit}");
++        assert_eq!((cpu.insn_count, cpu.cycle_count), (0, 0), "jit={jit}");
++        assert!(bus.deferred && bus.mmio_accesses == 0, "jit={jit}");
++        // Boundary pc: one counted step, then the dispatch stops.
++        let (mut cpu, mut bus) = setup(jit);
++        cpu.pc = CODE + 12;
++        cpu.waiting = true;
++        cpu.set_boundaries(emu_core::core::pc_bit(CODE + 12));
++        assert_eq!(cpu.run(&mut bus, 1000), (1, None), "jit={jit}");
++        assert_eq!((cpu.insn_count, cpu.cycle_count, cpu.retired_count), (1, 1, 0), "jit={jit}");
++    }
++}
