@@ -717,3 +717,26 @@ other than the bridge window (destination decode error event).
   ~+46%); muse flat within load noise (~3.2x both, static screen,
   no dirty clone to remove); memcpy leaf 14/41 busy samples -> 0.
   See `docs/core-speed-memcpy-report.md`.
+- `0034-rv32-jit-region-chaining.patch` (2 files, +193/-29): x86-64 region
+  chaining. Post-0033 profile (HP, board mode unpaced, eu-stack): muse JIT
+  leaf 48/60 busy main-thread samples, `Cpu::run` leaf 12/60; temporary
+  dispatch counters showed 62M compiled-region calls in 10 wall seconds
+  muse (65 instructions each, 98% `END`) and 44M AGC (30 each), with `jalr`
+  the last instruction of 65% / 52% of `END` exits — every return, call and
+  cross-page branch went back to the dispatch loop to look up an
+  already-compiled block. Larger cross-page regions (96 blocks) measured
+  flat first. A per-core direct-mapped chain table (32,768 x 32 B) now maps
+  a block pc to its compiled code at the internal label; a region leaving
+  to an outside pc probes it in generated code (pc, whole-block budget,
+  entry versions, `max_vidx` published by this bus) and jumps there in the
+  same call/frame, or returns to dispatch exactly as before. Only exits
+  that cannot have changed the interrupt test chain (`jalr`/`jal`/branch/
+  fall-through; CSR writes, `mret`, `wfi`, traps and helper
+  STOP/TRAP/DEFER/LEAVE still return); boundary pcs are never inserted and
+  the table clears with the compiled code. AArch64/wasm unchanged.
+  blocks_differential 8/8 plus a new cross-page call/return chain test,
+  bit-identical to the interpreter. HP alternating A/B board mode unpaced:
+  AGC guest@10wall old 268.109/268.109 s, new 290.769/291.799 s
+  (26.81x -> ~29.1x, ~+8.7%); muse guest@20wall old 76.061/77.067 s, new
+  84.400/84.489 s (3.80-3.85x -> 4.22x, ~+10.3%). See
+  `docs/core-speed-chain-report.md`.
