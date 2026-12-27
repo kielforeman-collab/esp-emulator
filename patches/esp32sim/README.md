@@ -804,3 +804,27 @@ other than the bridge window (destination decode error event).
   ~1.6-1.9: AGC guest@20wall old 586.522/571.744 s, new
   589.256/582.128 s (~+1.1% on pair means); muse within load noise.
   See `docs/core-speed-mmio-report.md`.
+- `0038-rv32-jit-edx-reg-cache.patch` (1 file, +46/-26): third
+  cached register (edx) in the RV32 x86-64 JIT's emission-local
+  RegCache. Non-shift register-register ops (add/sub/and/or/xor,
+  slt/sltu, mul/mulh/mulhu, sh*add, andn/orn/xnor, max/min family)
+  take rs2 in edx instead of ecx, so ecx keeps the guest register it
+  already holds across them: result (eax), previous operand (ecx)
+  and current operand (edx) stay live in host registers, and a
+  following shift, branch compare, load/store base or store value
+  reuses whichever holds its register instead of reloading from
+  `Cpu::x`. Shifts and div/rem keep rs2 in ecx (count/divisor);
+  mulh/mulhu/div and the bit-manip mask ops invalidate edx, which
+  they clobber; andn/orn now invalidate edx instead of ecx.
+  Guest registers still live in `Cpu::x`, every write stores
+  through, cache cleared wherever a helper or generated code
+  clobbers a cached register. AArch64/wasm unchanged. A variant
+  that chose edx only when ecx held a different register measured
+  flat on both firmwares and was rejected. riscv-rv32 all suites
+  pass (lib 28/28, blocks_differential 8/8 vs the interpreter
+  oracle, jit_atomics/csr_fpu/defer 5/5 each, jit_fast_mem 2/2,
+  semantics 46/46), esp32p4 lib 76/76, clippy riscv-rv32 clean.
+  HP alternating A/B board mode unpaced, guest@10wall: muse old
+  43.678/43.106 s, new 44.789/44.817 s (4.34x -> 4.48x, ~+3.3%);
+  AGC old 308.067/310.128 s, new 309.183/310.433 s (flat). See
+  `docs/core-speed-edx-report.md`.
