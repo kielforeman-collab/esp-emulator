@@ -675,3 +675,25 @@ other than the bridge window (destination decode error event).
   76.694/76.667 s (3.593x -> 3.833x, +6.7%); AGC flat within noise
   (both cores busy there, so it takes the already-folded batch path).
   See `docs/core-speed-scheduling-report.md`.
+- `0032-rv32-waiting-bulk-charge.patch` (3 files, +77/-0): waiting-core
+  bulk charge. Post-0031 profile (HP, AGC board mode unpaced, eu-stack
+  85 main-thread samples): memcpy 22%, `decode_for` 18%, `Cpu::run` 16%,
+  `defer_instruction` 11%, `step_outcome` 8% — and counters showed the
+  decode/defer/step leaves were one thing: a core that sleeps (WFI) early
+  in a batched round single-stepped the rest of its budget, fetch +
+  decode + defer-checking the sleeping pc every cycle (9.39M waiting
+  steps per 200k dispatches, vs 43M JIT instructions; block builds ~18,
+  version misses 0, JIT DEFER exits 1.6% of entries — decode was not
+  cache thrash). A waiting core with no interrupt presented only counts
+  in `step_outcome` (pc unmoved, nothing inside a run can present an
+  interrupt), so `block::run` and the non-block loop now charge the rest
+  of the budget at once, keeping the one defer check (armed batch still
+  stops uncounted in front of a device access) and the block-break /
+  boundary single-step stops. New `jit_defer` test: bulk bit-identical
+  to the step oracle, armed stop and boundary step preserved, both
+  dispatch loops. esp-soc 708 pass / 7 NAT UDP environmental. HP
+  alternating A/B board mode unpaced: AGC guest@10wall old
+  126.783/128.611 s, new 190.933/178.250 s (12.68-12.86x -> 17.82-19.09x,
+  ~+45%); muse guest@20wall flat (3.80/3.86x old, 3.85/3.85x new).
+  Frames per guest second unchanged (~59.9). See
+  `docs/core-speed-waiting-report.md`.
