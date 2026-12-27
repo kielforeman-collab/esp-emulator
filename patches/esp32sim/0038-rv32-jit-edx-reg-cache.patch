@@ -1,0 +1,167 @@
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 3b3a0a5c..f807a780 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -531,34 +531,49 @@ mod x64 {
+     fn xo(r: u8) -> u32 { offset_of!(Cpu, x) as u32 + 4 * r as u32 }
+     fn ld_eax(e: &mut E, r: u8) { if r == 0 { e.b(&[0x31, 0xc0]) } else { e.b(&[0x8b, 0x83]); e.i32(xo(r)); } }
+     fn ld_ecx(e: &mut E, r: u8) { if r == 0 { e.b(&[0x31, 0xc9]) } else { e.b(&[0x8b, 0x8b]); e.i32(xo(r)); } }
++    fn ld_edx(e: &mut E, r: u8) { if r == 0 { e.b(&[0x31, 0xd2]) } else { e.b(&[0x8b, 0x93]); e.i32(xo(r)); } }
+     fn st_eax(e: &mut E, r: u8) { if r != 0 { e.b(&[0x89, 0x83]); e.i32(xo(r)); } }
+ 
+-    /// Which guest register eax/ecx currently hold, within one block's
++    /// Which guest register eax/ecx/edx currently hold, within one block's
+     /// emission: a load of a register already there is skipped (or a
+     /// register move), which is the common accumulator/pointer chain.
+-    /// Guest registers still live in `Cpu::x` — every write stores through,
+-    /// so helpers, exits and block transitions see exact state; the cache
+-    /// is emission-local and cleared wherever generated code or a helper
+-    /// clobbers eax/ecx or writes a guest register behind it.
++    /// Non-shift register-register ops take rs2 in edx, so ecx keeps the
++    /// register it already holds across them — three guest registers stay
++    /// live in host registers (result, previous operand, current operand);
++    /// shifts still take rs2 in ecx, where the count must be. Guest
++    /// registers still live in `Cpu::x` — every write stores through, so
++    /// helpers, exits and block transitions see exact state; the cache is
++    /// emission-local and cleared wherever generated code or a helper
++    /// clobbers a cached register or writes a guest register behind it.
+     #[derive(Default, Clone, Copy)]
+-    struct RegCache { eax: Option<u8>, ecx: Option<u8> }
++    struct RegCache { eax: Option<u8>, ecx: Option<u8>, edx: Option<u8> }
+     impl RegCache {
+         fn ld_eax(&mut self, e: &mut E, r: u8) {
+             if r != 0 && self.eax == Some(r) { return; }
+             if r != 0 && self.ecx == Some(r) { e.b(&[0x89, 0xc8]); } // mov eax, ecx
++            else if r != 0 && self.edx == Some(r) { e.b(&[0x89, 0xd0]); } // mov eax, edx
+             else { ld_eax(e, r); }
+             self.eax = (r != 0).then_some(r);
+         }
+         fn ld_ecx(&mut self, e: &mut E, r: u8) {
+             if r != 0 && self.ecx == Some(r) { return; }
+             if r != 0 && self.eax == Some(r) { e.b(&[0x89, 0xc1]); } // mov ecx, eax
++            else if r != 0 && self.edx == Some(r) { e.b(&[0x89, 0xd1]); } // mov ecx, edx
+             else { ld_ecx(e, r); }
+             self.ecx = (r != 0).then_some(r);
+         }
++        fn ld_edx(&mut self, e: &mut E, r: u8) {
++            if r != 0 && self.edx == Some(r) { return; }
++            if r != 0 && self.eax == Some(r) { e.b(&[0x89, 0xc2]); } // mov edx, eax
++            else if r != 0 && self.ecx == Some(r) { e.b(&[0x89, 0xca]); } // mov edx, ecx
++            else { ld_edx(e, r); }
++            self.edx = (r != 0).then_some(r);
++        }
+         /// eax now holds guest `rd`'s new value (already stored through).
+         fn wrote_eax(&mut self, rd: u8) {
+             self.eax = (rd != 0).then_some(rd);
+             if self.ecx == Some(rd) { self.ecx = None; }
++            if self.edx == Some(rd) { self.edx = None; }
+         }
+         fn clear(&mut self) { *self = RegCache::default(); }
+     }
+@@ -745,6 +760,7 @@ mod x64 {
+                     p.insns += 1;
+                     if i.rs2 != 0 && cache.eax == Some(i.rs2) { e.b(&[0x41, 0x89, 0xc0]); } // mov r8d, eax
+                     else if i.rs2 != 0 && cache.ecx == Some(i.rs2) { e.b(&[0x41, 0x89, 0xc8]); } // mov r8d, ecx
++                    else if i.rs2 != 0 && cache.edx == Some(i.rs2) { e.b(&[0x41, 0x89, 0xd0]); } // mov r8d, edx
+                     else if i.rs2 == 0 { e.b(&[0x45, 0x31, 0xc0]); } else { e.b(&[0x44, 0x8b, 0x83]); e.i32(xo(i.rs2)); } // mov r8d, value
+                     cache.ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
+                     cache.clear();
+@@ -838,7 +854,9 @@ mod x64 {
+             Succ::Csr(t) => chain(e, Some(t), last, epilogue, true),
+             Succ::To(t) => transition(e, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+-                cache.ld_eax(e, rs1); cache.ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); // cmp eax, ecx
++                cache.ld_eax(e, rs1);
++                if rs2 != 0 && cache.edx == Some(rs2) { e.b(&[0x39, 0xd0]); } // cmp eax, edx
++                else { cache.ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); } // cmp eax, ecx
+                 let cc = match op { Op::Beq => CC_E, Op::Bne => CC_NE, Op::Blt => CC_L, Op::Bge => CC_GE, Op::Bltu => CC_B, _ => CC_AE };
+                 let t_label = e.label();
+                 e.jcc(cc, t_label);
+@@ -1513,6 +1531,8 @@ mod x64 {
+         use Op::*;
+         let imm = i.imm as u32;
+         let rr = |e: &mut E, cache: &mut RegCache| { cache.ld_eax(e, i.rs1); cache.ld_ecx(e, i.rs2); };
++        // rs2 in edx: ecx keeps its cached register across the op
++        let rd_ = |e: &mut E, cache: &mut RegCache| { cache.ld_eax(e, i.rs1); cache.ld_edx(e, i.rs2); };
+         match i.op {
+             Fence | Beq | Bne | Blt | Bge | Bltu | Bgeu => return,
+             Lui => { e.b(&[0xb8]); e.i32(imm); }
+@@ -1535,28 +1555,28 @@ mod x64 {
+             Srli => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xe8, (imm & 31) as u8]); }
+             Srai => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xf8, (imm & 31) as u8]); }
+             Rori => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xc8, (imm & 31) as u8]); }
+-            Add => { rr(e, cache); e.b(&[0x01, 0xc8]); }
+-            Sub => { rr(e, cache); e.b(&[0x29, 0xc8]); }
+-            And => { rr(e, cache); e.b(&[0x21, 0xc8]); }
+-            Or => { rr(e, cache); e.b(&[0x09, 0xc8]); }
+-            Xor => { rr(e, cache); e.b(&[0x31, 0xc8]); }
++            Add => { rd_(e, cache); e.b(&[0x01, 0xd0]); }
++            Sub => { rd_(e, cache); e.b(&[0x29, 0xd0]); }
++            And => { rd_(e, cache); e.b(&[0x21, 0xd0]); }
++            Or => { rd_(e, cache); e.b(&[0x09, 0xd0]); }
++            Xor => { rd_(e, cache); e.b(&[0x31, 0xd0]); }
+             Sll => { rr(e, cache); e.b(&[0xd3, 0xe0]); }
+             Srl => { rr(e, cache); e.b(&[0xd3, 0xe8]); }
+             Sra => { rr(e, cache); e.b(&[0xd3, 0xf8]); }
+             Rol => { rr(e, cache); e.b(&[0xd3, 0xc0]); }
+             Ror => { rr(e, cache); e.b(&[0xd3, 0xc8]); }
+             Slt | Sltu => {
+-                rr(e, cache); e.b(&[0x39, 0xc8]);
++                rd_(e, cache); e.b(&[0x39, 0xd0]); // cmp eax, edx
+                 e.b(&[0x0f, if i.op == Slt { 0x9c } else { 0x92 }, 0xc0, 0x0f, 0xb6, 0xc0]);
+             }
+-            Mul => { rr(e, cache); e.b(&[0x0f, 0xaf, 0xc1]); }                    // imul eax, ecx
+-            Mulh => { rr(e, cache); e.b(&[0xf7, 0xe9, 0x89, 0xd0]); }            // imul ecx; mov eax, edx
+-            Mulhu => { rr(e, cache); e.b(&[0xf7, 0xe1, 0x89, 0xd0]); }           // mul ecx; mov eax, edx
++            Mul => { rd_(e, cache); e.b(&[0x0f, 0xaf, 0xc2]); }                    // imul eax, edx
++            Mulh => { rd_(e, cache); cache.edx = None; e.b(&[0xf7, 0xea, 0x89, 0xd0]); } // imul edx; mov eax, edx
++            Mulhu => { rd_(e, cache); cache.edx = None; e.b(&[0xf7, 0xe2, 0x89, 0xd0]); } // mul edx; mov eax, edx
+             Div | Divu | Rem | Remu => {
+                 // x86 traps where RISC-V defines a result: divisor 0, INT_MIN / -1
+                 let signed = matches!(i.op, Div | Rem);
+                 let div = matches!(i.op, Div | Divu);
+-                rr(e, cache);
++                rr(e, cache); cache.edx = None;
+                 e.b(&[0x85, 0xc9]);                                       // test ecx, ecx
+                 let by0 = e.label(); e.jcc(CC_E, by0);
+                 let done = e.label();
+@@ -1579,13 +1599,13 @@ mod x64 {
+                 e.bind(done);
+             }
+             Sh1add | Sh2add | Sh3add => {
+-                rr(e, cache);
++                rd_(e, cache);
+                 let sh = match i.op { Sh1add => 1, Sh2add => 2, _ => 3 };
+-                e.b(&[0xc1, 0xe0, sh, 0x01, 0xc8]);                       // shl eax, sh; add eax, ecx
++                e.b(&[0xc1, 0xe0, sh, 0x01, 0xd0]);                       // shl eax, sh; add eax, edx
+             }
+-            Andn => { rr(e, cache); cache.ecx = None; e.b(&[0xf7, 0xd1, 0x21, 0xc8]); } // not ecx; and
+-            Orn => { rr(e, cache); cache.ecx = None; e.b(&[0xf7, 0xd1, 0x09, 0xc8]); }
+-            Xnor => { rr(e, cache); e.b(&[0x31, 0xc8, 0xf7, 0xd0]); }
++            Andn => { rd_(e, cache); cache.edx = None; e.b(&[0xf7, 0xd2, 0x21, 0xd0]); } // not edx; and eax, edx
++            Orn => { rd_(e, cache); cache.edx = None; e.b(&[0xf7, 0xd2, 0x09, 0xd0]); } // not edx; or eax, edx
++            Xnor => { rd_(e, cache); e.b(&[0x31, 0xd0, 0xf7, 0xd0]); } // xor eax, edx; not eax
+             Clz => {
+                 cache.ld_eax(e, i.rs1); e.b(&[0x85, 0xc0]);
+                 let nz = e.label(); e.jcc(CC_NE, nz);
+@@ -1603,16 +1623,16 @@ mod x64 {
+                 e.bind(done);
+             }
+             Max | Maxu | Min | Minu => {
+-                rr(e, cache); e.b(&[0x39, 0xc8]);                                // cmp eax, ecx
+-                let cc = match i.op { Max => 0x4c, Maxu => 0x42, Min => 0x4f, _ => 0x47 }; // cmovl/b/g/a eax, ecx
+-                e.b(&[0x0f, cc, 0xc1]);
++                rd_(e, cache); e.b(&[0x39, 0xd0]);                                // cmp eax, edx
++                let cc = match i.op { Max => 0x4c, Maxu => 0x42, Min => 0x4f, _ => 0x47 }; // cmovl/b/g/a eax, edx
++                e.b(&[0x0f, cc, 0xc2]);
+             }
+             SextB => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xbe, 0xc0]); }
+             SextH => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xbf, 0xc0]); }
+             ZextH => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xb7, 0xc0]); }
+             Rev8 => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xc8]); }
+             Bclr | Binv | Bset => {
+-                rr(e, cache);
++                rr(e, cache); cache.edx = None;
+                 e.b(&[0xba]); e.i32(1); e.b(&[0xd3, 0xe2]);               // mov edx, 1; shl edx, cl
+                 match i.op {
+                     Bclr => e.b(&[0xf7, 0xd2, 0x21, 0xd0]),               // not edx; and eax, edx
