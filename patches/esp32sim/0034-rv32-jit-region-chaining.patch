@@ -1,0 +1,462 @@
+diff --git a/riscv-rv32/src/block.rs b/riscv-rv32/src/block.rs
+index 00781343..42660645 100644
+--- a/riscv-rv32/src/block.rs
++++ b/riscv-rv32/src/block.rs
+@@ -23,7 +23,7 @@
+ use crate::bus::Bus;
+ use crate::decode::{decode_for, Comp, Insn, Op};
+ use crate::exec::{defer_instruction, exec_insn_inline, step_outcome, Trap};
+-use crate::jit::{Code, Ctx, Jit, NoCode, DEFER, STOP, TRAP};
++use crate::jit::{chain_index, ChainEntry, Code, Ctx, Jit, NoCode, CHAIN, CHAIN_EMPTY, CHAIN_ENTRIES, DEFER, STOP, TRAP};
+ use crate::state::Cpu;
+ use emu_core::core::pc_bit;
+ 
+@@ -82,9 +82,9 @@ pub struct Blocks {
+     jit: Option<Box<State>>,
+ }
+ 
+-/// A compiled block in `State::regions`: (code, length, code pages, versions,
+-/// highest version index its region checks).
+-type RegionEntry = (u32, usize, [u32; 2], [u32; 2], u32);
++/// A compiled block in `State::regions`: (code, internal code, length, code pages,
++/// versions, highest version index its region checks).
++type RegionEntry = (u32, u32, usize, [u32; 2], [u32; 2], u32);
+ 
+ /// What the JIT keeps per block table (EX269).
+ struct State {
+@@ -98,6 +98,9 @@ struct State {
+     slots: Vec<Slot>,
+     /// every compiled block's code by pc, so a block inside a compiled region is entered there
+     regions: std::collections::HashMap<u32, RegionEntry>,
++    /// chain table for compiled code leaving its region (`jit::ChainEntry`);
++    /// empty until the first compile, cleared with the code it points into
++    chain: Vec<ChainEntry>,
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -121,6 +124,14 @@ impl State {
+         if let Some(c) = self.code.as_mut() { c.reset(); }
+         self.regions.clear();
+         self.slots.fill(NO_SLOT);
++        self.chain.fill(CHAIN_EMPTY);
++    }
++    /// Offer a compiled block to chain probes, unless it sits on a boundary pc
++    /// (the dispatch loop must stop there; a bloom change flushes, clearing this).
++    fn chain_insert(&mut self, bloom: u64, entry: ChainEntry) {
++        if !CHAIN || bloom & pc_bit(entry.pc) != 0 { return; }
++        if self.chain.is_empty() { self.chain = vec![CHAIN_EMPTY; CHAIN_ENTRIES]; }
++        self.chain[chain_index(entry.pc)] = entry;
+     }
+ }
+ 
+@@ -136,7 +147,7 @@ fn settings() -> Option<u16> {
+ 
+ impl Default for Blocks {
+     fn default() -> Self {
+-        let jit = settings().map(|hot| Box::new(State { hot, compiled: 0, code: None, slots: Vec::new(), regions: Default::default() }));
++        let jit = settings().map(|hot| Box::new(State { hot, compiled: 0, code: None, slots: Vec::new(), regions: Default::default(), chain: Vec::new() }));
+         Blocks { on: true, entries: Vec::new(), victim: Vec::new(), arena: Vec::new(), isa: 0, builds: 0, flushes: 0, jit }
+     }
+ }
+@@ -304,15 +315,21 @@ fn build<B: Bus>(cpu: &mut Cpu, bus: &mut B, pc: u32, ei: usize) -> Option<(Entr
+ fn jit_code<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: usize) -> Option<Code> {
+     let b = &mut cpu.blocks;
+     let j = b.jit.as_deref_mut()?;
+-    let s = j.slots.get_mut(ei)?;
++    let mut s = *j.slots.get(ei)?;
+     if s.code >= UNCOMPILABLE {
+         if s.code == UNCOMPILABLE { return None; }
+         s.hits = s.hits.saturating_add(1);
++        j.slots[ei].hits = s.hits;
+         if s.hits < j.hot { return None; }
+         // inside a region compiled already, from the same bytes (versions) and as long
+         let e = &b.entries[ei];
+         match j.regions.get(&e.pc) {
+-            Some(&(code, n, vidx, ver, max_vidx)) if n == e.n as usize && vidx == e.vidx && ver == e.ver => { s.code = code; s.max_vidx = max_vidx; }
++            Some(&(code, internal, n, vidx, ver, max_vidx)) if n == e.n as usize && vidx == e.vidx && ver == e.ver => {
++                let pc = e.pc;
++                s.code = code; s.max_vidx = max_vidx;
++                j.slots[ei].code = code; j.slots[ei].max_vidx = max_vidx;
++                j.chain_insert(cpu.boundary_bloom, ChainEntry { pc, off: internal, vidx, ver, max_vidx, n: n as u32 });
++            }
+             _ => return jit_compile(cpu, bus, ei),
+         }
+     }
+@@ -346,11 +363,14 @@ fn jit_compile<B: Bus>(cpu: &mut Cpu, bus: &mut B, ei: usize) -> Option<Code> {
+         codes = j.code.as_mut()?.compile(&region);
+     }
+     let Ok(codes) = codes else { j.slots[ei].code = UNCOMPILABLE; return None; };
+-    for ((pc, n, vidx, ver), &code) in region.members().zip(&codes) { j.regions.insert(pc, (code, n, vidx, ver, max_vidx)); }
+-    j.slots[ei].code = codes[0];
++    for ((pc, n, vidx, ver), &(code, internal)) in region.members().zip(&codes) {
++        j.regions.insert(pc, (code, internal, n, vidx, ver, max_vidx));
++        j.chain_insert(cpu.boundary_bloom, ChainEntry { pc, off: internal, vidx, ver, max_vidx, n: n as u32 });
++    }
++    j.slots[ei].code = codes[0].0;
+     j.slots[ei].max_vidx = max_vidx;
+     j.compiled += 1;
+-    j.code.as_ref().map(|c| c.entry(codes[0]))
++    j.code.as_ref().map(|c| c.entry(codes[0].0))
+ }
+ 
+ /// One instruction through the interpreter, with `Core::run`'s stop tests.
+@@ -412,7 +432,11 @@ pub fn run<B: Bus>(cpu: &mut Cpu, bus: &mut B, budget: u32) -> (u32, Option<Trap
+         // a whole block, no hardware loop counting, no break pending: its compiled code
+         if cpu.blocks.jit.is_some() && n == e.n as u32 && cpu.hwlp_count[0] | cpu.hwlp_count[1] == 0 && !bus.block_break() {
+             if let Some(code) = jit_code(cpu, bus, ei) {
+-                let mut ctx = Ctx::new(bus);
++                let (chain, jit_base) = cpu.blocks.jit.as_deref().map_or((std::ptr::null(), std::ptr::null()), |j| {
++                    (if j.chain.is_empty() { std::ptr::null() } else { j.chain.as_ptr() },
++                     j.code.as_ref().map_or(std::ptr::null(), |c| c.base()))
++                });
++                let mut ctx = Ctx::new(bus, chain, jit_base);
+                 // SAFETY: the code is this core's (slots forget theirs whenever it is reset) and
+                 // the entry block's versions were just checked by `lookup`; `jit_code` checked
+                 // that every version index the region reads exists on this bus (a freshly
+@@ -650,6 +674,43 @@ mod bus_switch_tests {
+         if crate::jit::AVAILABLE { assert!(cpu.blocks.compiled() > 0, "the panic must come from a compiled helper, compiled={}", cpu.blocks.compiled()); }
+     }
+ 
++
++    /// A call to another page and its `jalr` return chain between regions
++    /// (x86-64) instead of returning to dispatch each time; state and counts
++    /// stay the interpreter's, budget cuts included, and the return pc is in
++    /// the chain table once compiled.
++    #[test]
++    fn jalr_return_chains_between_regions() {
++        // BASE: jal ra, BASE+0x1000; addi x5, x5, 1; jal x0, BASE
++        // BASE+0x1000: addi x6, x6, 1; jalr x0, ra, 0
++        let mut words = vec![0x0000_0013u32; 0x402];
++        words[0] = 0x0000_00ef | (1 << 12);          // jal ra, +0x1000
++        words[1] = 0x0012_8293;                      // addi x5, x5, 1
++        words[2] = 0xff9f_f06f;                      // jal x0, BASE (from BASE+8)
++        words[0x400] = 0x0013_0313;                  // addi x6, x6, 1
++        words[0x401] = 0x0000_8067;                  // jalr x0, ra, 0
++        for budget in [1u32, 2, 3, 4, 5, 7, 64, 1000] {
++            let mut compiled = Cpu::new(); compiled.blocks.set_jit_hot(1); compiled.pc = BASE;
++            let mut ram = Ram::new(&words, 1, false);
++            let ra = run(&mut compiled, &mut ram, budget);
++            let mut interpreted = Cpu::new(); interpreted.blocks.set_jit_hot(u16::MAX); interpreted.pc = BASE;
++            let mut ram = Ram::new(&words, 1, false);
++            let rb = run(&mut interpreted, &mut ram, budget);
++            assert_eq!(ra, rb, "budget {budget}");
++            assert_eq!((compiled.x, compiled.pc, compiled.insn_count, compiled.retired_count),
++                       (interpreted.x, interpreted.pc, interpreted.insn_count, interpreted.retired_count), "budget {budget}");
++        }
++        let mut cpu = Cpu::new(); cpu.blocks.set_jit_hot(1); cpu.pc = BASE;
++        let mut ram = Ram::new(&words, 1, false);
++        assert_eq!(run(&mut cpu, &mut ram, 5000), (5000, None));
++        assert_eq!(cpu.x[5], cpu.x[6]);
++        if crate::jit::CHAIN {
++            let j = cpu.blocks.jit.as_deref().expect("jit state");
++            assert_eq!(j.chain[chain_index(BASE + 4)].pc, BASE + 4, "return pc offered to chain probes");
++            assert_eq!(j.chain[chain_index(BASE + 0x1000)].pc, BASE + 0x1000, "callee offered to chain probes");
++        }
++    }
++
+     /// Two pcs in the same set (the old direct map aliased every 128 KiB) both stay
+     /// cached: alternating lookups build each once, not on every switch.
+     #[test]
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index 7248d353..409b987d 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -31,6 +31,16 @@
+ //!   after a helper as the loop would end it: on a trap, on `block_break`, after a hardware-loop
+ //!   instruction, and (checked in the compiled code) after a store that moved its block's code
+ //!   versions with instructions left in the block.
++//! - On x86-64 a region that would leave to a pc outside itself (a `jalr` return, a call or
++//!   branch to another page) first probes the core's chain table (`ChainEntry`): a hit whose
++//!   block fits the budget whole, whose code versions still match and whose version indices
++//!   this bus publishes jumps straight to that block's compiled code inside the same call,
++//!   with the same frame, counters and budget accounting, instead of returning to the
++//!   dispatch loop to look the same block up again. Only exits that cannot have changed the
++//!   interrupt test chain (`jalr`, `jal`, branches, fall-through): a CSR write, `mret`, `wfi`
++//!   or trap still returns, as do `STOP`/`TRAP`/`DEFER`/`LEAVE`. A boundary pc is never
++//!   inserted, and the table is cleared whenever the compiled code is forgotten, so a hit is
++//!   exactly the block the dispatch loop would have entered.
+ //! - Counters (`insn_count`, `cycle_count`, `retired_count`) are added per block, before
+ //!   `h_exec` (which may read them) and at every exit. `note_pc` is made before every access (in
+ //!   the helpers) and for the last instruction at exit (`Ctx::last_pc`).
+@@ -89,6 +99,35 @@ const MAX_BLOCKS: usize = 24;
+ #[derive(Clone, Copy)]
+ pub struct Code(*const u8);
+ 
++/// One chain-table slot: a compiled block another region may jump to directly
++/// (see the module header). `pc` is `u32::MAX` when empty; `off` is the block's
++/// code inside the JIT mapping, at its internal label (the frame the caller
++/// already set up), not its dispatch prologue.
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct ChainEntry {
++    pub pc: u32,
++    pub off: u32,
++    pub vidx: [u32; 2],
++    pub ver: [u32; 2],
++    /// highest `page_versions` index the target region reads unchecked
++    pub max_vidx: u32,
++    /// instructions in the target block: it is only entered whole
++    pub n: u32,
++}
++const _: () = assert!(std::mem::size_of::<ChainEntry>() == 32
++    && std::mem::offset_of!(ChainEntry, off) == 4 && std::mem::offset_of!(ChainEntry, vidx) == 8
++    && std::mem::offset_of!(ChainEntry, ver) == 16 && std::mem::offset_of!(ChainEntry, max_vidx) == 24
++    && std::mem::offset_of!(ChainEntry, n) == 28);
++pub const CHAIN_EMPTY: ChainEntry = ChainEntry { pc: u32::MAX, off: 0, vidx: [0; 2], ver: [0; 2], max_vidx: 0, n: 0 };
++/// Chain slots per core (direct-mapped; a collision evicts, the dispatch loop
++/// re-inserts on the next compile or region hit).
++pub const CHAIN_ENTRIES: usize = 1 << 15;
++/// The chain slot a pc probes; the x86-64 stub computes the same hash.
++pub(crate) fn chain_index(pc: u32) -> usize { (pc.wrapping_mul(0x9E37_79B1) >> 17) as usize & (CHAIN_ENTRIES - 1) }
++/// Whether this backend emits chain probes (x86-64; the others return to dispatch).
++pub const CHAIN: bool = cfg!(all(target_arch = "x86_64", target_os = "linux"));
++
+ /// What compiled code and its helpers share for one call.
+ #[repr(C)]
+ pub struct Ctx {
+@@ -105,15 +144,22 @@ pub struct Ctx {
+     /// the running hart's own reservation word (`Bus::fast_reservation`), or null
+     pub resv: *mut u32,
+     pub trap: Option<Trap>,
++    /// the core's chain table (`CHAIN_ENTRIES` slots), or null where unused
++    pub chain: *const ChainEntry,
++    /// the JIT mapping's base, for a chain entry's `off`
++    pub jit_base: *const u8,
++    /// `Bus::page_versions` length on this bus (a chain hit's `max_vidx` must be below it)
++    pub pv_len: u32,
+ }
+ 
+ /// The probe table for a bus with no fast memory: every entry empty, every probe a miss.
+ static EMPTY_TLB: [TlbEntry; TLB_ENTRIES] = [TlbEntry::EMPTY; TLB_ENTRIES];
+ 
+ impl Ctx {
+-    pub fn new<B: Bus>(bus: &mut B) -> Ctx {
++    pub fn new<B: Bus>(bus: &mut B, chain: *const ChainEntry, jit_base: *const u8) -> Ctx {
+         let tlb = bus.fast_mem().map_or(EMPTY_TLB.as_ptr(), |f| f.tlb);
+-        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), resv: bus.fast_reservation(), trap: None }
++        Ctx { last_pc: 0, pv: bus.page_versions().as_ptr(), tlb, watch: bus.fast_store_watch(), resv: bus.fast_reservation(), trap: None,
++              chain, jit_base, pv_len: bus.page_versions().len() as u32 }
+     }
+ }
+ 
+@@ -241,8 +287,11 @@ fn kind(op: Op) -> Kind {
+ /// Where execution goes after a block.
+ #[derive(Clone, Copy)]
+ enum Succ {
+-    /// the last instruction set the pc (`jalr`, the interpreter's instructions): leave
++    /// the last instruction set the pc and may have changed the interrupt test
++    /// (a CSR write, `mret`, `wfi`, a trap): leave
+     Gone,
++    /// `jalr` set the pc: leave, or chain to the target's compiled block (x86-64)
++    Jalr,
+     /// on to `pc` (a block cut short, or `jal`)
+     To(u32),
+     /// a conditional branch on (rs1, rs2)
+@@ -259,14 +308,14 @@ impl RBlock {
+         let succ = match last.op {
+             Op::Jal => Succ::To(last.imm as u32),
+             Op::Beq | Op::Bne | Op::Blt | Op::Bge | Op::Bltu | Op::Bgeu => Succ::Branch { op: last.op, rs1: last.rs1, rs2: last.rs2, taken: last.imm as u32, not: next },
++            Op::Jalr => Succ::Jalr,
+             _ if ends_block(&last) => Succ::Gone,
+-            Op::Jalr => Succ::Gone,
+             _ => Succ::To(next),
+         };
+         RBlock { pc, insns: insns.to_vec(), vidx, ver, succ }
+     }
+     fn targets(&self) -> Vec<u32> {
+-        match self.succ { Succ::Gone => vec![], Succ::To(t) => vec![t], Succ::Branch { taken, not, .. } => vec![not, taken] }
++        match self.succ { Succ::Gone | Succ::Jalr => vec![], Succ::To(t) => vec![t], Succ::Branch { taken, not, .. } => vec![not, taken] }
+     }
+     fn last_pc(&self) -> u32 { self.insns[..self.insns.len() - 1].iter().fold(self.pc, |p, i| p.wrapping_add(i.len as u32)) }
+ }
+@@ -408,6 +457,8 @@ mod x64 {
+             Some(off as u32)
+         }
+         pub fn entry(&self, code: u32) -> Code { Code(self.base.wrapping_add(code as usize)) }
++        /// The mapping's base, for chain entries' offsets.
++        pub fn base(&self) -> *const u8 { self.base }
+         /// # Safety
+         /// `code` must come from `entry` of a live `Jit` since its last `reset`, for a block
+         /// that is still the one in memory (the caller's version check).
+@@ -417,14 +468,14 @@ mod x64 {
+             let f: F<B> = std::mem::transmute::<*const u8, F<B>>(code.0);
+             f(cpu, bus, &h, ctx, budget)
+         }
+-        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<(u32, u32)>, NoCode> {
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+             // `popcnt` is not in the x86-64 baseline: without it `cpop` takes the
+             // interpreter helper instead of emitting an instruction that would SIGILL.
+-            let (code, entries) = emit(r, &tables, std::is_x86_feature_detected!("popcnt"), std::is_x86_feature_detected!("sse4.1"));
++            let (code, entries, internals) = emit(r, &tables, std::is_x86_feature_detected!("popcnt"), std::is_x86_feature_detected!("sse4.1"));
+             let off = self.write(&code).ok_or(NoCode::Full)?;
+             self.tables.extend(tables);
+-            Ok(entries.into_iter().map(|e| off + e as u32).collect())
++            Ok(entries.into_iter().zip(internals).map(|(e, i)| (off + e as u32, off + i as u32)).collect())
+         }
+     }
+ 
+@@ -513,7 +564,7 @@ mod x64 {
+         e.b(&[0x4d, 0x8b, 0x5a, 8]);                // mov r11, [r10+base]
+     }
+ 
+-    fn emit(r: &Region, tables: &[Box<[Insn]>], popcnt: bool, sse41: bool) -> (Vec<u8>, Vec<usize>) {
++    fn emit(r: &Region, tables: &[Box<[Insn]>], popcnt: bool, sse41: bool) -> (Vec<u8>, Vec<usize>, Vec<usize>) {
+         let mut e = E::new();
+         let epilogue = e.label();
+         let labels: Vec<Label> = r.blocks.iter().map(|_| e.label()).collect();
+@@ -557,7 +608,9 @@ mod x64 {
+         e.bind(epilogue);
+         e.b(&[0x48, 0x83, 0xc4, 48]);               // add rsp, 48
+         e.b(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5b, 0xc3]);
+-        (e.finish(), entries)
++        // each block's internal label: where a chain probe lands, frame already set up
++        let internals = labels.iter().map(|l| e.labels[l.0 as usize].expect("bound")).collect();
++        (e.finish(), entries, internals)
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+@@ -722,6 +775,7 @@ mod x64 {
+         let last = b.last_pc();
+         match b.succ {
+             Succ::Gone => { set_last(e, last); e.b(&[0x44, 0x89, 0xf8]); e.jmp(epilogue); }
++            Succ::Jalr => chain(e, None, last, epilogue),
+             Succ::To(t) => transition(e, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 ld_eax(e, rs1); ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); // cmp eax, ecx
+@@ -744,8 +798,53 @@ mod x64 {
+             check_versions(e, b, out);
+             e.jmp(labels[m]);
+             e.bind(out);
++            leave(e, t, last, epilogue);
++        } else {
++            chain(e, Some(t), last, epilogue);
++        }
++    }
++
++    /// Leave to `pc` (an immediate, or `cpu.pc` for `jalr`, which already set it),
++    /// probing the chain table first: on a hit that fits the budget whole with its
++    /// code versions current, jump to the target block's internal label in this
++    /// same frame (`r15` used, `[rsp+REM]` left, counters flushed by the caller);
++    /// on any miss, return to the dispatch loop exactly as `leave` does. The
++    /// checks are the dispatch loop's own for entering that block: whole-block
++    /// budget, entry versions, and every version index the target region reads
++    /// published by this bus (`max_vidx < pv_len`). Boundary pcs are never
++    /// inserted, and this exit cannot have changed the interrupt test, so no
++    /// further test is owed. Clobbers rax/rcx/rdx/r10 only.
++    fn chain(e: &mut E, pc: Option<u32>, last: u32, epilogue: Label) {
++        set_last(e, last);
++        let fail = e.label();
++        match pc {
++            Some(t) => { e.b(&[0xb9]); e.i32(t); }                    // mov ecx, t
++            None => { e.b(&[0x8b, 0x8b]); e.i32(offset_of!(Cpu, pc) as u32); } // mov ecx, [rbx+pc]
++        }
++        e.b(&[0x89, 0xc8, 0x69, 0xc0]); e.i32(0x9E37_79B1);           // mov eax, ecx; imul eax, eax, hash
++        e.b(&[0xc1, 0xe8, 17, 0xc1, 0xe0, 5]);                        // shr eax, 17; shl eax, 5 (32-byte slot)
++        e.b(&[0x49, 0x8b, 0x96]); e.i32(offset_of!(Ctx, chain) as u32); // mov rdx, [r14+chain]
++        e.b(&[0x48, 0x85, 0xd2]); e.jcc(CC_E, fail);                  // test rdx, rdx; je fail
++        e.b(&[0x4c, 0x8d, 0x14, 0x02]);                               // lea r10, [rdx+rax]
++        e.b(&[0x41, 0x39, 0x0a]); e.jcc(CC_NE, fail);                 // cmp [r10+pc], ecx; jne fail
++        e.b(&[0x41, 0x8b, 0x42, 28]);                                 // mov eax, [r10+n]
++        e.b(&[0x39, 0x44, 0x24, REM]); e.jcc(CC_B, fail);             // cmp [rsp+REM], eax; jb fail
++        e.b(&[0x48, 0x8b, 0x44, 0x24, PV]);                           // mov rax, [rsp+PV]
++        for (vidx, ver) in [(8u8, 16u8), (12, 20)] {
++            e.b(&[0x41, 0x8b, 0x4a, vidx]);                           // mov ecx, [r10+vidx]
++            e.b(&[0x8b, 0x0c, 0x88]);                                 // mov ecx, [rax+rcx*4]
++            e.b(&[0x41, 0x3b, 0x4a, ver]); e.jcc(CC_NE, fail);         // cmp ecx, [r10+ver]; jne fail
+         }
+-        leave(e, t, last, epilogue);
++        e.b(&[0x41, 0x8b, 0x42, 24]);                                 // mov eax, [r10+max_vidx]
++        e.b(&[0x41, 0x3b, 0x86]); e.i32(offset_of!(Ctx, pv_len) as u32); // cmp eax, [r14+pv_len]
++        e.jcc(CC_AE, fail);                                           // jae fail
++        e.b(&[0x41, 0x8b, 0x42, 4]);                                  // mov eax, [r10+off]
++        e.b(&[0x49, 0x03, 0x86]); e.i32(offset_of!(Ctx, jit_base) as u32); // add rax, [r14+jit_base]
++        e.b(&[0xff, 0xe0]);                                           // jmp rax
++        e.bind(fail);
++        if let Some(t) = pc { set_pc(e, t); }
++        e.b(&[0x44, 0x89, 0xf8]);                                     // mov eax, r15d (used)
++        e.jmp(epilogue);
+     }
+ 
+ 
+@@ -1510,10 +1609,11 @@ mod none {
+     pub struct Jit;
+     impl Jit {
+         pub fn new() -> Option<Box<Jit>> { None }
+-        pub fn compile(&mut self, _r: &Region) -> Result<Vec<u32>, NoCode> { Err(NoCode::Refused) }
++        pub fn compile(&mut self, _r: &Region) -> Result<Vec<(u32, u32)>, NoCode> { Err(NoCode::Refused) }
+         pub fn reset(&mut self) {}
+         pub fn bytes(&self) -> usize { 0 }
+         pub fn entry(&self, code: u32) -> Code { Code(code as usize as *const u8) }
++        pub fn base(&self) -> *const u8 { std::ptr::null() }
+         /// # Safety
+         /// Never called: no code exists.
+         pub unsafe fn call<B: Bus>(_code: Code, _cpu: &mut Cpu, _bus: &mut B, _ctx: &mut Ctx, _budget: u32) -> u64 { unreachable!() }
+@@ -1600,6 +1700,8 @@ mod a64 {
+ 
+         /// The block's code `compile` returned as `code`.
+         pub fn entry(&self, code: u32) -> Code { Code(self.base.wrapping_add(code as usize)) }
++        /// The mapping's base, for chain entries' offsets.
++        pub fn base(&self) -> *const u8 { self.base }
+ 
+         /// Run the region at `code` with `budget` instructions left (at least its entry block's).
+         /// # Safety
+@@ -1614,12 +1716,12 @@ mod a64 {
+ 
+         /// Compile a region: the code of each of its blocks as an entry (`Region::members`
+         /// order). Refused when the layout does not fit the encodings used.
+-        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<(u32, u32)>, NoCode> {
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+             let (words, entries) = emit(r, &tables).ok_or(NoCode::Refused)?;
+             let off = self.write(&words).ok_or(NoCode::Full)?;
+             self.tables.extend(tables);
+-            Ok(entries.into_iter().map(|w| off + 4 * w as u32).collect())
++            Ok(entries.into_iter().map(|w| { let e = off + 4 * w as u32; (e, e) }).collect())
+         }
+     }
+ 
+@@ -1807,7 +1909,7 @@ mod a64 {
+         a.sub_imm(REM, REM, n as u32);
+         let last = b.last_pc();
+         match b.succ {
+-            Succ::Gone => { set_last(a, last); a.mov(0, DONE); a.b(epilogue); }
++            Succ::Gone | Succ::Jalr => { set_last(a, last); a.mov(0, DONE); a.b(epilogue); }
+             Succ::To(t) => transition(a, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 ld(a, 0, rs1); ld(a, 1, rs2); a.cmp(0, 1);
+@@ -2019,6 +2121,7 @@ mod wasm {
+         /// The block's code `compile` returned as `code`: its module's table index times 32 plus
+         /// the block.
+         pub fn entry(&self, code: u32) -> Code { Code(code as usize as *const u8) }
++        pub fn base(&self) -> *const u8 { std::ptr::null() }
+ 
+         /// # Safety
+         /// `code` must come from `entry` of a live `Jit` since its last `reset`, for a block that
+@@ -2033,7 +2136,7 @@ mod wasm {
+         }
+ 
+         /// Compile a region: the code of each of its blocks as an entry (`Region::members`).
+-        pub fn compile(&mut self, r: &Region) -> Result<Vec<u32>, NoCode> {
++        pub fn compile(&mut self, r: &Region) -> Result<Vec<(u32, u32)>, NoCode> {
+             if r.blocks.len() > 32 { return Err(NoCode::Refused); }
+             if self.slots.len() >= MAX_MODULES { return Err(NoCode::Full); }
+             let tables: Vec<Box<[Insn]>> = r.blocks.iter().map(|b| b.insns.clone().into_boxed_slice()).collect();
+@@ -2045,7 +2148,7 @@ mod wasm {
+             self.slots.push(idx);
+             self.bytes += module.len();
+             self.tables.extend(tables);
+-            Ok((0..r.blocks.len() as u32).map(|k| idx << 5 | k).collect())
++            Ok((0..r.blocks.len() as u32).map(|k| { let e = idx << 5 | k; (e, e) }).collect())
+         }
+     }
+ 
+@@ -2207,7 +2310,7 @@ mod wasm {
+         w.lget(REM); w.i32c(n as u32); w.op(0x6b); w.lset(REM);
+         let last = b.last_pc();
+         match b.succ {
+-            Succ::Gone => { w.last_pc(last); w.lget(DONE); w.op(0xad); w.op(0x0f); }
++            Succ::Gone | Succ::Jalr => { w.last_pc(last); w.lget(DONE); w.op(0xad); w.op(0x0f); }
+             Succ::To(t) => transition(w, r, t, last, depth),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+                 let cmp = match op { Op::Beq => 0x46, Op::Bne => 0x47, Op::Blt => 0x48, Op::Bge => 0x4e, Op::Bltu => 0x49, _ => 0x4f };
