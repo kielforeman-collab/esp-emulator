@@ -1,0 +1,186 @@
+diff --git a/esp-periph/src/mmio.rs b/esp-periph/src/mmio.rs
+index 88840aa1..da935b8c 100644
+--- a/esp-periph/src/mmio.rs
++++ b/esp-periph/src/mmio.rs
+@@ -37,6 +37,11 @@ pub trait Dispatch {
+     /// CPU cycles until the earliest timer deadline (conservative by one device tick), or
+     /// `u32::MAX` when nothing is armed.
+     fn cycles_until_deadline(&self) -> u32;
++    /// CPU cycles until one block's device deadline, on the same terms as
++    /// `cycles_until_deadline` (its contribution to that minimum), or `None`
++    /// when that device has no deadline armed. An optional device answers
++    /// only while configured, as in the walk.
++    fn deadline_of(&self, block: u32) -> Option<u64>;
+     /// (block, name) of every modelled device, for tools and docs.
+     fn devices() -> &'static [(u32, &'static str)];
+     /// Switch debug output on for every device whose name starts with `area` (case-insensitive).
+@@ -295,6 +300,26 @@ macro_rules! device_set {
+                 } )*
+                 best.min(u32::MAX as u64) as u32
+             }
++            #[inline]
++            #[allow(unreachable_patterns)]
++            fn deadline_of(&self, block: u32) -> Option<u64> {
++                // First table entry for the block wins, as in dispatch: a
++                // range-limited entry in front of a full-block one answers
++                // for the block (the later arm is unreachable), and an
++                // alias answers for its device.
++                match block {
++                    $( $block => {
++                        if $crate::__optional!($($alias)?)
++                            && !$crate::DeviceSet::misc(self).active_optional.contains(&block) { return None; }
++                        if !$crate::Device::has_deadline(&self.$($f)+) { return None; }
++                        $crate::Device::next_deadline(&self.$($f)+).map(|t| {
++                            let div = $crate::__divider(&Self::CLOCKS, match $crate::Device::clock(&self.$($f)+) { Some(c) => c, None => $crate::__ClockDomain::Cpu });
++                            t.saturating_sub(1) * div
++                        })
++                    }, )*
++                    _ => None,
++                }
++            }
+             fn devices() -> &'static [(u32, &'static str)] { &[$(($block, $name)),*] }
+             fn debug(&mut self, area: &str, on: bool) {
+                 let area = area.to_ascii_lowercase();
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 6f74ec68..b181aec4 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -487,6 +487,7 @@ impl SocBus {
+     }
+ 
+     fn periph_write(&mut self, addr: u32, v: u32, size: u32) {
++        let owed = self.tick_pending;
+         self.flush_ticks_unbudgeted();   // exact time; the budget is re-derived below
+         let a = self.clic_view(addr & !3);
+         let merge = |old: u32| match size {
+@@ -517,13 +518,14 @@ impl SocBus {
+         }
+         // the store that asks for a software reset is where ASSIST_DEBUG finds this core
+         if !resetting && self.periph.lp.sw_reset { self.reset_request = Some((self.cur_core, self.periph.misc.cur_pc)); }
+-        if self.periph.spi_exec { self.run_spi(); }
+-        if self.periph.psram_exec { self.run_psram(); }
+-        if self.periph.sdmmc.pending() { self.run_sdmmc(); }
++        let mut side_effects = false;
++        if self.periph.spi_exec { side_effects = true; self.run_spi(); }
++        if self.periph.psram_exec { side_effects = true; self.run_psram(); }
++        if self.periph.sdmmc.pending() { side_effects = true; self.run_sdmmc(); }
+         // A GP-SPI transfer reaches the board now, after the GPIO edges before it (a panel's D/C
+         // line is a GPIO the driver sets right before each transaction).
+-        if self.periph.spi2.dma_tx_pending.is_some() { self.spi2_dma_tx(); }
+-        if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { self.deliver_board_events(); }
++        if self.periph.spi2.dma_tx_pending.is_some() { side_effects = true; self.spi2_dma_tx(); }
++        if self.periph.spi2.has_pending_transfer() || !self.periph.gpio.g.changes.is_empty() { side_effects = true; self.deliver_board_events(); }
+         // Interrupt delivery has latency on silicon. The mask ROM's uart_buff_switch enables a UART's interrupt just before
+         // it stores which UART its handler serves; an immediate interrupt runs the handler for the previous one.
+         // Only newly enabled sources wait (`EnaLatency::on_write`); a mask takes effect at once.
+@@ -538,7 +540,13 @@ impl SocBus {
+         // deadline, no bus side effect: ASSIST_DEBUG, CACHE, SHA, INTMTX,
+         // IO_MUX, HP_SYS), in which case the absolute deadline the budget was
+         // derived from still stands and only the elapsed cycles come off it.
+-        if !matches!(a >> 12, 0x3ff06 | 0x3ff10 | 0x50091 | 0x500d6 | 0x500e1 | 0x500e5) || !self.rebudget() {
++        // Any other write re-derives incrementally (`rebudget_after_write`):
++        // only the written device can have armed an earlier deadline, so
++        // asking it alone replaces the full deadline walk on most writes
++        // (58% of budget refreshes in an AGC run, all with the deadline
++        // still in the future).
++        if matches!(a >> 12, 0x3ff06 | 0x3ff10 | 0x50091 | 0x500d6 | 0x500e1 | 0x500e5) && self.rebudget() {
++        } else if !self.rebudget_after_write(a >> 12, side_effects, owed) {
+             self.refresh_tick_budget();
+         }
+     }
+@@ -1414,6 +1422,54 @@ impl SocBus {
+         true
+     }
+ 
++    /// Re-derive the budget after a register write without rescanning every
++    /// device's deadline. The standing `budget_until` is at or before every
++    /// device's absolute deadline and every side schedule (UART pacing, a
++    /// timed SD event, the board) as of the last refresh, and delivering
++    /// owed time does not move an absolute deadline earlier (the same
++    /// invariant `flush_ticks` rebudgets on), so after a write only three
++    /// things can pull the budget in: the written device arming an earlier
++    /// deadline, a side schedule falling due sooner, and a cadence device
++    /// activating under a budget longer than its 256-cycle cap. Ask those
++    /// three and the result is the refresh budget, except that a write
++    /// disarming the device the budget was derived from does not extend it
++    /// — the flush at the old deadline refreshes then, as `rebudget` does.
++    ///
++    /// False (refresh instead) when the deadline has been reached, when a
++    /// bus side effect ran during the write (SPI/PSRAM command, SDMMC, a
++    /// GP-SPI transfer or board events: those reach devices other than the
++    /// one written), or when the block written is a clock/reset controller
++    /// whose registers move other devices' clocks or reset them
++    /// (HP_SYS_CLKRST, the LP system blocks).
++    fn rebudget_after_write(&mut self, block: u32, side_effects: bool, owed: u32) -> bool {
++        if side_effects || matches!(block, 0x500e6 | 0x50110..=0x50112) { return false; }
++        if self.budget_until <= self.cycles { return false; }
++        let sooner = (self.uart_busy && self.uart_deadline().is_some_and(|d| self.cycles + d < self.budget_until))
++            || self.periph.sdmmc.timed
++            || self.board.next_deadline().is_some_and(|d| d < self.budget_until);
++        if sooner { return false; }
++        let mut budget = self.budget_until - self.cycles;
++        if let Some(cand) = esp_periph::Dispatch::deadline_of(&self.periph, block) {
++            budget = budget.min(cand.max(1));
++        }
++        // The cadence scan itself is skippable when nothing was flushed
++        // into the devices before the write and the block written cannot
++        // activate a cadence device: cadence state is then what the last
++        // refresh (or the flush that rebudgeted) already capped for, and
++        // a budget over the 256 cap proves it was inactive. The blocks
++        // that can activate one are the cadence list's own: I2S, GP-SPI,
++        // GPIO, USB-OTG, SDMMC, DW-GDMA, EMAC, LCD_CAM (SPI/PSRAM command
++        // execution is a side effect above; the board's edge use is fixed
++        // at attach).
++        let cadence_block = matches!(block,
++            0x50000 | 0x50081 | 0x50083 | 0x50098 | 0x50099 | 0x500c6 | 0x500c7
++            | 0x500d0 | 0x500dc | 0x500e0);
++        if budget > 256 && (owed != 0 || cadence_block) && self.cadence_active() { budget = 256; }
++        self.budget_until = self.cycles + budget;
++        self.tick_budget = budget as u32;
++        true
++    }
++
+     pub fn refresh_tick_budget(&mut self) {
+         self.flush_ticks_unbudgeted();
+         let cap: u64 = if self.cadence_active() { 256 } else { 4_194_304 };
+@@ -2244,6 +2300,40 @@ mod tests {
+         assert_eq!(b.tick_budget as u64, b.budget_until - b.cycles);
+     }
+ 
++    /// A write that arms a deadline pulls the budget in to exactly that
++    /// device's deadline (asked alone, not by rescanning every device); a
++    /// write to a device with no deadline leaves the absolute deadline
++    /// standing; disarming the device the budget was derived from does not
++    /// extend it — the flush at the old deadline refreshes instead.
++    #[test]
++    fn write_rebudgets_from_the_written_device_alone() {
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.refresh_tick_budget();
++        let until = b.budget_until;
++        assert!(until > b.cycles + 400_000, "quiet bus: {until}");
++        // UART0 has no deadline: the absolute deadline stands.
++        b.write32(0x500c_a004, 0).unwrap();
++        assert_eq!(b.budget_until, until, "deadline-neutral write");
++        // Arm the systimer tick (1 ms periodic, as IDF programs it): the
++        // budget pulls in to the systimer's own deadline, which is also
++        // what a full refresh derives.
++        let st = 0x500e_2000;
++        b.write32(st, 0xfd80_0002).unwrap();
++        b.write32(st + 0x34, 0xc000_3e80).unwrap();
++        b.write32(st + 0x50, 1).unwrap();
++        let cand = esp_periph::Dispatch::deadline_of(&b.periph, 0x500e2).expect("systimer armed");
++        assert_eq!(b.budget_until, b.cycles + cand.max(1), "pulled in to the written device");
++        assert_eq!(b.tick_budget as u64, cand.max(1));
++        assert_eq!(b.periph.cycles_until_timer() as u64, cand, "the walk agrees");
++        // Disarm it: the budget does not extend past the old deadline.
++        let armed_until = b.budget_until;
++        b.write32(st, 0).unwrap();
++        assert_eq!(b.budget_until, armed_until, "disarm does not extend");
++        // Ticking to the old deadline flushes and refreshes past it.
++        b.tick(b.tick_budget);
++        assert!(b.budget_until > armed_until, "flush refreshed: {} > {armed_until}", b.budget_until);
++    }
++
+     /// A systimer period that elapses while no register is written (both cores
+     /// in `wait_for_intr`, the FreeRTOS idle task) must still mark the lines
+     /// dirty, every period: `devices` used to drop `Dispatch::tick`'s

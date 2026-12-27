@@ -847,3 +847,30 @@ other than the bridge window (destination decode error event).
   280.250/292.617 s, new 293.161/297.128 s (~+3.0% on means);
   muse flat within load noise (four pairs, means 41.94 -> 41.81
   guest s). See `docs/core-speed-flush-report.md`.
+- `0040-incremental-budget-refresh.patch` (2 files, +121/-6): the
+  budget-refresh deadline walk. `periph_write` refreshed the tick
+  budget after nearly every register write, rescanning every
+  device's deadline (AGC counters: 56% of 2.10M refreshes came
+  from the write path, all with the standing deadline still in
+  the future, 5.27 `has_deadline` devices asked per refresh).
+  Only the written device can have armed an earlier deadline, so
+  the P4 bus now rebudgets incrementally: it keeps the standing
+  `budget_until`, pulls it in to the written device's deadline
+  (new `Dispatch::deadline_of(block)` in the `device_set!` macro,
+  same terms as the walk), and refuses to a full refresh when
+  the deadline has been reached, a bus side effect ran (SPI/PSRAM
+  command, SDMMC, GP-SPI, board events), a side schedule falls
+  due sooner, or a clock/reset controller was written. A cadence
+  activation under a long budget pulls it to the 256 cap; the
+  cadence scan is skipped when nothing was flushed and the block
+  cannot activate a cadence device. The result is exactly the
+  refresh budget except that disarming the budget's device does
+  not extend it (the flush at the old deadline refreshes, as the
+  existing `rebudget` shortcut behaved). esp32p4 lib 77/77 (one
+  new test), esp-periph lib 208/208, esp32s3 lib 198/198, esp-soc
+  708 pass / 7 NAT environmental, clippy only the pre-existing
+  esp32p4 warning. HP alternating ABBA board mode unpaced,
+  guest@10wall, load ~1.4-2.6: muse means 39.15 -> 39.73 guest s
+  (~+1.5%, ten runs each), AGC means 270.51 -> 274.40 (~+1.4%);
+  frames per guest second unchanged. See
+  `docs/core-speed-budget-report.md`.
