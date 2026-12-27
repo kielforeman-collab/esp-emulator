@@ -781,3 +781,26 @@ other than the bridge window (destination decode error event).
   old 78.222/78.172 s, new 82.050/83.144 s (3.91x -> 4.13x, ~+5.6%);
   AGC guest@10wall old 274.289/273.259 s, new 274.289/272.229 s
   (flat). See `docs/core-speed-reg-cache-report.md`.
+- `0037-p4-mmio-lean-path.patch` (2 files, +115/-14): lean MMIO
+  load/store path on the P4 bus. Profile post-0036 (HP, board mode
+  unpaced, temporary counters removed after): AGC ~8M peripheral
+  accesses per 15 wall s (~533k/s), muse ~2M per 20 s; top blocks
+  SYSTIMER, ASSIST_DEBUG, I2C0, TIMG, SHA (muse), IO_MUX, HP_SYS.
+  Phase timing (rdtsc accumulators): the exact-time flush was the
+  largest slice, then the per-write tick-budget rescan of every
+  device deadline, then dispatch. Changes, all exact: the budget's
+  absolute deadline is remembered, so a write to a block that cannot
+  move a deadline or the cadence (ASSIST_DEBUG, CACHE, SHA, INTMTX,
+  IO_MUX, HP_SYS) and an early flush re-derive the budget from it
+  instead of rescanning (never flushing past a deadline; at the cap
+  at most the elapsed cycles early, when nothing is due); the hot
+  blocks dispatch straight to their device when no logging/observer
+  wants the access (none has a pre-access hook or write effect);
+  UART FIFO/port decode is arithmetic on the block number instead of
+  three table scans; `note_plain_access` no longer tries to fill the
+  fast-memory TLB for a peripheral address. New unit test for the
+  rebudget exactness/fallback; esp32p4 lib 76/76, esp-soc 708 pass /
+  7 NAT environmental. HP alternating A/B board mode unpaced, load
+  ~1.6-1.9: AGC guest@20wall old 586.522/571.744 s, new
+  589.256/582.128 s (~+1.1% on pair means); muse within load noise.
+  See `docs/core-speed-mmio-report.md`.

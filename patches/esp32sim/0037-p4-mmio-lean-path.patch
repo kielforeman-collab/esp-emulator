@@ -1,0 +1,234 @@
+diff --git a/esp32p4/src/bus.rs b/esp32p4/src/bus.rs
+index 50c2cde7..0354a2b8 100644
+--- a/esp32p4/src/bus.rs
++++ b/esp32p4/src/bus.rs
+@@ -94,9 +94,6 @@ fn bump_flash(ver: &mut [u32], mmu: &[u32; MMU_ENTRIES], off: usize, n: usize) {
+ /// their cached or uncached addresses. Caches are not modelled, so a DMA access sees what the
+ /// cores wrote. A write moves the code versions of what it wrote (`ver`).
+ struct DmaView<'a> { l2mem: &'a mut [u8], psram: &'a mut [u8], mmu: &'a [u32; MMU_ENTRIES], ver: &'a mut [u32] }
+-/// HP UART0-4 FIFO registers (IDF v5.5.5 components/soc/esp32p4/register/hw_ver3/soc/reg_base.h:
+-/// DR_REG_UART0_BASE..DR_REG_UART4_BASE, 0x1000 apart from 0x500CA000).
+-const UART_FIFOS: [u32; 5] = [0x500c_a000, 0x500c_b000, 0x500c_c000, 0x500c_d000, 0x500c_e000];
+ 
+ impl DmaView<'_> {
+     /// The memory at `addr` and how many bytes of it are contiguous there, with where its code
+@@ -246,6 +243,11 @@ pub struct SocBus {
+     /// registers always show exact time and interrupts land at their deadline.
+     tick_pending: u32,
+     tick_budget: u32,
++    /// Absolute cycle `tick_budget` was derived to reach (`cycles + tick_budget`
++    /// at the last `refresh_tick_budget`): a write that cannot move any deadline
++    /// or cadence re-derives the budget from it instead of rescanning every
++    /// device's deadline.
++    budget_until: u64,
+     /// Virtual quanta / round batching (EX133/EX177): while armed, a device
+     /// register access stops the dispatch in front of its instruction
+     /// (`mmio_deferred`), so it runs at exact device time in an ordinary round.
+@@ -291,7 +293,7 @@ impl SocBus {
+             mmu_flash: Box::new([0; MMU_ENTRIES]), mmu_psram: Box::new([0; MMU_ENTRIES]), mmu_flash_index: 0, mmu_psram_index: 0,
+             code_ver: vec![CODE_EPOCH.fetch_add(1 << 20, std::sync::atomic::Ordering::Relaxed); CODE_PAGES],
+             periph: Peripherals::new(mac, wafer), wafer, board: Box::new(esp_soc::NoBoard),
+-            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, defer_mmio: false, mmio_deferred: false, scanout_cache: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [1; 2], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
++            cycles: 0, last_fault: None, irq_dirty: true, ena_latency: Default::default(), uart_busy: false, uart_pins: false, tick_pending: 0, tick_budget: 1, budget_until: 0, defer_mmio: false, mmio_deferred: false, scanout_cache: Vec::new(), gpio_events: None, debug: Default::default(), cur_core: 0, reservation: [1; 2], tlb: Box::new([TlbEntry::EMPTY; TLB_ENTRIES]), reset_request: None, core_pcs: [0; 2], smp_stats: std::env::var_os("ESP32SIM_SMP_STATS").is_some(), smp_access: [[0; 4]; 2],
+         }
+     }
+ 
+@@ -468,7 +470,7 @@ impl SocBus {
+     fn periph_read(&mut self, addr: u32, size: u32) -> u32 {
+         self.flush_ticks();   // registers must show exact time
+         let a = self.clic_view(addr & !3);
+-        let uart = UART_FIFOS.iter().position(|&f| f == a);
++        let uart = Self::uart_fifo(a);
+         let before = uart.map(|i| self.periph.uart[i].irq());
+         let w = match Self::mmu_reg(a) { Some((m, o)) => self.mmu_read(m, o), None => self.periph.read32(a) };
+         // RXFIFO_FULL follows the FIFO level (`Uart::read`): the mask ROM's shared UART handler reads one FIFO and never
+@@ -497,13 +499,13 @@ impl SocBus {
+             return;
+         }
+         // A sub-word store to a UART FIFO must not read (pop) a received byte to merge into.
+-        let v = if size == 4 { v } else if UART_FIFOS.contains(&a) { merge(0) } else { merge(self.periph.read32(a)) };
+-        let ena_port = UART_FIFOS.iter().position(|&f| f + 0xc == a);
++        let v = if size == 4 { v } else if Self::uart_fifo(a).is_some() { merge(0) } else { merge(self.periph.read32(a)) };
++        let ena_port = Self::uart_port(a).filter(|_| a & 0xfff == 0xc);
+         let old_ena = ena_port.map_or(0, |i| self.periph.uart[i].int_ena);
+         let resetting = self.periph.lp.sw_reset;
+         self.periph.write32(a, v);
+         if self.uart_pins {
+-            if let Some(port) = UART_FIFOS.iter().position(|&f| f == a) {
++            if let Some(port) = Self::uart_fifo(a) {
+                 let route = self.periph.uart_route(port);
+                 self.board.uart_tx(self.cycles, route, v as u8);
+             }
+@@ -525,8 +527,15 @@ impl SocBus {
+             None => self.irq_dirty = true,
+         }
+         // A write that enables the receive timeout while bytes wait starts its count (`Uart::needs_time`).
+-        if let Some(i) = UART_FIFOS.iter().position(|&f| f == a & !0xfff) { if self.periph.uart[i].needs_time() { self.uart_busy = true; } }
+-        self.refresh_tick_budget();   // the write may have armed something
++        if let Some(i) = Self::uart_port(a) { if self.periph.uart[i].needs_time() { self.uart_busy = true; } }
++        // The write may have armed something: re-derive the budget, unless the
++        // block it hit cannot move a deadline or the cadence (no clock, no
++        // deadline, no bus side effect: ASSIST_DEBUG, CACHE, SHA, INTMTX,
++        // IO_MUX, HP_SYS), in which case the absolute deadline the budget was
++        // derived from still stands and only the elapsed cycles come off it.
++        if !matches!(a >> 12, 0x3ff06 | 0x3ff10 | 0x50091 | 0x500d6 | 0x500e1 | 0x500e5) || !self.rebudget() {
++            self.refresh_tick_budget();
++        }
+     }
+ 
+     /// The board's I2C devices: bus 0 of `BoardModel::i2c_devices` on I2C1 (the Waveshare
+@@ -1378,6 +1387,27 @@ impl SocBus {
+     /// (this budget) is also what bounds the machine's idle step, lifting
+     /// it here lifts idle skipping and tick deferral together — they must
+     /// not disagree.
++    /// UART port of an address in a UART block (UART0..4 at 0x500ca000..
++    /// 0x500ce000, IDF v5.5.5 reg_base.h), and of its FIFO register.
++    #[inline]
++    fn uart_port(a: u32) -> Option<usize> {
++        let b = a >> 12;
++        if (0x500ca..=0x500ce).contains(&b) { Some((b - 0x500ca) as usize) } else { None }
++    }
++    #[inline]
++    fn uart_fifo(a: u32) -> Option<usize> { Self::uart_port(a).filter(|_| a & 0xfff == 0) }
++
++    /// Re-derive `tick_budget` from `budget_until` after a write that cannot
++    /// have moved it. False when the deadline has already been reached (the
++    /// flush at the head of the write delivered it, so what arms next is
++    /// unknown) or a cadence the budget was not capped for is now active.
++    fn rebudget(&mut self) -> bool {
++        if self.budget_until <= self.cycles { return false; }
++        if self.tick_budget > 256 && self.cadence_active() { return false; }
++        self.tick_budget = (self.budget_until - self.cycles).min(u32::MAX as u64) as u32;
++        true
++    }
++
+     pub fn refresh_tick_budget(&mut self) {
+         self.flush_ticks_unbudgeted();
+         let cap: u64 = if self.cadence_active() { 256 } else { 4_194_304 };
+@@ -1392,6 +1422,7 @@ impl SocBus {
+             budget = budget.min(d.saturating_sub(self.cycles).clamp(1, cap));
+         }
+         self.tick_budget = budget as u32;
++        self.budget_until = self.cycles + budget;
+     }
+ 
+     /// Deliver the deferred device time now.
+@@ -1399,7 +1430,13 @@ impl SocBus {
+         let c = std::mem::take(&mut self.tick_pending);
+         if c == 0 { return; }
+         self.devices(c);
+-        self.refresh_tick_budget();
++        // Delivering owed time before the deadline does not move the deadline:
++        // rebudget from it unless a side schedule (UART input pacing, a timed
++        // SD event, the board) now falls due sooner, which only a rescan sees.
++        let sooner = (self.uart_busy && self.uart_deadline().is_some_and(|d| self.cycles + d < self.budget_until))
++            || self.periph.sdmmc.timed
++            || self.board.next_deadline().is_some_and(|d| d < self.budget_until);
++        if sooner || !self.rebudget() { self.refresh_tick_budget(); }
+     }
+ 
+     /// `flush_ticks` for a caller that re-derives the budget itself before
+@@ -1411,7 +1448,7 @@ impl SocBus {
+     }
+ 
+     /// A chip reset recreates the peripherals: no device time is owed to them.
+-    pub(crate) fn reset_tick_state(&mut self) { self.tick_pending = 0; self.tick_budget = 1; }
++    pub(crate) fn reset_tick_state(&mut self) { self.tick_pending = 0; self.tick_budget = 1; self.budget_until = 0; }
+ 
+     /// CPU cycles until deferred device work must run.
+     pub fn tick_deadline(&self) -> u64 {
+@@ -1513,7 +1550,7 @@ impl Bus for SocBus {
+         // SMP access stats count accessor calls; inline hits would undercount them
+         (!self.smp_stats).then(|| FastMem { tlb: self.tlb.as_ptr(), page_ver: self.code_ver.as_mut_ptr() })
+     }
+-    fn note_plain_access(&mut self, addr: u32) { self.fill_tlb(addr); }
++    fn note_plain_access(&mut self, addr: u32) { if !Self::is_periph(addr) { self.fill_tlb(addr); } }
+     fn fast_store_watch(&mut self) -> *mut u32 { &mut self.reservation[(self.cur_core & 1) ^ 1] }
+     fn fast_reservation(&mut self) -> *mut u32 { &mut self.reservation[self.cur_core & 1] }
+     fn read8(&mut self, addr: u32) -> Result<u8, Fault> {
+@@ -2173,6 +2210,34 @@ mod tests {
+         assert_eq!(b.tick_pending, 0);
+     }
+ 
++    /// A write to a block that cannot move a deadline (ASSIST_DEBUG here)
++    /// re-derives the budget from the absolute deadline instead of rescanning,
++    /// and once the deadline is reached it falls back to a full refresh.
++    #[test]
++    fn deadline_neutral_write_rebudgets_exactly() {
++        let mut b = SocBus::new(0x1000, [0; 6], (3, 1));
++        b.refresh_tick_budget();
++        let until = b.budget_until;
++        assert!(until > b.cycles + 64);
++        b.tick(64);
++        b.write32(0x3ff0_6000, 1).unwrap();          // ASSIST_DEBUG: no deadline
++        assert_eq!(b.budget_until, until, "deadline unmoved");
++        assert_eq!(b.tick_budget as u64, until - b.cycles);
++        let mut want = SocBus::new(0x1000, [0; 6], (3, 1));
++        want.cycles = b.cycles;
++        want.refresh_tick_budget();
++        // A full refresh re-derives the cap from now, so it can only push the
++        // flush later; rebudgeting never flushes past a deadline, and at the
++        // cap it flushes at most the elapsed cycles early, when by
++        // construction no deadline or cadence event is due.
++        assert_eq!(want.tick_budget - b.tick_budget, 64);
++        // Past the deadline the shortcut refuses and the write refreshes.
++        b.cycles = until + 1;
++        b.write32(0x3ff0_6000, 2).unwrap();
++        assert!(b.budget_until > b.cycles, "refreshed past the old deadline");
++        assert_eq!(b.tick_budget as u64, b.budget_until - b.cycles);
++    }
++
+     /// A systimer period that elapses while no register is written (both cores
+     /// in `wait_for_intr`, the FreeRTOS idle task) must still mark the lines
+     /// dirty, every period: `devices` used to drop `Dispatch::tick`'s
+diff --git a/esp32p4/src/periph.rs b/esp32p4/src/periph.rs
+index b0b4d1b3..59355840 100644
+--- a/esp32p4/src/periph.rs
++++ b/esp32p4/src/periph.rs
+@@ -793,9 +793,45 @@ impl Peripherals {
+         }
+     }
+ 
+-    pub fn read32(&mut self, addr: u32) -> u32 { mmio::read32(self, addr) }
++    /// The blocks firmware touches most (systimer time reads, ASSIST_DEBUG
++    /// monitor toggles, IO_MUX, SHA, HP_SYS, TIMG) dispatch straight to their
++    /// device when no logging or observer wants the access: none of them has
++    /// a `pre_access` hook, a write effect, or a clock-configuration side
++    /// effect, so the generic table walk would only re-derive that. Anything
++    /// else, and every access while logging, takes `mmio::read32`/`write32`.
++    fn hot(&self) -> bool { !self.misc.log_all && !self.misc.log_unknown && self.misc.mmio_log.is_none() }
++
++    pub fn read32(&mut self, addr: u32) -> u32 {
++        if self.hot() {
++            let off = addr & 0xfff;
++            match addr >> 12 {
++                0x500e2 => return Device::read(&mut self.systimer, off),
++                0x3ff06 => return Device::read(&mut self.assist_debug, off),
++                0x500e1 => return Device::read(&mut self.io_mux, off),
++                0x50091 => return Device::read(&mut self.sha, off),
++                0x500e5 => return Device::read(&mut self.hp_sys, off),
++                0x500c2 => return Device::read(&mut self.timg[0], off),
++                0x500c3 => return Device::read(&mut self.timg[1], off),
++                _ => {}
++            }
++        }
++        mmio::read32(self, addr)
++    }
+ 
+     pub fn write32(&mut self, addr: u32, v: u32) {
++        if self.hot() {
++            let off = addr & 0xfff;
++            match addr >> 12 {
++                0x500e2 => { Device::write(&mut self.systimer, off, v); return; }
++                0x3ff06 => { Device::write(&mut self.assist_debug, off, v); return; }
++                0x500e1 => { Device::write(&mut self.io_mux, off, v); return; }
++                0x50091 => { Device::write(&mut self.sha, off, v); return; }
++                0x500e5 => { Device::write(&mut self.hp_sys, off, v); return; }
++                0x500c2 => { Device::write(&mut self.timg[0], off, v); return; }
++                0x500c3 => { Device::write(&mut self.timg[1], off, v); return; }
++                _ => {}
++            }
++        }
+         let fx = mmio::write32(self, addr, v);
+         if addr == 0x500e_609c { self.ledc_clock(v); }
+         if addr == 0x500e_6094 { self.mcpwm_clock(v); }
