@@ -1,0 +1,291 @@
+diff --git a/riscv-rv32/src/jit.rs b/riscv-rv32/src/jit.rs
+index b58c397e..3b3a0a5c 100644
+--- a/riscv-rv32/src/jit.rs
++++ b/riscv-rv32/src/jit.rs
+@@ -532,6 +532,36 @@ mod x64 {
+     fn ld_eax(e: &mut E, r: u8) { if r == 0 { e.b(&[0x31, 0xc0]) } else { e.b(&[0x8b, 0x83]); e.i32(xo(r)); } }
+     fn ld_ecx(e: &mut E, r: u8) { if r == 0 { e.b(&[0x31, 0xc9]) } else { e.b(&[0x8b, 0x8b]); e.i32(xo(r)); } }
+     fn st_eax(e: &mut E, r: u8) { if r != 0 { e.b(&[0x89, 0x83]); e.i32(xo(r)); } }
++
++    /// Which guest register eax/ecx currently hold, within one block's
++    /// emission: a load of a register already there is skipped (or a
++    /// register move), which is the common accumulator/pointer chain.
++    /// Guest registers still live in `Cpu::x` — every write stores through,
++    /// so helpers, exits and block transitions see exact state; the cache
++    /// is emission-local and cleared wherever generated code or a helper
++    /// clobbers eax/ecx or writes a guest register behind it.
++    #[derive(Default, Clone, Copy)]
++    struct RegCache { eax: Option<u8>, ecx: Option<u8> }
++    impl RegCache {
++        fn ld_eax(&mut self, e: &mut E, r: u8) {
++            if r != 0 && self.eax == Some(r) { return; }
++            if r != 0 && self.ecx == Some(r) { e.b(&[0x89, 0xc8]); } // mov eax, ecx
++            else { ld_eax(e, r); }
++            self.eax = (r != 0).then_some(r);
++        }
++        fn ld_ecx(&mut self, e: &mut E, r: u8) {
++            if r != 0 && self.ecx == Some(r) { return; }
++            if r != 0 && self.eax == Some(r) { e.b(&[0x89, 0xc1]); } // mov ecx, eax
++            else { ld_ecx(e, r); }
++            self.ecx = (r != 0).then_some(r);
++        }
++        /// eax now holds guest `rd`'s new value (already stored through).
++        fn wrote_eax(&mut self, rd: u8) {
++            self.eax = (rd != 0).then_some(rd);
++            if self.ecx == Some(rd) { self.ecx = None; }
++        }
++        fn clear(&mut self) { *self = RegCache::default(); }
++    }
+     fn set_pc(e: &mut E, v: u32) { e.b(&[0xc7, 0x83]); e.i32(offset_of!(Cpu, pc) as u32); e.i32(v); }
+     fn set_last(e: &mut E, v: u32) { e.b(&[0x41, 0xc7, 0x86]); e.i32(offset_of!(Ctx, last_pc) as u32); e.i32(v); }
+     fn add_counter(e: &mut E, off: usize, d: u32) {
+@@ -635,6 +665,7 @@ mod x64 {
+     #[allow(clippy::too_many_arguments)]
+     fn block(e: &mut E, r: &Region, b: &RBlock, table: &[Insn], labels: &[Label], exits: &mut Vec<Exit>, epilogue: Label, popcnt: bool, sse41: bool) {
+         let mut p = Pending::default();
++        let mut cache = RegCache::default();
+         let mut pc = b.pc;
+         let n = b.insns.len();
+         for (k, i) in b.insns.iter().enumerate() {
+@@ -642,7 +673,7 @@ mod x64 {
+             let k32 = k as u32;
+             let more = k + 1 < n;
+             if matches!(i.op, Op::Mulhsu | Op::OrcB) || (i.op == Op::Cpop && popcnt) {
+-                p.insns += 1; p.retired += 1; native(e, i, pc, next);
++                p.insns += 1; p.retired += 1; native(e, i, pc, next, &mut cache);
+             } else if csr_write_candidate(i) || fpu_candidate(i, sse41) || atomic_candidate(i) {
+                 // Host code with an exactness guard: a guard failure jumps to `slow`
+                 // before any guest state is committed, and `h_exec` re-executes the
+@@ -652,6 +683,7 @@ mod x64 {
+                 p.insns += 1;
+                 let slow = e.label(); let done = e.label(); let after = e.label();
+                 if csr_write_candidate(i) { csr_write_native(e, i, next, slow); } else if atomic_candidate(i) { atomic_native(e, i, slow); } else { fpu_native(e, i, slow); }
++                cache.clear();
+                 add_counter(e, offset_of!(Cpu, retired_count), 1);
+                 e.jmp(done);
+                 e.bind(slow);
+@@ -669,12 +701,14 @@ mod x64 {
+                 // counters include this instruction in insn/cycle, not yet in retired
+                 p.insns += 1;
+                 csr_native(e, i, &p);
++                cache.wrote_eax(i.rd);
+                 p.retired += 1;
+             } else { match kind(i.op) {
+-                Kind::Native => { p.insns += 1; p.retired += 1; native(e, i, pc, next); }
++                Kind::Native => { p.insns += 1; p.retired += 1; native(e, i, pc, next, &mut cache); }
+                 Kind::Load(w) => {
+                     p.insns += 1;
+-                    ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32); // va in ecx
++                    cache.ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32); // va in ecx
++                    cache.ecx = None;
+                     // Inline TLB probe (ecx = va, preserved for the helper): a hit is
+                     // the plain access itself and retires here; a miss falls into
+                     // h_load, which traps exactly and publishes the mapping.
+@@ -704,11 +738,16 @@ mod x64 {
+                     let out = e.label(); e.jcc(CC_NE, out);
+                     exits.push(Exit { at: out, k: k32, pc, pend: p, set_pc: Some(next), status: None });
+                     e.bind(done);
++                    cache.clear();
++                    cache.eax = (i.rd != 0).then_some(i.rd); // hit and helper both leave the value in eax
+                 }
+                 Kind::Store(w) => {
+                     p.insns += 1;
+-                    ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
+-                    if i.rs2 == 0 { e.b(&[0x45, 0x31, 0xc0]); } else { e.b(&[0x44, 0x8b, 0x83]); e.i32(xo(i.rs2)); } // mov r8d, value
++                    if i.rs2 != 0 && cache.eax == Some(i.rs2) { e.b(&[0x41, 0x89, 0xc0]); } // mov r8d, eax
++                    else if i.rs2 != 0 && cache.ecx == Some(i.rs2) { e.b(&[0x41, 0x89, 0xc8]); } // mov r8d, ecx
++                    else if i.rs2 == 0 { e.b(&[0x45, 0x31, 0xc0]); } else { e.b(&[0x44, 0x8b, 0x83]); e.i32(xo(i.rs2)); } // mov r8d, value
++                    cache.ld_ecx(e, i.rs1); e.b(&[0x81, 0xc1]); e.i32(i.imm as u32);
++                    cache.clear();
+                     // Inline TLB probe (ecx = va, r8d = value, both preserved): a
+                     // writable hit clear of the version-page edges stores, breaks
+                     // the other hart's reservation of the word and bumps the code
+@@ -769,6 +808,7 @@ mod x64 {
+                 }
+                 Kind::Exec => {
+                     p.insns += 1;
++                    cache.clear();
+                     flush(e, &mut p);
+                     set_pc(e, pc);
+                     helper_args(e);
+@@ -798,7 +838,7 @@ mod x64 {
+             Succ::Csr(t) => chain(e, Some(t), last, epilogue, true),
+             Succ::To(t) => transition(e, r, t, last, labels, epilogue),
+             Succ::Branch { op, rs1, rs2, taken, not } => {
+-                ld_eax(e, rs1); ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); // cmp eax, ecx
++                cache.ld_eax(e, rs1); cache.ld_ecx(e, rs2); e.b(&[0x39, 0xc8]); // cmp eax, ecx
+                 let cc = match op { Op::Beq => CC_E, Op::Bne => CC_NE, Op::Blt => CC_L, Op::Bge => CC_GE, Op::Bltu => CC_B, _ => CC_AE };
+                 let t_label = e.label();
+                 e.jcc(cc, t_label);
+@@ -1469,54 +1509,54 @@ mod x64 {
+     }
+ 
+     /// Host code for a native instruction (branches end the block; jal/jalr write link/pc here).
+-    fn native(e: &mut E, i: &Insn, pc: u32, next: u32) {
++    fn native(e: &mut E, i: &Insn, pc: u32, next: u32, cache: &mut RegCache) {
+         use Op::*;
+         let imm = i.imm as u32;
+-        let rr = |e: &mut E| { ld_eax(e, i.rs1); ld_ecx(e, i.rs2); };
++        let rr = |e: &mut E, cache: &mut RegCache| { cache.ld_eax(e, i.rs1); cache.ld_ecx(e, i.rs2); };
+         match i.op {
+             Fence | Beq | Bne | Blt | Bge | Bltu | Bgeu => return,
+             Lui => { e.b(&[0xb8]); e.i32(imm); }
+             Auipc => { e.b(&[0xb8]); e.i32(pc.wrapping_add(imm)); }
+             Jal => { e.b(&[0xb8]); e.i32(next); }
+             Jalr => {
+-                ld_eax(e, i.rs1); e.b(&[0x81, 0xc0]); e.i32(imm); e.b(&[0x83, 0xe0, 0xfe]); // (rs1+imm) & !1
++                cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xc0]); e.i32(imm); e.b(&[0x83, 0xe0, 0xfe]); // (rs1+imm) & !1
+                 e.b(&[0x89, 0x83]); e.i32(offset_of!(Cpu, pc) as u32);
+                 e.b(&[0xb8]); e.i32(next);
+             }
+-            Addi => { ld_eax(e, i.rs1); e.b(&[0x81, 0xc0]); e.i32(imm); }
+-            Xori => { ld_eax(e, i.rs1); e.b(&[0x81, 0xf0]); e.i32(imm); }
+-            Ori => { ld_eax(e, i.rs1); e.b(&[0x81, 0xc8]); e.i32(imm); }
+-            Andi => { ld_eax(e, i.rs1); e.b(&[0x81, 0xe0]); e.i32(imm); }
++            Addi => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xc0]); e.i32(imm); }
++            Xori => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xf0]); e.i32(imm); }
++            Ori => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xc8]); e.i32(imm); }
++            Andi => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xe0]); e.i32(imm); }
+             Slti | Sltiu => {
+-                ld_eax(e, i.rs1); e.b(&[0x81, 0xf8]); e.i32(imm); // cmp eax, imm
++                cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xf8]); e.i32(imm); // cmp eax, imm
+                 e.b(&[0x0f, if i.op == Slti { 0x9c } else { 0x92 }, 0xc0, 0x0f, 0xb6, 0xc0]);
+             }
+-            Slli => { ld_eax(e, i.rs1); e.b(&[0xc1, 0xe0, (imm & 31) as u8]); }
+-            Srli => { ld_eax(e, i.rs1); e.b(&[0xc1, 0xe8, (imm & 31) as u8]); }
+-            Srai => { ld_eax(e, i.rs1); e.b(&[0xc1, 0xf8, (imm & 31) as u8]); }
+-            Rori => { ld_eax(e, i.rs1); e.b(&[0xc1, 0xc8, (imm & 31) as u8]); }
+-            Add => { rr(e); e.b(&[0x01, 0xc8]); }
+-            Sub => { rr(e); e.b(&[0x29, 0xc8]); }
+-            And => { rr(e); e.b(&[0x21, 0xc8]); }
+-            Or => { rr(e); e.b(&[0x09, 0xc8]); }
+-            Xor => { rr(e); e.b(&[0x31, 0xc8]); }
+-            Sll => { rr(e); e.b(&[0xd3, 0xe0]); }
+-            Srl => { rr(e); e.b(&[0xd3, 0xe8]); }
+-            Sra => { rr(e); e.b(&[0xd3, 0xf8]); }
+-            Rol => { rr(e); e.b(&[0xd3, 0xc0]); }
+-            Ror => { rr(e); e.b(&[0xd3, 0xc8]); }
++            Slli => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xe0, (imm & 31) as u8]); }
++            Srli => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xe8, (imm & 31) as u8]); }
++            Srai => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xf8, (imm & 31) as u8]); }
++            Rori => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xc8, (imm & 31) as u8]); }
++            Add => { rr(e, cache); e.b(&[0x01, 0xc8]); }
++            Sub => { rr(e, cache); e.b(&[0x29, 0xc8]); }
++            And => { rr(e, cache); e.b(&[0x21, 0xc8]); }
++            Or => { rr(e, cache); e.b(&[0x09, 0xc8]); }
++            Xor => { rr(e, cache); e.b(&[0x31, 0xc8]); }
++            Sll => { rr(e, cache); e.b(&[0xd3, 0xe0]); }
++            Srl => { rr(e, cache); e.b(&[0xd3, 0xe8]); }
++            Sra => { rr(e, cache); e.b(&[0xd3, 0xf8]); }
++            Rol => { rr(e, cache); e.b(&[0xd3, 0xc0]); }
++            Ror => { rr(e, cache); e.b(&[0xd3, 0xc8]); }
+             Slt | Sltu => {
+-                rr(e); e.b(&[0x39, 0xc8]);
++                rr(e, cache); e.b(&[0x39, 0xc8]);
+                 e.b(&[0x0f, if i.op == Slt { 0x9c } else { 0x92 }, 0xc0, 0x0f, 0xb6, 0xc0]);
+             }
+-            Mul => { rr(e); e.b(&[0x0f, 0xaf, 0xc1]); }                    // imul eax, ecx
+-            Mulh => { rr(e); e.b(&[0xf7, 0xe9, 0x89, 0xd0]); }            // imul ecx; mov eax, edx
+-            Mulhu => { rr(e); e.b(&[0xf7, 0xe1, 0x89, 0xd0]); }           // mul ecx; mov eax, edx
++            Mul => { rr(e, cache); e.b(&[0x0f, 0xaf, 0xc1]); }                    // imul eax, ecx
++            Mulh => { rr(e, cache); e.b(&[0xf7, 0xe9, 0x89, 0xd0]); }            // imul ecx; mov eax, edx
++            Mulhu => { rr(e, cache); e.b(&[0xf7, 0xe1, 0x89, 0xd0]); }           // mul ecx; mov eax, edx
+             Div | Divu | Rem | Remu => {
+                 // x86 traps where RISC-V defines a result: divisor 0, INT_MIN / -1
+                 let signed = matches!(i.op, Div | Rem);
+                 let div = matches!(i.op, Div | Divu);
+-                rr(e);
++                rr(e, cache);
+                 e.b(&[0x85, 0xc9]);                                       // test ecx, ecx
+                 let by0 = e.label(); e.jcc(CC_E, by0);
+                 let done = e.label();
+@@ -1539,15 +1579,15 @@ mod x64 {
+                 e.bind(done);
+             }
+             Sh1add | Sh2add | Sh3add => {
+-                rr(e);
++                rr(e, cache);
+                 let sh = match i.op { Sh1add => 1, Sh2add => 2, _ => 3 };
+                 e.b(&[0xc1, 0xe0, sh, 0x01, 0xc8]);                       // shl eax, sh; add eax, ecx
+             }
+-            Andn => { rr(e); e.b(&[0xf7, 0xd1, 0x21, 0xc8]); }            // not ecx; and
+-            Orn => { rr(e); e.b(&[0xf7, 0xd1, 0x09, 0xc8]); }
+-            Xnor => { rr(e); e.b(&[0x31, 0xc8, 0xf7, 0xd0]); }
++            Andn => { rr(e, cache); cache.ecx = None; e.b(&[0xf7, 0xd1, 0x21, 0xc8]); } // not ecx; and
++            Orn => { rr(e, cache); cache.ecx = None; e.b(&[0xf7, 0xd1, 0x09, 0xc8]); }
++            Xnor => { rr(e, cache); e.b(&[0x31, 0xc8, 0xf7, 0xd0]); }
+             Clz => {
+-                ld_eax(e, i.rs1); e.b(&[0x85, 0xc0]);
++                cache.ld_eax(e, i.rs1); e.b(&[0x85, 0xc0]);
+                 let nz = e.label(); e.jcc(CC_NE, nz);
+                 let done = e.label();
+                 e.b(&[0xb8]); e.i32(32); e.jmp(done);
+@@ -1555,7 +1595,7 @@ mod x64 {
+                 e.bind(done);
+             }
+             Ctz => {
+-                ld_eax(e, i.rs1); e.b(&[0x85, 0xc0]);
++                cache.ld_eax(e, i.rs1); e.b(&[0x85, 0xc0]);
+                 let nz = e.label(); e.jcc(CC_NE, nz);
+                 let done = e.label();
+                 e.b(&[0xb8]); e.i32(32); e.jmp(done);
+@@ -1563,16 +1603,16 @@ mod x64 {
+                 e.bind(done);
+             }
+             Max | Maxu | Min | Minu => {
+-                rr(e); e.b(&[0x39, 0xc8]);                                // cmp eax, ecx
++                rr(e, cache); e.b(&[0x39, 0xc8]);                                // cmp eax, ecx
+                 let cc = match i.op { Max => 0x4c, Maxu => 0x42, Min => 0x4f, _ => 0x47 }; // cmovl/b/g/a eax, ecx
+                 e.b(&[0x0f, cc, 0xc1]);
+             }
+-            SextB => { ld_eax(e, i.rs1); e.b(&[0x0f, 0xbe, 0xc0]); }
+-            SextH => { ld_eax(e, i.rs1); e.b(&[0x0f, 0xbf, 0xc0]); }
+-            ZextH => { ld_eax(e, i.rs1); e.b(&[0x0f, 0xb7, 0xc0]); }
+-            Rev8 => { ld_eax(e, i.rs1); e.b(&[0x0f, 0xc8]); }
++            SextB => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xbe, 0xc0]); }
++            SextH => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xbf, 0xc0]); }
++            ZextH => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xb7, 0xc0]); }
++            Rev8 => { cache.ld_eax(e, i.rs1); e.b(&[0x0f, 0xc8]); }
+             Bclr | Binv | Bset => {
+-                rr(e);
++                rr(e, cache);
+                 e.b(&[0xba]); e.i32(1); e.b(&[0xd3, 0xe2]);               // mov edx, 1; shl edx, cl
+                 match i.op {
+                     Bclr => e.b(&[0xf7, 0xd2, 0x21, 0xd0]),               // not edx; and eax, edx
+@@ -1580,19 +1620,19 @@ mod x64 {
+                     _ => e.b(&[0x09, 0xd0]),
+                 }
+             }
+-            Bext => { rr(e); e.b(&[0xd3, 0xe8, 0x83, 0xe0, 1]); }
+-            Bclri => { ld_eax(e, i.rs1); e.b(&[0x81, 0xe0]); e.i32(!(1u32 << (imm & 31))); }
+-            Binvi => { ld_eax(e, i.rs1); e.b(&[0x81, 0xf0]); e.i32(1 << (imm & 31)); }
+-            Bseti => { ld_eax(e, i.rs1); e.b(&[0x81, 0xc8]); e.i32(1 << (imm & 31)); }
+-            Bexti => { ld_eax(e, i.rs1); e.b(&[0xc1, 0xe8, (imm & 31) as u8, 0x83, 0xe0, 1]); }
++            Bext => { rr(e, cache); e.b(&[0xd3, 0xe8, 0x83, 0xe0, 1]); }
++            Bclri => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xe0]); e.i32(!(1u32 << (imm & 31))); }
++            Binvi => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xf0]); e.i32(1 << (imm & 31)); }
++            Bseti => { cache.ld_eax(e, i.rs1); e.b(&[0x81, 0xc8]); e.i32(1 << (imm & 31)); }
++            Bexti => { cache.ld_eax(e, i.rs1); e.b(&[0xc1, 0xe8, (imm & 31) as u8, 0x83, 0xe0, 1]); }
+             Mulhsu => { // sign-extended rs1 times zero-extended rs2, high word
+-                ld_eax(e, i.rs1); e.b(&[0x48, 0x63, 0xc0]);              // movsxd rax, eax
+-                ld_ecx(e, i.rs2); e.b(&[0x48, 0x0f, 0xaf, 0xc1]);        // imul rax, rcx (rcx zero-extended by the load)
++                cache.ld_eax(e, i.rs1); e.b(&[0x48, 0x63, 0xc0]);              // movsxd rax, eax
++                cache.ld_ecx(e, i.rs2); e.b(&[0x48, 0x0f, 0xaf, 0xc1]);        // imul rax, rcx (rcx zero-extended by the load)
+                 e.b(&[0x48, 0xc1, 0xe8, 32]);                            // shr rax, 32
+             }
+-            Cpop => { ld_eax(e, i.rs1); e.b(&[0xf3, 0x0f, 0xb8, 0xc0]); } // popcnt eax, eax
++            Cpop => { cache.ld_eax(e, i.rs1); e.b(&[0xf3, 0x0f, 0xb8, 0xc0]); } // popcnt eax, eax
+             OrcB => { // each byte becomes 0xff where it was non-zero
+-                ld_eax(e, i.rs1);
++                cache.ld_eax(e, i.rs1); cache.ecx = None;
+                 e.b(&[0x89, 0xc1]);                                      // mov ecx, eax
+                 e.b(&[0x81, 0xe1]); e.i32(0x7f7f_7f7f);                  // and ecx, 0x7f7f7f7f
+                 e.b(&[0x81, 0xc1]); e.i32(0x7f7f_7f7f);                  // add ecx, 0x7f7f7f7f: bit 7 set iff the low 7 bits were non-zero
+@@ -1604,6 +1644,7 @@ mod x64 {
+             _ => unreachable!("not a native instruction: {:?}", i.op),
+         }
+         st_eax(e, i.rd);
++        cache.wrote_eax(i.rd);
+     }
+ 
+     #[cfg(test)]
