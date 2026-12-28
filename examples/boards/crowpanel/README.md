@@ -62,6 +62,24 @@ Open http://localhost:8080/crowpanel-demo.html and drop a CrowPanel
 firmware `.bin` on it (or put `open-solar-esp32-crowpanel.bin` beside the
 page first).
 
+## Browser (esp32sim web UI, patch 0042)
+
+The patched esp32sim core also carries a native `crowpanel` board model
+(800x480 RGB frame + GT911 at 0x5D/0x14 on I2C0), so the firmware runs in
+esp32sim's own web page — no cosim parts involved:
+
+```sh
+tools/setup-crowpanel-esp32sim-web.sh            # stage firmware+ROM, build wasm
+python3 -m http.server --bind 127.0.0.1 -d ../esp32sim/web 8790
+# open http://127.0.0.1:8790/run.html?wasm&fw=crowpanel
+```
+
+`--serve` on the setup script serves directly. Loopback-only, no auth:
+anyone who can reach the port can fetch the firmware image, so LAN/tailnet
+exposure needs a deliberate bind change. Click/drag on the panel is GT911
+touch. The firmware `.bin` and mask ROM ELF are local files copied into
+`web/wasm/fw/`; neither is committed.
+
 ## Notes
 
 - **Core gap (2026-12-09):** the emulator core does not yet emit
