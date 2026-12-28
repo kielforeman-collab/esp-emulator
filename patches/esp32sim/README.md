@@ -901,3 +901,32 @@ other than the bridge window (destination decode error event).
   frames at byte offset 0 (was 0/24), green-dominant 0.112% max (clean
   baseline, was 26.58% on green frames), byte-identical static frames,
   596 LCD frames in 19.425 s guest, bridge 1.000x.
+- `0042-crowpanel-board-web.patch` (8 files, +121/-7): Elecrow CrowPanel
+  7.0-inch HMI board model for the esp32sim core + its web UI, so the
+  OpenSolarPi CrowPanel firmware runs in a browser tab on the patched core
+  (with 0041's scanout phase). `esp32s3/src/board/crowpanel.rs` (new,
+  mirroring `waveshare_lcd4b.rs`): 800x480 LCD_CAM RGB frame, GT911 touch
+  on I2C0 (SDA 19 / SCL 20) at both INT-strap addresses 0x5D and 0x14
+  sharing one touch state, `touch()` for the page's pointer events;
+  `make_board("crowpanel")`, CLI help/unknown-board lists, wasm ABI doc.
+  Web: board option + `MEMORY crowpanel: [4, 8]` in `web/emu.js`,
+  `run.html` panel handler (title, caption, 800x480 canvas; frames and
+  touch ride the existing worker/display plumbing), and the
+  `web/wasm/fw/crowpanel.json` manifest (whole-flash load of a local
+  `crowpanel-opensolarpi.bin` + mask ROM ELF — neither redistributed).
+  `docs/boards.md` gains the board section. Three unit tests (geometry/
+  frame, both GT911 addresses sharing touch, board names). Verified on
+  the HP against the OpenSolarPi main `eeb5247` merged image (4,194,304 B,
+  sha256 `b8e382ea…`): esp32s3 lib 204/204, CLI lib 66/66,
+  `tools/wasm-build.sh` clean, `node tools/wasm-test.mjs crowpanel` ok
+  (board crowpanel, 527.9 M insns, 613 binary frames in 20 guest s,
+  35.7 Minsn/s), console `touch: GT911 on I2C addr 0x5d`, 24 captured
+  frames at 0.25 guest-s intervals all at byte-roll offset 0 and
+  99.997–100% byte-exact vs the native clean reference frame,
+  green-dominant max 0.113%, static (0.0% changed). Loopback HTTP
+  (`python3 -m http.server --bind 127.0.0.1 -d web 8790`) served
+  run.html/wasm/manifest/firmware/ROM with 200s; server stopped after.
+  Stage + build + serve with `tools/setup-crowpanel-esp32sim-web.sh`
+  (loopback-only, no auth — LAN/tailnet exposure is a deliberate
+  decision, not a default). Pristine `60e94fc` + 0001–0042 applies clean
+  and is byte-identical to the tested tree for every touched file.
