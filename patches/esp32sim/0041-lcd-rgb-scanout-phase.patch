@@ -1,0 +1,417 @@
+diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
+index 9901b606..075846fb 100644
+--- a/esp32s3/src/bus/dma.rs
++++ b/esp32s3/src/bus/dma.rs
+@@ -749,63 +749,145 @@ impl SocBus {
+         self.irq_dirty = true;
+     }
+ 
+-    /// LCD RGB output: consume the GDMA out-channel bound to LCD (trigger 5) at the panel's pixel rate,
+-    /// assemble frames, publish each completed frame to the board and raise LCD_VSYNC.
+-    /// LCD RGB output. The LCD engine's async FIFO (16 words) is kept full ahead of the pixel clock,
+-    /// so a DMA link restart mid-frame (the RGB driver skips LCD_FIFO_PRESERVE_SIZE_PX pixels then)
+-    /// behaves as on silicon. Frames are published to the board and raise LCD_VSYNC.
++    /// LCD RGB output: consume the GDMA out-channel bound to LCD (trigger 5)
++    /// at the panel's pixel rate, assemble frames, publish each completed
++    /// frame to the board and raise LCD_VSYNC on the frame boundary.
++    ///
++    /// Scanout is phase-accurate: the pixel clock walks the blank front porch
++    /// (sync + back porch), the active area and the front porch, and only
++    /// active pixels consume FIFO bytes. That ordering is what the IDF RGB
++    /// driver's bounce-buffer mode relies on: the last GDMA EOF of a frame
++    /// (the FIFO pulling the final bounce buffer dry, a FIFO-depth ahead of
++    /// the last active pixel) must be visible to the CPU before LCD_VSYNC,
++    /// or the VSYNC handler counts one EOF short, concludes the panel
++    /// underran and restarts transmission with a FIFO-preserve skip, slipping
++    /// the byte phase of the whole stream (odd slips byte-swap RGB565).
++    /// Three rules keep that from happening here:
++    /// - a descriptor raises DONE/EOF the moment its last byte enters the
++    ///   FIFO, not on the next top-up that happens to cross it;
++    /// - VSYNC is raised at the end of the front porch, and if a coarse step
++    ///   still lands it in the same step as a GDMA EOF it is held one step,
++    ///   so the EOF interrupt is always delivered first;
++    /// - a FIFO that runs dry pads the frame with zeros instead of silently
++    ///   shortening it, so the next frame starts aligned (the S3 LCD_CAM has
++    ///   no underrun interrupt bit; the driver detects underruns by its EOF
++    ///   count at VSYNC, which the padding keeps honest).
++    /// The async FIFO lookahead (17 pixels, the driver's
++    /// LCD_FIFO_PRESERVE_SIZE_PX) is kept full ahead of the pixel clock, so a
++    /// DMA link restart mid-frame behaves as on silicon.
+     pub(super) fn dma_lcd_step(&mut self, cycles: u64) {
+         if !self.periph.lcd_cam.lcd_running() { return; }
+-        let (ha, va, bpp, frame_cycles) = self.periph.lcd_cam.lcd_geometry();
++        let (ha, va, bpp, frame_cycles, ht, vt, hb, vb) = self.periph.lcd_cam.lcd_geometry();
+         let frame_bytes = (ha * va * bpp) as usize;
+-        if frame_bytes == 0 { return; }
++        let total_px = ht as u64 * vt as u64;
++        if frame_bytes == 0 || frame_cycles == 0 || total_px == 0 { return; }
+         const FIFO_BYTES: usize = 17 * 2;
+-        self.periph.lcd_cam.lcd_acc += cycles;
+-        let due = (self.periph.lcd_cam.lcd_acc as u128 * frame_bytes as u128 / frame_cycles as u128) as usize;
+-        if due < 512 { return; }
+-        self.periph.lcd_cam.lcd_acc = 0;
++        // Active pixels in [0, pos) of the frame.
++        let active_px = |pos: u64| -> u64 {
++            let (line, col) = (pos / ht as u64, pos % ht as u64);
++            let full = line.saturating_sub(vb as u64).min(va as u64);
++            let partial = if line >= vb as u64 && line < (vb + va) as u64 {
++                col.saturating_sub(hb as u64).min(ha as u64)
++            } else { 0 };
++            full * ha as u64 + partial
++        };
++        // Accumulate guest cycles as a pixel-clock numerator so no fractional
++        // pixel is lost between steps; process in chunks of at least 512
++        // active bytes, or whenever the frame boundary is crossed.
++        self.periph.lcd_cam.lcd_acc += cycles as u128 * total_px as u128;
++        if self.periph.lcd_cam.lcd_vsync_pending {
++            // Deliver the held VSYNC on its own, before any further scanout
++            // can raise the next EOF in the same step.
++            self.periph.lcd_cam.lcd_vsync_pending = false;
++            self.periph.lcd_cam.int_raw |= 1 << 0;                                    // LCD_VSYNC_INT
++            self.irq_dirty = true;
++            return;
++        }
++        let px_due = ((self.periph.lcd_cam.lcd_acc / frame_cycles as u128) as u64).min(8 * total_px);
++        let pos = self.periph.lcd_cam.lcd_pos % total_px;
++        let crosses = pos + px_due >= total_px;
++        let active_due = if crosses { frame_bytes }
++            else { (active_px(pos + px_due) - active_px(pos)) as usize * bpp as usize };
++        if px_due == 0 || (active_due < 512 && !crosses) { return; }
++        self.periph.lcd_cam.lcd_acc -= px_due as u128 * frame_cycles as u128;
+         let log = self.periph.lcd_cam.lcd_log;
+-        // 1) top the FIFO up from DMA so that it holds `due` + lookahead bytes
+-        if let Some(ch) = self.periph.gdma.out_channel_for(5) {
+-            let mut want = (due + FIFO_BYTES).saturating_sub(self.periph.lcd_cam.lcd_fifo.len());
+-            let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
+-            while want > 0 {
+-                let c = self.periph.gdma.out[ch];
+-                if !c.running || c.desc == 0 { break; }
+-                let Ok((_, d)) = walk.read(self, c.desc) else { self.fail_dma_out(ch); break };
+-                let (length, eof, buf, next) = (d.length, d.eof, d.buf, d.next);
+-                let remaining = length.saturating_sub(c.buf_pos) as usize;
+-                if remaining == 0 {
+-                    if log { eprintln!("[lcd] desc {:#010x} done (buf {:#010x} len {} eof {}) -> next {:#010x}", c.desc, buf, length, eof, next); }
+-                    let ch_ref = &mut self.periph.gdma.out[ch];
+-                    self.irq_dirty = true;
+-                    ch_ref.int_raw |= 1 << 0;
+-                    if eof { ch_ref.int_raw |= 1 << 1; ch_ref.eof_desc = c.desc; }
+-                    if next == 0 { ch_ref.running = false; ch_ref.desc = 0; ch_ref.int_raw |= 1 << 3; break; }
+-                    ch_ref.desc = next; ch_ref.buf_pos = 0;
+-                    continue;
++        let mut eof_raised = false;
++        let mut remaining = px_due;
++        while remaining > 0 {
++            let pos = self.periph.lcd_cam.lcd_pos % total_px;
++            let seg = remaining.min(total_px - pos);
++            let due = (active_px(pos + seg) - active_px(pos)) as usize * bpp as usize;
++            // 1) top the FIFO up from DMA so that it holds `due` + lookahead
++            // bytes, completing each descriptor as its last byte is pulled.
++            if let Some(ch) = self.periph.gdma.out_channel_for(5) {
++                let mut want = (due + FIFO_BYTES).saturating_sub(self.periph.lcd_cam.lcd_fifo.len());
++                let mut walk = DescriptorWalk::new(GDMA_DESCRIPTOR_STEP_BUDGET);
++                let mut exhausted = false;
++                while want > 0 || exhausted {
++                    let c = self.periph.gdma.out[ch];
++                    if !c.running || c.desc == 0 { break; }
++                    let Ok((_, d)) = walk.read(self, c.desc) else { self.fail_dma_out(ch); break };
++                    let (length, eof, buf, next) = (d.length, d.eof, d.buf, d.next);
++                    let left = length.saturating_sub(c.buf_pos) as usize;
++                    if left == 0 {
++                        if log { eprintln!("[lcd] desc {:#010x} done (buf {:#010x} len {} eof {}) -> next {:#010x}", c.desc, buf, length, eof, next); }
++                        let ch_ref = &mut self.periph.gdma.out[ch];
++                        self.irq_dirty = true;
++                        ch_ref.int_raw |= 1 << 0;                                     // OUT_DONE
++                        if eof { ch_ref.int_raw |= 1 << 1; ch_ref.eof_desc = c.desc; eof_raised = true; }
++                        exhausted = false;
++                        if next == 0 { ch_ref.running = false; ch_ref.desc = 0; ch_ref.int_raw |= 1 << 3; break; }
++                        ch_ref.desc = next; ch_ref.buf_pos = 0;
++                        continue;
++                    }
++                    let take = left.min(want);
++                    if take == 0 { break; }
++                    let mut bytes = Vec::with_capacity(take);
++                    if self.append_mapped_bytes(buf.wrapping_add(c.buf_pos), take, &mut bytes).is_err() {
++                        self.fail_dma_out(ch); break;
++                    }
++                    self.periph.lcd_cam.lcd_fifo.extend(bytes);
++                    self.periph.gdma.out[ch].buf_pos += take as u32;
++                    want -= take;
++                    exhausted = self.periph.gdma.out[ch].buf_pos >= length;
+                 }
+-                let take = remaining.min(want);
+-                let mut bytes = Vec::with_capacity(take);
+-                if self.append_mapped_bytes(buf.wrapping_add(c.buf_pos), take, &mut bytes).is_err() {
+-                    self.fail_dma_out(ch); break;
++            }
++            // 2) the panel consumes `due` active bytes from the FIFO; a dry
++            // FIFO pads with zeros so the frame keeps its alignment.
++            let n = due.min(self.periph.lcd_cam.lcd_fifo.len());
++            let drained: Vec<u8> = self.periph.lcd_cam.lcd_fifo.drain(..n).collect();
++            self.periph.lcd_cam.lcd_line.extend(drained);
++            if n < due {
++                let have = self.periph.lcd_cam.lcd_line.len();
++                self.periph.lcd_cam.lcd_line.resize(have + (due - n), 0);
++                self.periph.lcd_cam.lcd_underruns += 1;
++                if log { eprintln!("[lcd] FIFO underrun: padded {} of {} bytes", due - n, due); }
++            }
++            self.periph.lcd_cam.lcd_pos = pos + seg;
++            remaining -= seg;
++            // 3) the frame boundary is VSYNC: publish the frame and raise it,
++            // held one step if this step also raised a GDMA EOF.
++            if pos + seg >= total_px {
++                self.periph.lcd_cam.lcd_pos = 0;
++                let mut frame = std::mem::take(&mut self.periph.lcd_cam.lcd_line);
++                if frame.len() < frame_bytes { frame.resize(frame_bytes, 0); }
++                self.board.lcd_frame(ha, va, &frame[..frame_bytes]);
++                self.periph.lcd_cam.lcd_frames += 1;
++                if eof_raised {
++                    self.periph.lcd_cam.lcd_vsync_pending = true;
++                } else {
++                    self.periph.lcd_cam.int_raw |= 1 << 0;                            // LCD_VSYNC_INT
++                }
++                self.irq_dirty = true;
++                // Stop at the boundary: leftover pixel time stays in the
++                // accumulator for the next step, so a step never carries
++                // scanout past a VSYNC into the next frame's EOFs.
++                if remaining > 0 {
++                    self.periph.lcd_cam.lcd_acc += remaining as u128 * frame_cycles as u128;
+                 }
+-                self.periph.lcd_cam.lcd_fifo.extend(bytes);
+-                self.periph.gdma.out[ch].buf_pos += take as u32;
+-                want -= take;
++                break;
+             }
+         }
+-        // 2) the panel consumes `due` bytes from the FIFO
+-        let n = due.min(self.periph.lcd_cam.lcd_fifo.len());
+-        for _ in 0..n { let b = self.periph.lcd_cam.lcd_fifo.pop_front().unwrap(); self.periph.lcd_cam.lcd_line.push(b); }
+-        while self.periph.lcd_cam.lcd_line.len() >= frame_bytes {
+-            let frame = std::mem::take(&mut self.periph.lcd_cam.lcd_line);
+-            self.board.lcd_frame(ha, va, &frame[..frame_bytes]);
+-            if frame.len() > frame_bytes { self.periph.lcd_cam.lcd_line.extend_from_slice(&frame[frame_bytes..]); }
+-            self.periph.lcd_cam.lcd_frames += 1;
+-            self.periph.lcd_cam.int_raw |= 1 << 0;                                    // LCD_VSYNC_INT
+-            self.irq_dirty = true;
+-        }
+     }
+ 
+     fn scatter_dma_in(&mut self, ch: usize, data: &[u8], eof_bytes: Option<u32>, finish: bool) -> Result<(), ()> {
+diff --git a/esp32s3/src/bus/dma_tests.rs b/esp32s3/src/bus/dma_tests.rs
+index 533f32b2..1fe4d81f 100644
+--- a/esp32s3/src/bus/dma_tests.rs
++++ b/esp32s3/src/bus/dma_tests.rs
+@@ -199,7 +199,11 @@ fn streaming_dma_buffer_faults_raise_error_instead_of_emitting_zeros() {
+             bus.periph.lcd_cam.lcd_ctrl = 1 << 31;
+             bus.periph.lcd_cam.lcd_ctrl1 = 511 << 8;
+             bus.dma_lcd_step(1);
+-            assert_eq!(bus.periph.lcd_cam.lcd_frames, 0);
++            // Scanout continues past the fault: the frame is published padded
++            // and VSYNC still falls, which is what lets the RGB driver see
++            // its EOF count short and restart transmission.
++            assert_eq!(bus.periph.lcd_cam.lcd_frames, 1);
++            assert!(bus.periph.lcd_cam.lcd_underruns > 0);
+         }
+         assert!(!bus.periph.gdma.out[0].running);
+         assert_eq!(bus.periph.gdma.out[0].int_raw, 1 << 2);
+@@ -603,3 +607,115 @@ fn crypto_descriptor_writeback_preserves_mmio_side_effects() {
+     assert!(!bus.periph.gdma.out[0].running);
+     assert_eq!(bus.periph.gdma.out[0].desc, 0);
+ }
++
++// ---------------------------------------------------------------- LCD RGB
++// scanout phase: bounce-buffer EOF must precede VSYNC, underruns pad, and
++// AFIFO reset resyncs. Geometry 64x48 active in 80x56 totals: blank front
++// porch 8px/4 lines, front porch 8px/4 lines, RGB565.
++struct LcdCapture(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
++impl crate::board::BoardModel for LcdCapture {
++    fn name(&self) -> &'static str { "lcd-capture" }
++    fn lcd_frame(&mut self, _w: u32, _h: u32, rgb565: &[u8]) {
++        self.0.lock().unwrap().push(rgb565.to_vec());
++    }
++}
++
++const LCD_DESC: u32 = DRAM_LOW + 0x4000;
++const LCD_BUF: u32 = DRAM_LOW + 0x5000;
++const LCD_FRAME_BYTES: usize = 64 * 48 * 2;
++
++fn lcd_bounce_bus() -> (SocBus, std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
++    let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
++    let mut bus = SocBus::new(1 << 20, 0, [0; 6]);
++    bus.board = Box::new(LcdCapture(frames.clone()));
++    // Four bounce descriptors of 12 lines each, ringed, EOF on each: the
++    // IDF bounce-buffer shape (there 800x10px x48). The byte pattern makes
++    // any byte-phase slip visible in the captured frame.
++    let chunk = LCD_FRAME_BYTES / 4;
++    for i in 0..4u32 {
++        let desc = LCD_DESC + i * 16;
++        let buf = LCD_BUF + i * chunk as u32;
++        let next = LCD_DESC + ((i + 1) % 4) * 16;
++        bus.write32(desc, (1 << 31) | (1 << 30) | ((chunk as u32) << 12) | chunk as u32).unwrap();
++        bus.write32(desc + 4, buf).unwrap();
++        bus.write32(desc + 8, next).unwrap();
++        let bytes: Vec<u8> = (0..chunk).map(|j| ((i as usize * chunk + j) % 256) as u8).collect();
++        bus.load_bytes(buf, &bytes).unwrap();
++    }
++    let ch = &mut bus.periph.gdma.out[0];
++    ch.running = true; ch.peri_sel = 5; ch.desc = LCD_DESC;
++    bus.periph.lcd_cam.lcd_ctrl = (1 << 31) | (55 << 21) | (47 << 11) | 7;       // vt, va, hb_front-1
++    bus.periph.lcd_cam.lcd_ctrl1 = (79 << 20) | (63 << 8) | 3;                   // ht, ha, vb_front-1
++    bus.periph.lcd_cam.lcd_user = (1 << 27) | (1 << 23);                         // LCD_START, 2-byte
++    (bus, frames)
++}
++
++/// Step scanout like a guest ISR pair would see it: clear each EOF/VSYNC as
++/// it lands, asserting they never land in the same step and that every
++/// VSYNC sees the frame's full EOF count. Returns the VSYNC count.
++fn lcd_run_to_vsyncs(bus: &mut SocBus, eofs_per_frame: &[usize]) -> usize {
++    let want = eofs_per_frame.len();
++    let (mut eofs, mut vsyncs) = (0usize, 0usize);
++    for _ in 0..100_000 {
++        if vsyncs >= want { break; }
++        bus.dma_lcd_step(34);
++        let eof = bus.periph.gdma.out[0].int_raw & (1 << 1) != 0;
++        let vsync = bus.periph.lcd_cam.int_raw & 1 != 0;
++        assert!(!(eof && vsync), "GDMA EOF and LCD VSYNC landed in the same step");
++        if eof { eofs += 1; bus.periph.gdma.out[0].int_raw &= !(1 << 1); }
++        if vsync {
++            assert_eq!(eofs, eofs_per_frame[vsyncs], "VSYNC saw a short EOF count (driver would restart and slip)");
++            eofs = 0; vsyncs += 1; bus.periph.lcd_cam.int_raw &= !1;
++        }
++    }
++    assert_eq!(vsyncs, want, "scanout stalled");
++    vsyncs
++}
++
++#[test]
++fn lcd_bounce_eof_precedes_vsync_and_frames_stay_aligned() {
++    let (mut bus, frames) = lcd_bounce_bus();
++    lcd_run_to_vsyncs(&mut bus, &[4, 4, 4]);
++    let expected: Vec<u8> = (0..LCD_FRAME_BYTES).map(|k| (k % 256) as u8).collect();
++    let frames = frames.lock().unwrap();
++    assert!(frames.len() >= 3);
++    for frame in frames.iter().take(3) { assert_eq!(frame, &expected, "frame byte phase slipped"); }
++    assert_eq!(bus.periph.lcd_cam.lcd_underruns, 0);
++}
++
++#[test]
++fn lcd_underrun_pads_and_next_frame_stays_aligned() {
++    let (mut bus, frames) = lcd_bounce_bus();
++    // One short finite descriptor, then the channel stops: the panel clocks
++    // out the rest of the frame as padding instead of shortening it.
++    bus.write32(LCD_DESC, (1 << 31) | (1 << 30) | (100 << 12) | 100).unwrap();
++    bus.write32(LCD_DESC + 8, 0).unwrap();
++    bus.load_bytes(LCD_BUF, &[0xab; 100]).unwrap();
++    lcd_run_to_vsyncs(&mut bus, &[1, 0]);
++    let frames = frames.lock().unwrap();
++    assert!(frames.len() >= 2);
++    assert_eq!(frames[0].len(), LCD_FRAME_BYTES);
++    assert!(frames[0][..100].iter().all(|&b| b == 0xab));
++    assert!(frames[0][100..].iter().all(|&b| b == 0), "underrun tail must pad, not slip");
++    assert!(frames[1].iter().all(|&b| b == 0), "frame after underrun must start aligned");
++    assert!(bus.periph.lcd_cam.lcd_underruns > 0);
++}
++
++#[test]
++fn lcd_afifo_reset_preserves_fifo_and_restart_stays_aligned() {
++    let (mut bus, frames) = lcd_bounce_bus();
++    lcd_run_to_vsyncs(&mut bus, &[4]);
++    // The IDF transmission restart at VSYNC: AFIFO reset, then GDMA restarts
++    // from a node skipping the 17 preserve pixels already staged in the
++    // FIFO (here: channel repositioned 34 bytes into the first descriptor).
++    assert_eq!(bus.periph.lcd_cam.lcd_fifo.len(), 34, "preserve pixels staged");
++    bus.periph.lcd_cam.write(0x18, 1 << 27);
++    assert_eq!(bus.periph.lcd_cam.read(0x18) & (1 << 27), 0, "AFIFO_RESET is self-clearing");
++    assert_eq!(bus.periph.lcd_cam.lcd_fifo.len(), 34, "AFIFO reset keeps the preserve pixels");
++    let ch = &mut bus.periph.gdma.out[0];
++    ch.running = true; ch.desc = LCD_DESC; ch.buf_pos = 34; ch.int_raw = 0;
++    frames.lock().unwrap().clear();
++    lcd_run_to_vsyncs(&mut bus, &[4]);
++    let expected: Vec<u8> = (0..LCD_FRAME_BYTES).map(|k| (k % 256) as u8).collect();
++    assert_eq!(&frames.lock().unwrap()[0], &expected, "restarted frame must assemble aligned");
++}
+diff --git a/esp32s3/src/periph.rs b/esp32s3/src/periph.rs
+index f6e23990..0a23bc18 100644
+--- a/esp32s3/src/periph.rs
++++ b/esp32s3/src/periph.rs
+@@ -96,22 +96,48 @@ pub use esp_periph::{Pcnt, PcntLayout};
+ pub struct LcdCam { pub ram: RegRam, cam_ctrl: u32, pub cam_ctrl1: u32, pub int_raw: u32, int_ena: u32, running: bool,
+                     pub frame_cycles: u64, pub acc: u64, pub frames: u64, pub dropped: u64,
+                     // LCD side (RGB / DPI mode): the panel is refreshed from a GDMA out-channel on trigger 5
+-                    pub lcd_clock: u32, pub lcd_user: u32, pub lcd_ctrl: u32, pub lcd_ctrl1: u32, pub lcd_acc: u64, pub lcd_frames: u64, pub lcd_line: Vec<u8>, pub lcd_fifo: std::collections::VecDeque<u8>, pub lcd_log: bool,
++                    pub lcd_clock: u32, pub lcd_user: u32, pub lcd_ctrl: u32, pub lcd_ctrl1: u32, pub lcd_acc: u128, pub lcd_frames: u64, pub lcd_line: Vec<u8>, pub lcd_fifo: std::collections::VecDeque<u8>, pub lcd_log: bool,
++                    // scanout phase: pixel clocks into the frame (blank-front, active, front porch),
++                    // a VSYNC held one step so it never lands in the same step as a GDMA EOF, and
++                    // the count of frames whose FIFO ran dry (padded, alignment kept)
++                    pub lcd_pos: u64, pub lcd_vsync_pending: bool, pub lcd_underruns: u64,
+                     cam_frame: Option<std::sync::Arc<Vec<u8>>>, cam_active: bool, cam_clock_active: bool,
+                     clock_enabled: bool, pub frame_dropped: bool, pub frame_start: u64 }
+ impl Default for LcdCam { fn default() -> Self { Self::new() } }
+ 
+ impl LcdCam {
+     pub fn new() -> Self { LcdCam { ram: RegRam::new(), cam_ctrl: 0, cam_ctrl1: 0, int_raw: 0, int_ena: 0, running: false, cam_active: false, cam_clock_active: false, cam_frame: None, clock_enabled: false, frame_dropped: false, frame_start: 0, frame_cycles: CPU_HZ / 10, acc: 0, frames: 0, dropped: 0,
+-                                    lcd_clock: 0, lcd_user: 0, lcd_ctrl: 0, lcd_ctrl1: 0, lcd_acc: 0, lcd_frames: 0, lcd_line: Vec::new(), lcd_fifo: std::collections::VecDeque::new(), lcd_log: false } }
++                                    lcd_clock: 0, lcd_user: 0, lcd_ctrl: 0, lcd_ctrl1: 0, lcd_acc: 0, lcd_frames: 0, lcd_line: Vec::new(), lcd_fifo: std::collections::VecDeque::new(), lcd_log: false,
++                                    lcd_pos: 0, lcd_vsync_pending: false, lcd_underruns: 0 } }
+     pub fn irq(&self) -> bool { self.int_raw & self.int_ena != 0 }
+     /// LCD RGB mode running: LCD_START (USER bit 27) with LCD_RGB_MODE_EN (CTRL bit 31).
+     pub fn lcd_running(&self) -> bool { self.lcd_user & (1 << 27) != 0 && self.lcd_ctrl & (1 << 31) != 0 }
+-    /// (active width, active height, bytes per pixel, CPU cycles per frame) from the timing registers.
+-    pub fn lcd_geometry(&self) -> (u32, u32, u32, u64) {
++    /// Resync scanout to the frame boundary: drop the partial frame, the FIFO
++    /// lookahead and any held VSYNC, and restart the phase at the blank front
++    /// porch. Used on LCD start and LCD_RESET only. AFIFO reset deliberately
++    /// does not resync: the IDF RGB driver's transmission restart (in the
++    /// VSYNC handler, after an underrun or on request) resets the AFIFO and
++    /// restarts GDMA from a dedicated node that skips
++    /// LCD_FIFO_PRESERVE_SIZE_PX pixels, because those pixels are already
++    /// staged in the FIFO and are output first. Discarding the FIFO, the
++    /// partial frame or the phase here would slip the restarted stream by
++    /// exactly that preserve size.
++    pub fn lcd_resync(&mut self) {
++        self.lcd_line.clear(); self.lcd_fifo.clear(); self.lcd_acc = 0; self.lcd_pos = 0; self.lcd_vsync_pending = false;
++    }
++    /// (active width, active height, bytes per pixel, CPU cycles per frame,
++    /// horizontal total, vertical total, active column offset, active line
++    /// offset) from the timing registers. The active area starts after the
++    /// blank front porch (sync pulse + back porch); what remains of the
++    /// totals after the active area is the front porch, and VSYNC falls at
++    /// the end of it, on the frame boundary.
++    pub fn lcd_geometry(&self) -> (u32, u32, u32, u64, u32, u32, u32, u32) {
+         // the registers hold (value - 1): lcd_ll_set_horizontal/vertical_timing
++        // LCD_CTRL: HB_FRONT[10:0], VA_HEIGHT[20:11], VT_HEIGHT[30:21]
++        // LCD_CTRL1: VB_FRONT[7:0], HA_WIDTH[19:8], HT_WIDTH[31:20]
+         let ha = ((self.lcd_ctrl1 >> 8) & 0xfff) + 1; let ht = ((self.lcd_ctrl1 >> 20) & 0xfff) + 1;
+         let va = ((self.lcd_ctrl >> 11) & 0x3ff) + 1; let vt = ((self.lcd_ctrl >> 21) & 0x3ff) + 1;
++        let hb = (self.lcd_ctrl & 0x7ff) + 1; let vb = (self.lcd_ctrl1 & 0xff) + 1;
+         let bpp = if self.lcd_user & (1 << 23) != 0 { 2 } else { 1 };
+         // lcd_clk = src / (div_num + div_b/div_a); pclk = lcd_clk / (clkcnt_n + 1) unless CLK_EQU_SYSCLK
+         let src = match (self.lcd_clock >> 29) & 3 { 1 => 40_000_000f64, 2 => 240_000_000.0, _ => 160_000_000.0 };
+@@ -120,7 +146,11 @@ impl LcdCam {
+         let n = if self.lcd_clock & (1 << 6) != 0 { 1.0 } else { (self.lcd_clock & 0x3f) as f64 + 1.0 };
+         let pclk = (lcd_clk / n).max(1_000_000.0) as u64;
+         let frame_px = (ht as u64) * (vt as u64);
+-        (ha, va, bpp, frame_px * CPU_HZ / pclk)
++        // Degenerate timings (totals smaller than the active area plus blank
++        // front porch, as unit tests program) scan the active area back to
++        // back with no blanking instead of never completing a frame.
++        let (ht, vt, hb, vb) = if hb + ha <= ht && vb + va <= vt { (ht, vt, hb, vb) } else { (ha, va, 0, 0) };
++        (ha, va, bpp, frame_px * CPU_HZ / pclk, ht, vt, hb, vb)
+     }
+     pub fn read(&self, off: u32) -> u32 {
+         match off { 0x00 => self.lcd_clock, 0x04 => self.cam_ctrl, 0x08 => self.cam_ctrl1, 0x14 => self.lcd_user & !((1 << 20) | (1 << 28)), 0x1c => self.lcd_ctrl, 0x20 => self.lcd_ctrl1,
+@@ -130,10 +160,12 @@ impl LcdCam {
+         match off {
+             0x00 => self.lcd_clock = v,
+             0x14 => { let was = self.lcd_running(); self.lcd_user = v;
+-                      if v & (1 << 28) != 0 { self.lcd_line.clear(); self.lcd_fifo.clear(); self.lcd_acc = 0; }                       // LCD_RESET
+-                      if !was && self.lcd_running() { self.lcd_line.clear(); self.lcd_acc = 0; }
++                      if v & (1 << 28) != 0 { self.lcd_resync(); }                                                                             // LCD_RESET
++                      if !was && self.lcd_running() { self.lcd_resync(); }
+                       if self.lcd_log { eprintln!("[lcd] USER <- {:#010x} (start {} reset {} update {})", v, v >> 27 & 1, v >> 28 & 1, v >> 20 & 1); } }
+-            0x18 => { if v & (1 << 27) != 0 { self.lcd_fifo.clear(); if self.lcd_log { eprintln!("[lcd] AFIFO reset"); } } self.ram.write(off, v); }   // LCD_MISC.AFIFO_RESET
++            // LCD_MISC.AFIFO_RESET is self-clearing and preserves the staged
++            // FIFO pixels, the partial frame and the scanout phase (above).
++            0x18 => { if v & (1 << 27) != 0 && self.lcd_log { eprintln!("[lcd] AFIFO reset (FIFO preserve kept)"); } self.ram.write(off, v & !(1 << 27)); }
+             0x1c => self.lcd_ctrl = v, 0x20 => self.lcd_ctrl1 = v,
+             0x04 => { self.cam_ctrl = v & !(1 << 4); self.refresh_cam_active(); }                                                                          // CAM_UPDATE (self-clearing)
+             0x08 => { self.cam_ctrl1 = v & !(3 << 30); self.running = v & (1 << 29) != 0; if v & (1 << 30) != 0 { self.running = false; self.cam_ctrl1 &= !(1 << 29); } self.refresh_cam_active(); }   // CAM_START / CAM_RESET
