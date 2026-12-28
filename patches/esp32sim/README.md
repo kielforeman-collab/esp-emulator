@@ -874,3 +874,30 @@ other than the bridge window (destination decode error event).
   (~+1.5%, ten runs each), AGC means 270.51 -> 274.40 (~+1.4%);
   frames per guest second unchanged. See
   `docs/core-speed-budget-report.md`.
+- `0041-lcd-rgb-scanout-phase.patch` (3 files, +287/-57): S3 LCD_CAM RGB
+  scanout phase. `dma_lcd_step` consumed the frame linearly across the
+  whole frame period and raised LCD_VSYNC in the same step as the final
+  GDMA EOF, so with the IDF RGB driver in bounce-buffer mode
+  (`bounce_buffer_size_px = 800x10`, 48 EOFs per 800x480 frame) the VSYNC
+  handler could run first, count 47 EOFs, conclude the panel underran and
+  restart transmission with the FIFO-preserve skip, slipping the byte
+  phase of every following frame (odd slips byte-swap RGB565: the
+  CrowPanel green/twitch/shift defect; Dec 27 current firmware measured
+  0/24 frames aligned, 15/24 green). Scanout is now phase-accurate: the
+  pixel clock walks blank front porch (sync + back porch, HB_FRONT /
+  VB_FRONT), active area and front porch, only active pixels consume FIFO
+  bytes, a descriptor raises DONE/EOF the moment its last byte enters the
+  FIFO, VSYNC falls on the frame boundary and is held one step if a coarse
+  step lands it with a GDMA EOF, and a dry FIFO pads the frame with zeros
+  instead of silently shortening it. AFIFO_RESET is self-clearing and
+  preserves the staged FIFO pixels, partial frame and phase, which the
+  driver's restart node relies on (it skips the 17 preserve pixels);
+  LCD start/reset resync scanout to the frame boundary. Three regression
+  tests (bounce EOF precedes VSYNC with aligned frames, underrun padding,
+  AFIFO-preserve restart) plus one updated fault expectation (scanout
+  publishes the padded frame and VSYNC still falls). esp32s3 lib 201/201,
+  esp-periph lib 208/208, bridge 60/60 (3 ignored). HP CrowPanel current
+  firmware headless capture, same method as the Dec 27 A/B: 24/24 full
+  frames at byte offset 0 (was 0/24), green-dominant 0.112% max (clean
+  baseline, was 26.58% on green frames), byte-identical static frames,
+  596 LCD frames in 19.425 s guest, bridge 1.000x.
